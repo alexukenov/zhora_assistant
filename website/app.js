@@ -2,7 +2,6 @@
   "use strict";
 
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  let motionPaused = reducedMotion;
 
   // ------------------------------------------------------------
   // Global Kids Mode 0+ Sync (HUD + Story Switch + 3D Stage)
@@ -26,24 +25,6 @@
   });
   storyKidsSwitch?.addEventListener("click", () => {
     setKidsPreview(!document.body.classList.contains("kids-preview"));
-  });
-
-  // ------------------------------------------------------------
-  // Motion Toggle (WCAG Pause/Play synced with Three.js)
-  // ------------------------------------------------------------
-  const motionToggle = document.getElementById("motionToggle");
-  function updateMotionState() {
-    document.body.classList.toggle("motion-paused", motionPaused);
-    if (motionToggle) {
-      motionToggle.textContent = motionPaused ? "Запустить" : "Пауза";
-      motionToggle.setAttribute("aria-label", motionPaused ? "Запустить анимацию" : "Пауза анимации");
-    }
-    window.ZhoraScene?.setPaused(motionPaused);
-  }
-  updateMotionState();
-  motionToggle?.addEventListener("click", () => {
-    motionPaused = !motionPaused;
-    updateMotionState();
   });
 
   // ------------------------------------------------------------
@@ -102,7 +83,7 @@
     const nextMsgs = CONVERSATIONS[convoIndex];
     window.ZhoraScene?.triggerPulse("amber");
 
-    if (reducedMotion || motionPaused) {
+    if (reducedMotion) {
       convoThread.classList.remove("is-leaving", "is-entering");
       applyConversation(nextMsgs);
       return;

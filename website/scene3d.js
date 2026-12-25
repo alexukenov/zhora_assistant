@@ -201,7 +201,7 @@ function initScene(renderer) {
   // Procedural Matte Soft-Touch Top Cap Texture (-, +, mic holes, vent slots)
   // ------------------------------------------------------------
   function createTopCapTextures() {
-    const size = 1024;
+    const size = 512;
     const c = document.createElement("canvas");
     c.width = size;
     c.height = size;
@@ -220,7 +220,7 @@ function initScene(renderer) {
     bCtx.fillRect(0, 0, size, size);
 
     // Subtle soft-touch matte radial variation
-    const grad = ctx.createRadialGradient(mid, mid, 40, mid, mid, mid * 0.96);
+    const grad = ctx.createRadialGradient(mid, mid, 20, mid, mid, mid * 0.96);
     grad.addColorStop(0, "rgba(255,255,255,0.025)");
     grad.addColorStop(0.85, "rgba(0,0,0,0.04)");
     grad.addColorStop(1, "rgba(0,0,0,0.14)");
@@ -234,7 +234,7 @@ function initScene(renderer) {
       const r1 = mid * 0.855;
       const r2 = mid * 0.91;
       ctx.strokeStyle = "#0e0d10";
-      ctx.lineWidth = 7;
+      ctx.lineWidth = 3.5;
       ctx.lineCap = "round";
       ctx.beginPath();
       ctx.moveTo(mid + Math.cos(a) * r1, mid + Math.sin(a) * r1);
@@ -242,7 +242,7 @@ function initScene(renderer) {
       ctx.stroke();
 
       bCtx.strokeStyle = "#181818";
-      bCtx.lineWidth = 8;
+      bCtx.lineWidth = 4;
       bCtx.lineCap = "round";
       bCtx.beginPath();
       bCtx.moveTo(mid + Math.cos(a) * r1, mid + Math.sin(a) * r1);
@@ -258,34 +258,34 @@ function initScene(renderer) {
       const my = mid + Math.sin(a) * micR;
       ctx.fillStyle = "#09090b";
       ctx.beginPath();
-      ctx.arc(mx, my, 8.5, 0, Math.PI * 2);
+      ctx.arc(mx, my, 4.25, 0, Math.PI * 2);
       ctx.fill();
 
       bCtx.fillStyle = "#121212";
       bCtx.beginPath();
-      bCtx.arc(mx, my, 10, 0, Math.PI * 2);
+      bCtx.arc(mx, my, 5, 0, Math.PI * 2);
       bCtx.fill();
     });
 
     // Subtle debossed '-' (left) and '+' (right) volume touch icons
     ctx.strokeStyle = "rgba(235, 228, 220, 0.34)";
-    ctx.lineWidth = 9;
+    ctx.lineWidth = 4.5;
     ctx.lineCap = "round";
 
     // Minus
     const leftX = mid - mid * 0.48;
     ctx.beginPath();
-    ctx.moveTo(leftX - 30, mid);
-    ctx.lineTo(leftX + 30, mid);
+    ctx.moveTo(leftX - 15, mid);
+    ctx.lineTo(leftX + 15, mid);
     ctx.stroke();
 
     // Plus
     const rightX = mid + mid * 0.48;
     ctx.beginPath();
-    ctx.moveTo(rightX - 30, mid);
-    ctx.lineTo(rightX + 30, mid);
-    ctx.moveTo(rightX, mid - 30);
-    ctx.lineTo(rightX, mid + 30);
+    ctx.moveTo(rightX - 15, mid);
+    ctx.lineTo(rightX + 15, mid);
+    ctx.moveTo(rightX, mid - 15);
+    ctx.lineTo(rightX, mid + 15);
     ctx.stroke();
 
     const topMap = new THREE.CanvasTexture(c);
@@ -687,15 +687,15 @@ function initScene(renderer) {
 
   const outerCrystalGeo = new THREE.SphereGeometry(0.17, 64, 48);
   const outerCrystalMat = new THREE.MeshPhysicalMaterial({
-    color: 0xffe2be,
-    metalness: 0.08,
-    roughness: 0.06,
-    transmission: 0.65,
-    thickness: 0.5,
-    ior: 1.52,
+    color: 0xffe6c8,
+    metalness: 0.10,
+    roughness: 0.05,
     clearcoat: 1.0,
+    clearcoatRoughness: 0.04,
+    envMapIntensity: 2.1,
     transparent: true,
-    opacity: 0.9,
+    opacity: 0.56,
+    depthWrite: false,
   });
   const outerCrystal = new THREE.Mesh(outerCrystalGeo, outerCrystalMat);
   neuralCrystalGroup.add(outerCrystal);
@@ -1922,9 +1922,92 @@ function initScene(renderer) {
     },
   };
 
+  function prewarmScene() {
+    const lazyNodes = [
+      coreGroup,
+      pulseRingMesh,
+      musicGroup,
+      weatherGroup,
+      sunriseMesh,
+      rainGroup,
+      eveningGroup,
+      kidsGroup,
+    ];
+    const savedVis = lazyNodes.map((n) => n.visible);
+    const savedCull = [];
+
+    const setExpanded = (on) => {
+      if (on) {
+        savedCull.length = 0;
+        lazyNodes.forEach((n) => {
+          n.visible = true;
+          n.traverse((obj) => {
+            if (obj.isMesh || obj.isPoints || obj.isLine) {
+              savedCull.push([obj, obj.frustumCulled]);
+              obj.frustumCulled = false;
+            }
+          });
+        });
+      } else {
+        savedCull.forEach(([obj, cull]) => {
+          obj.frustumCulled = cull;
+        });
+        savedCull.length = 0;
+        lazyNodes.forEach((n, i) => {
+          n.visible = savedVis[i];
+        });
+      }
+    };
+
+    let compilePromise;
+    setExpanded(true);
+    try {
+      compilePromise = typeof renderer.compileAsync === "function"
+        ? renderer.compileAsync(scene, camera)
+        : Promise.resolve(renderer.compile(scene, camera));
+    } catch {
+      compilePromise = Promise.resolve();
+    } finally {
+      setExpanded(false);
+    }
+
+    compilePromise.then(() => {
+      if (state.tabHidden) return;
+      const warmRT = new THREE.WebGLRenderTarget(1, 1);
+      const prevVis = lazyNodes.map((n) => n.visible);
+      const prevCull = [];
+      const prevTarget = renderer.getRenderTarget();
+      try {
+        lazyNodes.forEach((n) => {
+          n.visible = true;
+          n.traverse((obj) => {
+            if (obj.isMesh || obj.isPoints || obj.isLine) {
+              prevCull.push([obj, obj.frustumCulled]);
+              obj.frustumCulled = false;
+            }
+          });
+        });
+        renderer.setRenderTarget(warmRT);
+        renderer.render(scene, camera);
+      } catch {
+        // Ignore warm-up errors on constrained WebGL contexts
+      } finally {
+        renderer.setRenderTarget(prevTarget);
+        prevCull.forEach(([obj, cull]) => {
+          obj.frustumCulled = cull;
+        });
+        lazyNodes.forEach((n, i) => {
+          n.visible = prevVis[i];
+        });
+        warmRT.dispose();
+      }
+    });
+  }
+
   resize();
   lastLedDraw = -1;
   stepSimulation(0.016, true);
   renderFrame();
+  requestAnimationFrame(() => prewarmScene());
   if (!state.paused) startLoop();
 }
