@@ -27,7 +27,7 @@
   const CHAPTERS = [
     { id: "intro", label: "Знакомство", steps: ["welcome", "location"] },
     { id: "about", label: "Возможности", steps: ["showcase"] },
-    { id: "core", label: "Мозги и сеть", steps: ["ai_brain", "region_vpn"] },
+    { id: "core", label: "Сеть и мозги", steps: ["region_vpn", "ai_brain"] },
     { id: "addons", label: "Музыка и фишки", steps: ["music", "telegram", "integrations"] },
     { id: "speaker", label: "Колонка", steps: ["station_mode", "preflight", "discover_speaker", "flash_speaker"] },
   ];
@@ -36,8 +36,8 @@
     "welcome",
     "location",
     "showcase",
-    "ai_brain",
     "region_vpn",
+    "ai_brain",
     "music",
     "telegram",
     "integrations",
@@ -69,6 +69,7 @@
 
   let curIdx = 0;
   let isOpen = false;
+  let wizardFromControlPanel = false;
   let currentPose = "welcome";
   let lastSpeech = "";
   let inRussia = null; // true | false | null
@@ -81,11 +82,14 @@
   let selectedSpeaker = null;
   let flashPollTimer = null;
   let flashStarted = false;
+  let flashStarting = false;
   let flashStandStartedAt = 0;
+  let flashStandReadyAt = 0;
   let flashRouterApplied = false;
   let flashCleanupDone = false;
   let flashResetModelOverride = "";
   let flashRouterFormOpen = false;
+  let flashForceResetGuide = false;
   let spotifyOAuthTimer = null;
   let tgPollTimer = null;
   let locSearchTimer = null;
@@ -182,19 +186,37 @@
     }
   }
 
+  function isFlashLocked() {
+    if (STEPS[curIdx] !== "flash_speaker") return false;
+    return Boolean(
+      flashStarting
+      || flashLastJob?.state === "running"
+      || (flashLastStand?.factory_ota_active && !flashLastStand?.adb_detected)
+    );
+  }
+
+  function updateChaptersLockState() {
+    const locked = isFlashLocked();
+    $$("[data-wiz-ch]").forEach((btn) => {
+      btn.disabled = locked;
+    });
+  }
+
   function renderChapters(stepId) {
     const chWrap = $("#wizChapters");
     if (!chWrap) return;
     const activeChIdx = CHAPTERS.findIndex((c) => c.steps.includes(stepId));
+    const locked = isFlashLocked();
     chWrap.innerHTML = CHAPTERS.map((ch, idx) => {
       const cls = idx < activeChIdx ? "done" : idx === activeChIdx ? "active" : "";
-      return `<button type="button" class="wiz-chapter ${cls}" data-wiz-ch="${ch.steps[0]}" title="${esc(ch.label)}">
+      return `<button type="button" class="wiz-chapter ${cls}" data-wiz-ch="${ch.steps[0]}" title="${esc(ch.label)}"${locked ? " disabled" : ""}>
         <span class="wiz-ch-dot" aria-hidden="true"></span>
         <span>${esc(ch.label)}</span>
       </button>`;
     }).join("");
     $$("[data-wiz-ch]", chWrap).forEach((btn) => {
       btn.addEventListener("click", async () => {
+        if (isFlashLocked()) return;
         const target = btn.dataset.wizCh;
         const tIdx = STEPS.indexOf(target);
         if (tIdx >= 0 && tIdx !== curIdx) {
@@ -246,11 +268,36 @@
     }
   }
 
-  function open(startStepId = "welcome") {
+  function updateExitButtonVisibility() {
+    const exitBtn = $("#btnWizSkipToApp");
+    if (!exitBtn) return;
+    const stepId = STEPS[curIdx] || "welcome";
+    const jobState = flashLastJob?.state || "";
+    const isFlashing = stepId === "flash_speaker" && jobState !== "done";
+    // Never show "В Пункт управления →" during onboarding or while actively flashing a speaker.
+    exitBtn.classList.toggle("hidden", !wizardFromControlPanel || isFlashing);
+  }
+
+  function open(startStepId = "welcome", opts = {}) {
     const br = B();
     if (!br) return;
     const cfg = br.getConfig() || {};
     preloadPoses();
+    wizardFromControlPanel = Boolean(opts?.fromControlPanel);
+
+    // Reset transient speaker discovery and flash state on every open
+    flashStarted = false;
+    flashStarting = false;
+    flashStandStartedAt = 0;
+    flashStandReadyAt = 0;
+    flashCleanupDone = false;
+    flashForceResetGuide = false;
+    flashRouterFormOpen = false;
+    flashLastError = "";
+    flashLastJob = null;
+    flashLastStand = null;
+    discoveredSpeakers = [];
+    selectedSpeaker = null;
 
     // Initialize smart defaults from current config
     if (inRussia === null) {
@@ -274,6 +321,7 @@
     isOpen = true;
     const ov = $("#setupWizardOverlay");
     ov?.classList.remove("hidden");
+    updateExitButtonVisibility();
     renderCurrentStep();
   }
 
@@ -319,6 +367,7 @@
 
   function renderCurrentStep() {
     beforeNextStep = null;
+    updateExitButtonVisibility();
     const stepId = STEPS[curIdx] || "welcome";
     renderChapters(stepId);
     const body = $("#wizBody");
@@ -865,6 +914,7 @@
     const br = B();
     const cfg = br.getConfig();
     const hasKey = Boolean((cfg?.llm?.api_key || "").trim());
+    const hasAppVpn = Boolean(cfg?.station?.vpn_enabled && String(cfg?.station?.vpn_config || "").trim());
     setMascot(
       "brain",
       aiPick === "openai_compatible"
@@ -920,12 +970,15 @@
         <div class="wiz-card">
           <div class="wiz-card-title">Как получить бесплатный ключ Gemini за 1 минуту</div>
           <ol class="wiz-steps-list">
-            <li>Если ты в РФ — включи VPN на компьютере (перед прошивкой колонки выключим).</li>
+            <li>${hasAppVpn
+              ? "Жора откроет Google AI Studio и проверит ключ через твой встроенный VPN — системный VPN на ПК включать не нужно."
+              : "Если ты в РФ и Google не открывается — вернись на шаг назад и добавь ключ VPN."}</li>
             <li>Нажми кнопку ниже, войди в Google и выбери <strong>Create API key</strong>.</li>
             <li>Скопируй ключ (начинается на <code>AIza…</code>) и вставь в поле.</li>
           </ol>
           <div class="action-row compact" style="margin-bottom:14px">
-            <button type="button" class="btn secondary sm" data-wiz-ext="https://aistudio.google.com/apikey">Открыть Google AI Studio ↗</button>
+            <button type="button" class="btn secondary sm" id="wizOpenAiStudio">Открыть Google AI Studio ↗</button>
+            ${hasAppVpn ? `<button type="button" class="btn ghost sm" data-wiz-ext="https://aistudio.google.com/apikey">В обычном браузере</button>` : ""}
           </div>
           <div class="field">
             <label for="wizLlmKey">Ключ Gemini API</label>
@@ -980,6 +1033,10 @@
     $$("[data-wiz-ext]", body).forEach((b) => {
       b.addEventListener("click", () => br.openExternal(b.dataset.wizExt));
     });
+    $("#wizOpenAiStudio", body)?.addEventListener("click", () => {
+      const openWin = br.openAuthWindow || ((opts) => br.openExternal(opts.url));
+      openWin({ url: "https://aistudio.google.com/apikey", title: "Google AI Studio — ключ Gemini" });
+    });
     $("#wizLlmKey", body)?.addEventListener("input", (e) => {
       br.setConfigPath("llm.api_key", e.target.value.trim());
     });
@@ -1033,7 +1090,7 @@
       return "Похоже, ключ неверный или скопирован не полностью. Проверь, что нет пробелов в начале и конце.";
     }
     if (low.includes("location") || low.includes("geo") || low.includes("country") || low.includes("timeout") || low.includes("connection") || low.includes("timed out")) {
-      return "Не удалось соединиться с Google. Если ты в России — включи VPN на компьютере и нажми «Проверить ключ» ещё раз.";
+      return "Не удалось соединиться с Google. Если ты в России — проверь ключ VPN на шаге «Доступ к сервисам» (или включи VPN) и нажми «Проверить ключ» ещё раз.";
     }
     if (low.includes("429") || low.includes("quota")) {
       return "У этого ключа временно закончился бесплатный лимит. Подожди минуту или создай новый ключ в AI Studio.";
@@ -1045,17 +1102,17 @@
     const br = B();
     const cfg = br.getConfig();
     if (inRussia === true) {
-      setMascot("shield", "Понял! Тогда дадим колонке свой VPN — сервисы Яндекса пойдут напрямую, а нейросеть и Spotify будут летать без ПК.", "cyan");
+      setMascot("shield", "Отлично! Вставь ключ VPN — я сразу начну использовать его внутри приложения и потом перенесу на колонку. Системный VPN на ПК больше не понадобится!", "cyan");
     } else if (inRussia === false) {
-      setMascot("map", "Супер, VPN колонке не понадобится — можно сразу переходить к музыке!", "ok");
+      setMascot("map", "Супер, VPN не понадобится — переходим сразу к настройке нейросети!", "ok");
     } else {
-      setMascot("map", `${greetPrefix()}ты находишься в России? От этого зависит, нужен ли колонке встроенный VPN.`, "cyan");
+      setMascot("map", `${greetPrefix()}ты находишься в России? От этого зависит, нужен ли встроенный VPN для нейросети, Spotify и настройки колонки.`, "cyan");
     }
 
     body.innerHTML = `<div class="wiz-inner">
       <div class="wiz-eyebrow">Доступ к сервисам</div>
       <h1 class="wiz-title">Ты находишься в России?</h1>
-      <p class="wiz-lead">Нейросеть Gemini и Spotify могут требовать VPN. В автономном режиме колонка сама держит защищённый канал 24/7 — компьютер не нужен.</p>
+      <p class="wiz-lead">Нейросеть Gemini, Spotify и GitHub могут требовать VPN. Добавь свой ключ один раз — Жора поднимет тихий встроенный VPN внутри приложения (не мешает локальной сети и прошивке) и перенесёт его на колонку 24/7.</p>
 
       <div class="wiz-choice-grid">
         <button type="button" class="wiz-choice-card ${inRussia === true ? "active" : ""}" data-wiz-ru="yes">
@@ -1199,8 +1256,9 @@
           resEl.className = "notice ok";
           resEl.textContent = res.validated_only
             ? (res.message || `Ключ ${res.protocol_label || ""} распознан!`)
-            : `Работает${lat} · ${res.protocol_label || res.protocol}${res.label ? ` · ${res.label}` : ""}${fbTxt}`;
-          setMascot("party", "VPN проверен и готов к работе! Колонка будет открывать всё сама.", "ok");
+            : `Работает${lat} · Встроенный VPN Жоры активен — системный VPN на ПК не нужен${fbTxt}`;
+          setMascot("party", "VPN проверен и уже активен внутри Жоры! Теперь системный VPN на ПК можно выключить — всё дальше откроется само.", "ok");
+          try { await br.refreshStatus?.(); } catch {}
           await updateDetect();
         } else {
           resEl.className = "notice err";
@@ -1222,7 +1280,7 @@
         inRussia = false;
         nextStep();
       },
-      nextText: inRussia === false ? "Далее — к музыке →" : "Далее →",
+      nextText: inRussia === false ? "Далее — к нейросети →" : "Далее →",
     });
   }
 
@@ -1394,7 +1452,15 @@
       });
     });
     $$("[data-wiz-ext]", body).forEach((b) => {
-      b.addEventListener("click", () => br.openExternal(b.dataset.wizExt));
+      b.addEventListener("click", () => {
+        const url = b.dataset.wizExt || "";
+        const openWin = br.openAuthWindow || ((opts) => br.openExternal(opts.url));
+        if (url.includes("developer.spotify.com")) {
+          openWin({ url, title: "Spotify Developer Dashboard" });
+        } else {
+          br.openExternal(url);
+        }
+      });
     });
 
     function syncSpotifyStepStates() {
@@ -1513,7 +1579,12 @@
           btn.disabled = false;
           return;
         }
-        br.openExternal(res.auth_url);
+        const openWin = br.openAuthWindow || ((opts) => br.openExternal(opts.url));
+        openWin({
+          url: res.auth_url,
+          title: "Вход в Spotify",
+          closeOnUrlPrefix: "http://127.0.0.1:8888/callback",
+        });
         stEl.textContent = "Подтверди вход в открывшемся окне браузера…";
         if (spotifyOAuthTimer) clearInterval(spotifyOAuthTimer);
         spotifyOAuthTimer = setInterval(async () => {
@@ -2849,20 +2920,20 @@
     const lanIp = st.lan_ip || "определяется…";
     setMascot(
       "shield",
-      "Два важных пункта на 2 минуты, чтобы всё прошло с первого раза. Потом VPN можно спокойно включить обратно!",
+      "Два важных пункта на 2 минуты, чтобы всё прошло с первого раза. Если ты добавил ключ VPN — Жора сам скачает всё нужное без системного VPN!",
       "warn"
     );
 
     body.innerHTML = `<div class="wiz-inner">
       <div class="wiz-eyebrow">Перед поиском</div>
       <h1 class="wiz-title">Быстрая проверка за 10 секунд</h1>
-      <p class="wiz-lead">Из-за включённого VPN на компьютере локальная сеть иногда маскируется — лучше на пару минут его поставить на паузу.</p>
+      <p class="wiz-lead">Из-за стороннего VPN на компьютере локальная сеть и порт 53 блокируются — поставь его на паузу. Встроенный VPN Жоры продолжит работать тихо внутри приложения.</p>
 
       <div class="wiz-check-card">
         <span class="wiz-check-num">1</span>
         <div>
-          <h3>Выключи все VPN-клиенты на этом компьютере</h3>
-          <p>Happ, Amnezia, Clash, Outline, WireGuard — поставь на паузу или закрой в трее. После прошивки колонки можно снова включать.</p>
+          <h3>Выключи сторонние VPN-клиенты на этом компьютере</h3>
+          <p>Happ, Amnezia, Clash, Outline, WireGuard — поставь на паузу или закрой в трее. Встроенный VPN Жоры не мешает прошивке и сам скачает компоненты установки.</p>
         </div>
       </div>
 
@@ -3060,7 +3131,8 @@
       const inp = $("#wizManualIp", body);
       const resEl = $("#wizManualRes", body);
       const ip = (inp?.value || "").trim();
-      if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) {
+      const validIpv4 = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip) && ip.split(".").every((o) => Number(o) >= 0 && Number(o) <= 255);
+      if (!validIpv4) {
         if (resEl) {
           resEl.className = "notice err";
           resEl.textContent = "Введи корректный IPv4-адрес, например 192.168.0.115";
@@ -3072,9 +3144,20 @@
       }
       br.setConfigPath("station.ip", ip);
       selectedSpeaker = { ip, name: "Яндекс Станция", ready: false };
+      flashStarted = false;
+      flashLastJob = null;
+      flashLastStand = null;
+      flashLastError = "";
       await saveSilently();
       goToStep("flash_speaker");
     });
+    beforeNextStep = () => {
+      flashStarted = false;
+      flashLastJob = null;
+      flashLastStand = null;
+      flashLastError = "";
+      return true;
+    };
   }
 
   // ---------------- Live Provisioning Coach & Recovery Tree ----------------
@@ -3090,30 +3173,53 @@
     if (provInp) provInp.value = ip;
 
     flashStarted = true;
+    flashStarting = true;
     flashCleanupDone = false;
+    flashForceResetGuide = false;
     flashLastError = "";
     flashLastJob = null;
     flashLastStand = null;
     flashStandStartedAt = Date.now();
+    flashStandReadyAt = 0;
     renderFlashUI(body);
 
     const payload = br.collectProvisionPayload(ip);
     try {
-      const ins = await br.api("POST", "/api/provision/inspect", { ip });
-      if (ins?.platform) br.setConfigPath("station.platform", ins.platform);
-      if (ins?.mac) br.setConfigPath("station.mac", ins.mac);
-      if (ins?.reachable && ins?.is_root) {
-        await br.api("POST", "/api/provision/start", payload);
+      const curJob = await br.api("GET", "/api/provision/status").catch(() => null);
+      if (curJob?.ok && curJob.state === "running") {
+        flashLastJob = curJob;
       } else {
-        await br.api("POST", "/api/provision/stand/start", {
-          mode: "activate",
-          ip,
-          dhcp_auto: true,
-          target_mac: selectedSpeaker?.mac || br.getConfig()?.station?.mac || "",
-        });
+        const ins = await br.api("POST", "/api/provision/inspect", { ip });
+        if (ins?.platform) br.setConfigPath("station.platform", ins.platform);
+        if (ins?.mac) br.setConfigPath("station.mac", ins.mac);
+        if (ins?.reachable && ins?.is_root) {
+          const startRes = await br.api("POST", "/api/provision/start", payload);
+          if (!startRes?.ok) {
+            flashLastError = br.humanizeProvisionError(startRes?.error || "Не удалось запустить настройку колонки.");
+          }
+        } else {
+          const mac = selectedSpeaker?.mac || ins?.mac || br.getConfig()?.station?.mac || "";
+          const standRes = await br.api("POST", "/api/provision/stand/start", {
+            mode: "activate",
+            ip,
+            dhcp_auto: true,
+            mac,
+            target_mac: mac,
+          });
+          if (!standRes?.ok) {
+            flashLastError = br.humanizeProvisionError(standRes?.error || "Не удалось запустить стенд подключения.");
+          } else if (standRes?.status) {
+            flashLastStand = { ok: true, ...standRes.status };
+          }
+        }
       }
     } catch (err) {
       flashLastError = br.humanizeProvisionError(err?.message || "Не удалось запустить настройку колонки.");
+    } finally {
+      flashStarting = false;
+      if (isOpen && STEPS[curIdx] === "flash_speaker") {
+        renderFlashUI(body);
+      }
     }
 
     if (flashPollTimer) clearInterval(flashPollTimer);
@@ -3133,14 +3239,22 @@
         br.api("GET", "/api/provision/stand/status").catch(() => null),
         br.api("GET", "/api/provision/status").catch(() => null),
       ]);
-      if (standRes?.ok) flashLastStand = standRes;
+      if (standRes?.ok) {
+        flashLastStand = standRes;
+        if (standRes.server_ready && !flashStandReadyAt) {
+          flashStandReadyAt = Date.now();
+        }
+      }
       if (jobRes?.ok) flashLastJob = jobRes;
 
       // Auto-transition stand ADB detected -> startProvisionJob (keep DNS stand alive until router restore)
       if (standRes?.adb_detected && (!jobRes || jobRes.state === "idle")) {
         const ip = (standRes.detected_ip || selectedSpeaker?.ip || br.getConfig()?.station?.ip || "").trim();
         if (ip) {
-          await br.api("POST", "/api/provision/start", br.collectProvisionPayload(ip));
+          const startRes = await br.api("POST", "/api/provision/start", br.collectProvisionPayload(ip));
+          if (!startRes?.ok) {
+            flashLastError = br.humanizeProvisionError(startRes?.error || "Не удалось начать установку на колонку.");
+          }
         }
       }
       if (jobRes?.state === "done" && !flashCleanupDone) {
@@ -3164,6 +3278,10 @@
       startFlashFlow(body);
       return;
     }
+    if (!flashPollTimer && flashLastJob?.state !== "done") {
+      flashPollTimer = setInterval(() => pollFlashTick(body), 1600);
+      pollFlashTick(body);
+    }
     renderFlashUI(body);
   }
 
@@ -3172,9 +3290,14 @@
     const s = flashLastStand || {};
     const j = flashLastJob || {};
     const jobState = j.state || "";
+    updateExitButtonVisibility();
     const isWin = br.bootInfo?.platform === "win32";
     const ip = (selectedSpeaker?.ip || br.getConfig()?.station?.ip || "").trim();
     const elapsedSec = flashStandStartedAt ? Math.floor((Date.now() - flashStandStartedAt) / 1000) : 0;
+    if (s.server_ready && !flashStandReadyAt) {
+      flashStandReadyAt = Date.now();
+    }
+    const readyElapsedSec = flashStandReadyAt ? Math.floor((Date.now() - flashStandReadyAt) / 1000) : 0;
 
     // Determine exact stage, pose, speech, and percent
     let pct = 5;
@@ -3262,6 +3385,7 @@
           </div>
         </div>`;
     } else if (jobState === "running") {
+      flashForceResetGuide = false;
       pct = Math.max(12, Math.min(98, Number(j.percent || 18)));
       pose = "engineer";
       mood = "cyan";
@@ -3308,13 +3432,15 @@
       title = `Ставлю совместимую прошивку${ver ? ` (${ver})` : ""}`;
       subtitle = "Колонка перезагрузится сама, и я сразу продолжу установку Жоры.";
       stepLabels = ["Ставлю прошивку…", "Ожидание", "Ожидание", "Ожидание"];
-    } else if (s.tls_cert_rejected && !s.adb_detected) {
+    } else if ((s.tls_cert_rejected || flashForceResetGuide) && !s.adb_detected) {
       pct = 9;
       pose = "engineer";
       mood = "warn";
       const detectedPlat = flashResetModelOverride || s.factory_ota_platform || selectedSpeaker?.platform || br.getConfig()?.station?.platform || "yandexmini_2";
       const guide = br.getResetGuide(detectedPlat) || br.STATION_RESET_MODELS[0];
-      speech = `На колонке стоит свежая прошивка. Сделай сброс для «${guide.name}» по картинкам — я уже жду и сам всё поймаю!`;
+      speech = flashForceResetGuide
+        ? `Хорошо, давай сделаем сброс для «${guide.name}» по картинкам — я уже жду и сразу всё поймаю!`
+        : `На колонке стоит свежая прошивка. Сделай сброс для «${guide.name}» по картинкам — я уже жду и сам всё поймаю!`;
       title = `Нужен сброс ${guide.name}`;
       subtitle = "Три простых шага — после подключения к Wi-Fi Жора подхватит колонку сам.";
       stepLabels = ["Жду сброс…", "Ожидание", "Ожидание", "Ожидание"];
@@ -3351,29 +3477,71 @@
           </div>
         </div>`;
     } else if (s.server_ready) {
-      pct = s.dns_queries > 0 ? 8 : 5;
-      pose = "engineer";
-      mood = "cyan";
-      speech = s.dns_queries > 0
-        ? "Вижу колонку в сети! Открываю доступ — не выключай питание."
-        : "Сервер готов! Если через 15 секунд ничего не произойдёт — выдерни колонку из розетки на 5 секунд и включи обратно.";
-      stepLabels = [s.dns_queries > 0 ? "Открываю доступ…" : "Жду колонку…", "Ожидание", "Ожидание", "Ожидание"];
-      if (elapsedSec >= 35 && Number(s.dns_queries || 0) === 0) {
-        pose = "troubleshoot";
-        mood = "warn";
-        speech = "Роутер отвечает быстрее меня. Попробуй перезагрузить колонку ещё раз или настрой DNS роутера в 1 клик ниже!";
+      if (s.http_quasar_seen) {
+        pct = 10;
+        pose = "engineer";
+        mood = "cyan";
+        title = "Открываю доступ к колонке";
+        subtitle = "Колонка вышла на связь — осталось несколько секунд.";
+        speech = "Поймал колонку! Включаю доступ — не выключай питание, осталось пару секунд.";
+        stepLabels = ["Открываю доступ…", "Ожидание", "Ожидание", "Ожидание"];
+      } else if (Number(s.dns_queries || 0) > 0) {
+        pct = 8;
+        pose = "engineer";
+        mood = "warm";
+        title = "Перезагрузи колонку по питанию";
+        subtitle = "Я уже вижу колонку в сети! Перезагрузка запустит подключение к Жоре.";
+        speech = "Я уже вижу твою колонку в сети! Выдерни её из розетки на 5 секунд и включи обратно — дальше всё пойдёт само.";
+        stepLabels = ["Жду перезагрузку…", "Ожидание", "Ожидание", "Ожидание"];
         extraHtml = `
           <div class="wiz-recovery-box">
-            <div class="wiz-recovery-title">Колонка пока не отозвалась</div>
-            <p>Выдерни питание колонки на 5 секунд и включи обратно. Если не подхватится — переключимся на настройку через роутер (потом я сам всё верну).</p>
-            <div class="action-row compact">
-              <button type="button" class="btn secondary sm" id="wizOpenRouterHelp">Настроить через роутер</button>
-              ${isWin ? `<button type="button" class="btn ghost sm" id="wizStartHotspot">Через Wi-Fi компьютера</button>` : ""}
-            </div>
+            <div class="wiz-recovery-title">Выдерни питание колонки на 5 секунд и включи обратно</div>
+            <p>Колонка уже видит наш сервер, но обращается за настройкой только при включении. Окно не закрывай — после включения всё продолжится само.</p>
+            ${readyElapsedSec >= 75 ? `
+              <details class="subtle-details" style="margin-top:10px">
+                <summary>Если перезагрузка не помогла больше минуты…</summary>
+                <div class="details-body">
+                  <div class="action-row compact">
+                    <button type="button" class="btn secondary sm" id="wizShowResetGuide">Уже перезагружал — показать сброс</button>
+                    <button type="button" class="btn ghost sm" id="wizOpenRouterHelp">Через роутер</button>
+                  </div>
+                </div>
+              </details>` : ""}
+          </div>`;
+      } else {
+        pct = 5;
+        pose = "engineer";
+        mood = "warm";
+        title = "Перезагрузи колонку по питанию";
+        subtitle = "Выдерни кабель питания колонки на 5 секунд и вставь обратно — я сразу её поймаю.";
+        speech = "Сервер готов! Выдерни колонку из розетки на 5 секунд и включи обратно — я сам подхвачу её в сети.";
+        stepLabels = ["Жду перезагрузку…", "Ожидание", "Ожидание", "Ожидание"];
+        extraHtml = `
+          <div class="wiz-recovery-box">
+            <div class="wiz-recovery-title">Выдерни питание колонки на 5 секунд и включи обратно</div>
+            <p>Окно не закрывай — как только колонка загрузится, я автоматически продолжу настройку.</p>
+            ${readyElapsedSec >= 75 ? `
+              <details class="subtle-details" style="margin-top:10px">
+                <summary>Если перезагрузка не помогла больше минуты…</summary>
+                <div class="details-body">
+                  <div class="action-row compact">
+                    <button type="button" class="btn secondary sm" id="wizOpenRouterHelp">Настроить через роутер</button>
+                    ${isWin ? `<button type="button" class="btn ghost sm" id="wizStartHotspot">Через Wi-Fi компьютера</button>` : ""}
+                  </div>
+                </div>
+              </details>` : ""}
           </div>`;
       }
-    } else {
+    } else if (flashStarting || !s.running) {
       pct = 3;
+      pose = "engineer";
+      mood = "cyan";
+      title = "Подготавливаю подключение…";
+      subtitle = "Проверяю колонку и подготавливаю нужные компоненты.";
+      speech = "Секунду — проверяю колонку и готовлю всё для подключения. Сейчас появится запрос прав.";
+      stepLabels = ["Подготовка…", "Ожидание", "Ожидание", "Ожидание"];
+    } else {
+      pct = 4;
       pose = "shield";
       mood = "warm";
       speech = isWin
@@ -3444,6 +3612,10 @@
       flashStarted = false;
       startFlashFlow(body);
     });
+    $("#wizShowResetGuide", body)?.addEventListener("click", () => {
+      flashForceResetGuide = true;
+      renderFlashUI(body);
+    });
     $("#wizOpenRouterHelp", body)?.addEventListener("click", () => {
       flashRouterFormOpen = true;
       renderFlashUI(body);
@@ -3500,7 +3672,7 @@
           br.toast("DNS роутера успешно возвращён!", "ok");
           renderFlashUI(body);
         } else {
-          br.toast(res?.error || "Не удалось вернуть DNS — проверь вкладку «Колонка».", "warn");
+          br.toast(res?.error || "Не удалось вернуть DNS — проверь карточку колонки в Пункте управления.", "warn");
         }
       } finally {
         btn.disabled = false;
@@ -3515,19 +3687,22 @@
     $("#wizSendDiag", body)?.addEventListener("click", () => br.openReport?.("provision_error"));
 
     if (jobState === "done") {
+      updateChaptersLockState();
       setFooter({
         prevVisible: false,
         nextText: "Открыть Пункт управления →",
       });
     } else {
+      updateChaptersLockState();
       setFooter({
-        prevVisible: true,
+        prevVisible: !isFlashLocked(),
         prevText: "← К поиску",
         secText: "Отменить",
         secHandler: async () => {
           await br.api("POST", "/api/provision/stand/stop").catch(() => {});
           await br.api("POST", "/api/provision/cancel").catch(() => {});
           flashStarted = false;
+          flashStarting = false;
           close({ markDone: false });
         },
         nextVisible: false,
@@ -3540,6 +3715,7 @@
       await saveSilently();
       if (STEPS[curIdx] === "flash_speaker") {
         flashStarted = false;
+        flashStarting = false;
       }
       prevStep();
     });
@@ -3556,6 +3732,7 @@
       }
       if (stepId === "discover_speaker" && selectedSpeaker) {
         flashStarted = false;
+        flashStarting = false;
         nextStep();
         return;
       }

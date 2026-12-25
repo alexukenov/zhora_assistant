@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -85,6 +86,8 @@ func main() {
 	logFile := flag.String("log-file", "", "Optional rotating log file path (max ~1MB)")
 	showVer := flag.Bool("version", false, "Print version and exit")
 	testVPN := flag.Bool("test-vpn", false, "Start VPN (if enabled), verify outbound connectivity, and exit")
+	vpnProxyOnly := flag.Bool("vpn-proxy-only", false, "Run only the local VPN proxy (no LLM/Telegram HTTP server)")
+	watchStdin := flag.Bool("watch-stdin", false, "Exit cleanly when stdin is closed (prevents orphan processes)")
 	flag.Parse()
 
 	if *showVer {
@@ -113,20 +116,30 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	if *watchStdin {
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			stop()
+		}()
+	}
+
 	tracker := diag.NewTracker(cfg.RedactSecrets)
 	vpnMgr := vpn.NewManager()
+	emitProxyErr := func(msg string) {
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"ok":    false,
+			"error": cfg.RedactSecrets(msg),
+			"vpn":   vpnMgr.Status(),
+		})
+		os.Exit(1)
+	}
 	startVPNSync := func() {
 		if err := vpnMgr.Start(ctx, cfg.VPN); err != nil {
 			msg := cfg.RedactSecrets(err.Error())
 			log.Printf("[vpn] start failed: %s", msg)
 			tracker.RecordError("vpn", "start_failed", msg)
-			if *testVPN {
-				_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
-					"ok":    false,
-					"error": cfg.RedactSecrets(err.Error()),
-					"vpn":   vpnMgr.Status(),
-				})
-				os.Exit(1)
+			if *testVPN || *vpnProxyOnly {
+				emitProxyErr(err.Error())
 			}
 		} else {
 			st := vpnMgr.Status()
@@ -134,6 +147,21 @@ func main() {
 		}
 	}
 	deferredVPN := false
+	if *vpnProxyOnly {
+		if !cfg.VPN.Enabled || strings.TrimSpace(cfg.VPN.Config) == "" {
+			emitProxyErr("VPN не настроен")
+		}
+		startVPNSync()
+		defer func() { _ = vpnMgr.Stop() }()
+		st := vpnMgr.Status()
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"ok":           true,
+			"proxy_listen": st.ProxyListen,
+			"vpn":          st,
+		})
+		<-ctx.Done()
+		return
+	}
 	if cfg.VPN.Enabled && cfg.VPN.Config != "" {
 		if *testVPN || time.Now().Year() >= 2026 {
 			startVPNSync()

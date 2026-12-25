@@ -1698,6 +1698,31 @@ class TestAdbAndProvisioner(unittest.TestCase):
             self.assertFalse(st["factory_ota_active"])
             self.assertFalse(st["tls_cert_rejected"])
 
+    def test_http_quasar_seen_ignores_noise_and_generate_204(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = ZPROV.RootStandController()
+            ctrl._work_dir = Path(tmp)
+            log_dir = Path(tmp) / "log"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            stand_log = log_dir / "stand.log"
+            local_log = log_dir / "local.log"
+
+            stand_log.write_text("[*] DNS сервер слушает\n", encoding="utf-8")
+            local_log.write_text(
+                "2026-12-26 02:23:25 GET / от 172.19.0.1 -> 404 (браузерный шум)\n"
+                "[fd42:7a68:6f72:6100::abcd] HEAD /generate_204 UA=- -> 204\n",
+                encoding="utf-8",
+            )
+            st = ctrl.status_unlocked()
+            self.assertFalse(st["http_quasar_seen"])
+
+            local_log.write_text(
+                "2026-12-26 02:23:25 GET /get_sync_info?device_id=X -> 200\n",
+                encoding="utf-8",
+            )
+            st2 = ctrl.status_unlocked()
+            self.assertTrue(st2["http_quasar_seen"])
+
     def test_equasar_ota_download_shield(self):
         import importlib.util
         import struct
@@ -1784,6 +1809,59 @@ class TestAdbAndProvisioner(unittest.TestCase):
             mod.MODE_OTA_ONLY = old_ota
             mod.MODE_PASSTHROUGH = old_pt
             mod.BLOCK_OTA_CDN = old_block
+
+    def test_equasar_quasar_ru_spoofed_only_for_speaker(self):
+        import importlib.util
+        import struct
+        from unittest import mock
+
+        eq_path = Path(__file__).resolve().parent.parent / "provisioner" / "equasar" / "equasar_server.py"
+        spec = importlib.util.spec_from_file_location("test_eq_quasar_ru_mod", str(eq_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def _query(name: str, qtype: int = 1) -> bytes:
+            labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in name.split(".")) + b"\x00"
+            return b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + labels + struct.pack("!HH", qtype, 1)
+
+        fake_fwd = b"\x12\x34\x81\x80\x00\x01\x00\x00\x00\x00\x00\x00"
+        old_targets = set(mod.TARGET_SPEAKER_IPS)
+        old_ula = mod.ACTIVE_ULA_IPV6
+        try:
+            mod.TARGET_SPEAKER_IPS.clear()
+            mod.TARGET_SPEAKER_IPS.add("192.168.0.114")
+            mod.ACTIVE_ULA_IPV6 = "fd42:7a68:6f72:6100::1"
+
+            # Global DNS_NAMES stays clean (phones on Router DNS mode must still reach real Yandex)
+            self.assertNotIn(b"quasar.yandex.ru", mod.DNS_NAMES)
+            with mock.patch.object(mod, "_dns_forward", return_value=fake_fwd) as m_fwd, \
+                 mock.patch.object(mod, "_best_ips", return_value=["192.168.0.133"]):
+                # Unknown IPv4 (e.g. user's phone) -> forwarded
+                resp_phone = mod._dns_handle(_query("quasar.yandex.ru", 1), "192.168.0.50")
+                self.assertEqual(resp_phone, fake_fwd)
+                m_fwd.assert_called_once()
+
+                # Speaker IPv6 link-local & ULA -> spoofed (both A and AAAA)
+                for sp_ip in (
+                    "fe80::3e0b:4fff:fedd:51f2",
+                    "fd42:7a68:6f72:6100:51ed:8286:6b9c:7d9a",
+                ):
+                    r_a = mod._dns_handle(_query("quasar.yandex.ru", 1), sp_ip)
+                    self.assertEqual(struct.unpack("!H", r_a[6:8])[0], 1)
+                    self.assertEqual(r_a[-4:], socket.inet_aton("192.168.0.133"))
+                    r_aaaa = mod._dns_handle(_query("quasar.yandex.ru", 28), sp_ip)
+                    self.assertEqual(struct.unpack("!H", r_aaaa[6:8])[0], 1)
+                    self.assertEqual(r_aaaa[-16:], socket.inet_pton(socket.AF_INET6, "fd42:7a68:6f72:6100::1"))
+
+                # Known speaker IPv4 -> spoofed A
+                r_v4 = mod._dns_handle(_query("quasar.yandex.ru", 1), "192.168.0.114")
+                self.assertEqual(struct.unpack("!H", r_v4[6:8])[0], 1)
+                self.assertEqual(r_v4[-4:], socket.inet_aton("192.168.0.133"))
+                self.assertEqual(m_fwd.call_count, 1)
+        finally:
+            mod.TARGET_SPEAKER_IPS.clear()
+            mod.TARGET_SPEAKER_IPS.update(old_targets)
+            mod.ACTIVE_ULA_IPV6 = old_ula
 
     def test_router_auto_dns_supported_flag_and_drivers(self):
         import hashlib

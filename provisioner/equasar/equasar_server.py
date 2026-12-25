@@ -891,7 +891,8 @@ class EquasarHandler(http.server.BaseHTTPRequestHandler):
         is_column = (
             (COLUMN_ID in self.path)
             or (self.client_address[0] in COLUMN_IPS)
-            or any(k in ua_l for k in ("yandexstation", "yandexmicro", "yandexmini", "yandexmidi"))
+            or _is_speaker_dns_client(self.client_address[0])
+            or any(k in ua_l for k in ("yandexstation", "yandexmicro", "yandexmini", "yandexmidi", "cucumber"))
             # станция иногда приходит без User-Agent — узнаём по характерным параметрам
             or ("platform=yandex" in path_l)
             or (path_l.startswith("/get_sync_info") and "device_id=" in path_l)
@@ -1269,9 +1270,35 @@ class EquasarHandler(http.server.BaseHTTPRequestHandler):
 
 # --- встроенный DNS (Windows: dnsmasq там нет) ---
 DNS_NAMES = {b"quasar.yandex.net", b"scbh.yandex.net"}
+SPEAKER_ONLY_DNS_NAMES = {b"quasar.yandex.ru"}
+TARGET_SPEAKER_IPS = set()
+_ACTIVE_DHCP_SRV = None
 OTA_BLOCK_EXACT = {b"quasar.s3.yandex.net", b"storage.mds.yandex.net"}
 OTA_BLOCK_SUFFIXES = (b".cdn.yandex.net",)
 BLOCK_OTA_CDN = os.environ.get("EQUASAR_BLOCK_OTA_CDN") == "1"
+
+
+def _is_speaker_dns_client(client_ip):
+    ip = str(client_ip or "").strip().split("%", 1)[0].lower()
+    if not ip:
+        return False
+    if ip.startswith("fd42:7a68:6f72:6100:") or ip.startswith("fe80:"):
+        return True
+    if ip in TARGET_SPEAKER_IPS or ip in COLUMN_IPS:
+        return True
+    if _ACTIVE_DHCP_SRV is not None:
+        cur = str(getattr(_ACTIVE_DHCP_SRV, "target_ip", "") or "").strip().lower()
+        if cur and ip == cur:
+            return True
+    return False
+
+
+def _should_spoof_dns(qname, client_ip=None):
+    if qname in DNS_NAMES:
+        return True
+    if qname in SPEAKER_ONLY_DNS_NAMES and _is_speaker_dns_client(client_ip):
+        return True
+    return False
 
 
 def _is_ota_download_domain(qname):
@@ -1463,7 +1490,7 @@ def _best_ips(client_ip=None):
 
 def _dns_handle(query, client_ip=None):
     qname, qtype = _dns_qname(query)
-    if qname in DNS_NAMES:
+    if _should_spoof_dns(qname, client_ip):
         if qtype == 28 and ACTIVE_ULA_IPV6 and client_ip and ":" in str(client_ip):
             log_dns(f"{client_ip} AAAA {_dns_name(qname)} -> {ACTIVE_ULA_IPV6}")
             return _dns_reply(query, an_ipv6=[ACTIVE_ULA_IPV6])
@@ -1504,7 +1531,7 @@ def _send_forwarded(sock, data, addr):
 
 def _dns_dispatch_udp(sock, data, addr):
     qname, qtype = _dns_qname(data)
-    if (qname in DNS_NAMES) or _should_block_ota_domain(qname) or (qtype == 28 and ACTIVE_ULA_IPV6):
+    if _should_spoof_dns(qname, addr[0]) or _should_block_ota_domain(qname) or (qtype == 28 and ACTIVE_ULA_IPV6):
         sock.sendto(_dns_handle(data, addr[0]), addr)
         return
     _get_dns_fwd_pool().submit(_send_forwarded, sock, data, addr)
@@ -1996,7 +2023,9 @@ def main():
     dhcp_mac = (args.dhcp_target_mac or os.environ.get("EQUASAR_DHCP_TARGET_MAC") or "").strip()
     gateway_ip = (args.gateway_ip or os.environ.get("EQUASAR_GATEWAY_IP") or "").strip()
     local_for_dhcp = (local_ips() or [LOCAL_IP])[0]
+    global _ACTIVE_DHCP_SRV
     if dhcp_ip:
+        TARGET_SPEAKER_IPS.add(dhcp_ip.lower())
         here = os.path.dirname(os.path.abspath(__file__))
         if here not in sys.path:
             sys.path.insert(0, here)
@@ -2013,6 +2042,7 @@ def main():
                 on_activity_fn=lambda ev: rdnss_srv.trigger_burst(f"dhcp-{ev.lower()}") if rdnss_srv is not None else None,
                 on_mac_learned_fn=lambda mac_b: rdnss_srv.set_target_mac(mac_b) if rdnss_srv is not None else None,
             )
+            _ACTIVE_DHCP_SRV = dhcp_srv
         except Exception as exc:
             print(f"[!] Локальный DHCP: {exc}", flush=True)
             dhcp_srv = None
@@ -2032,8 +2062,9 @@ def main():
             rdnss_srv = None
 
     def _stop_helpers():
-        global ACTIVE_ULA_IPV6
+        global ACTIVE_ULA_IPV6, _ACTIVE_DHCP_SRV
         ACTIVE_ULA_IPV6 = ""
+        _ACTIVE_DHCP_SRV = None
         for s in list(ula_dns_socks):
             try:
                 s.close()

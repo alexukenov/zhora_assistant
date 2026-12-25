@@ -225,6 +225,14 @@
     }
   }
 
+  function openAuthWindow(opts) {
+    if (window.zhoraDesktop?.openAuthWindow) {
+      return window.zhoraDesktop.openAuthWindow(opts);
+    }
+    if (opts?.url) openExternal(opts.url);
+    return Promise.resolve({ ok: true, mode: "external" });
+  }
+
   async function copyText(text, label = "Скопировано") {
     try {
       await navigator.clipboard.writeText(text);
@@ -488,7 +496,7 @@
     const ip = (config?.station?.ip || "").trim();
     if (!ip) {
       toast("Сначала подключи колонку", "warn");
-      window.ZHORA_WIZARD?.open("discover_speaker");
+      window.ZHORA_WIZARD?.open("discover_speaker", { fromControlPanel: true });
       return { ok: false, error: "no_station" };
     }
     const prev = button ? button.textContent : "";
@@ -538,13 +546,28 @@
       modeBadge.textContent = isStandaloneMode() ? "Автономно 24/7" : "Вместе с ПК";
     }
     if (!btn || !lbl) return;
-    if (isStandaloneMode()) {
-      const hasIp = Boolean((config?.station?.ip || "").trim());
-      if (!hasIp) {
-        btn.className = "btn primary sm cp-sync-btn";
-        lbl.textContent = "Подключить колонку";
+    const hasIp = Boolean((config?.station?.ip || "").trim());
+    if (!hasIp) {
+      btn.className = "btn primary sm cp-sync-btn";
+      lbl.textContent = "Подключить колонку";
+      if (cta) {
+        cta.textContent = "Найти колонку";
+        cta.classList.remove("hidden");
+      }
+    } else if (isStandaloneMode()) {
+      const healthy = Boolean(lastInspectInfo?.reachable && lastInspectInfo?.quasar_bridge_healthy);
+      if (lastInspectInfo && !lastInspectInfo.reachable) {
+        btn.className = "btn secondary sm cp-sync-btn";
+        lbl.textContent = "Нет связи";
         if (cta) {
           cta.textContent = "Найти колонку";
+          cta.classList.remove("hidden");
+        }
+      } else if (lastInspectInfo && !lastInspectInfo.quasar_bridge_healthy) {
+        btn.className = "btn primary sm cp-sync-btn is-dirty";
+        lbl.textContent = "Настроить колонку";
+        if (cta) {
+          cta.textContent = "Настроить колонку";
           cta.classList.remove("hidden");
         }
       } else if (standaloneNeedsSync) {
@@ -554,9 +577,13 @@
           cta.textContent = "Загрузить в колонку";
           cta.classList.remove("hidden");
         }
-      } else {
+      } else if (healthy) {
         btn.className = "btn secondary sm cp-sync-btn is-synced";
         lbl.textContent = "На колонке ✓";
+        if (cta) cta.classList.add("hidden");
+      } else {
+        btn.className = "btn secondary sm cp-sync-btn";
+        lbl.textContent = "Проверка…";
         if (cta) cta.classList.add("hidden");
       }
     } else {
@@ -800,8 +827,8 @@
     `;
 
     host.querySelector('[data-toggle-card="speaker"]')?.addEventListener("click", () => toggleCard("speaker"));
-    $("#spOpenWizard", host)?.addEventListener("click", () => window.ZHORA_WIZARD?.open("discover_speaker"));
-    $("#spReconfigure", host)?.addEventListener("click", () => window.ZHORA_WIZARD?.open("discover_speaker"));
+    $("#spOpenWizard", host)?.addEventListener("click", () => window.ZHORA_WIZARD?.open("discover_speaker", { fromControlPanel: true }));
+    $("#spReconfigure", host)?.addEventListener("click", () => window.ZHORA_WIZARD?.open("discover_speaker", { fromControlPanel: true }));
     $("#spRefresh", host)?.addEventListener("click", async () => {
       await refreshSpeakerInspect();
       toast("Статус обновлён", "ok");
@@ -870,6 +897,7 @@
     } finally {
       speakerInspectInFlight = false;
       updateSpeakerPill();
+      updateSyncUI();
       updateContextualBanners();
       if (activeCardId !== "speaker") {
         renderSpeakerCard();
@@ -1432,10 +1460,25 @@
         renderLlmBody(body);
       });
     });
-    $("#cpGetGeminiKey", body)?.addEventListener("click", () => openExternal("https://aistudio.google.com/apikey"));
+    $("#cpGetGeminiKey", body)?.addEventListener("click", () => openAuthWindow({ url: "https://aistudio.google.com/apikey", title: "Google AI Studio — ключ Gemini" }));
     $("#cpTestLlm", body)?.addEventListener("click", async (e) => {
       const btn = e.currentTarget;
       const resEl = $("#cpResLlm", body);
+      const apiKey = (config?.llm?.api_key || "").trim();
+      if (!apiKey) {
+        resEl.className = "notice err";
+        resEl.textContent = "Сначала вставь API-ключ нейросети.";
+        resEl.classList.remove("hidden");
+        $("#cpLlmKey", body)?.focus();
+        return;
+      }
+      if ((config?.llm?.provider || "gemini") === "openai_compatible" && !(config?.llm?.base_url || "").trim()) {
+        resEl.className = "notice err";
+        resEl.textContent = "Укажи Base URL сервера нейросети.";
+        resEl.classList.remove("hidden");
+        $("#cpLlmBase", body)?.focus();
+        return;
+      }
       btn.disabled = true;
       resEl.className = "notice";
       resEl.textContent = "Проверяю ключ…";
@@ -1695,7 +1738,7 @@
           if (res?.ok) {
             const cfgRes = await api("GET", "/api/config");
             if (cfgRes?.ok && cfgRes.config) config = cfgRes.config;
-            standaloneNeedsSync = isStandaloneMode();
+            standaloneNeedsSync = isStandaloneMode() && Boolean((config?.station?.ip || "").trim());
             updateSyncUI();
             updateAllCardHeaders();
             renderSpeakerCard();
@@ -1718,7 +1761,7 @@
         await api("POST", "/api/yandex-music/disconnect", {});
         const cfgRes = await api("GET", "/api/config");
         if (cfgRes?.ok && cfgRes.config) config = cfgRes.config;
-        standaloneNeedsSync = isStandaloneMode();
+        standaloneNeedsSync = isStandaloneMode() && Boolean((config?.station?.ip || "").trim());
         updateSyncUI();
         updateAllCardHeaders();
         renderSpeakerCard();
@@ -1726,7 +1769,7 @@
         toast("Яндекс Музыка отключена", "info");
       });
     } else {
-      const redirectUri = "http://127.0.0.1:8786/api/spotify/oauth/callback";
+      const redirectUri = "http://127.0.0.1:8888/callback";
       pane.innerHTML = `
         <div class="wiz-step-stack">
           <div class="wiz-mini-step ${spKeysOk ? "is-done" : ""}">
@@ -1776,11 +1819,17 @@
 
       bindAutoInputs(pane);
       bindEyeToggles(pane);
-      $("#cpSpDash", pane)?.addEventListener("click", () => openExternal("https://developer.spotify.com/dashboard"));
+      $("#cpSpDash", pane)?.addEventListener("click", () => openAuthWindow({ url: "https://developer.spotify.com/dashboard", title: "Spotify Developer Dashboard" }));
       $("#cpCopySpUri", pane)?.addEventListener("click", () => copyText(redirectUri, "Redirect URI скопирован"));
       $("#cpTestSp", pane)?.addEventListener("click", async (e) => {
         const btn = e.currentTarget;
         const resEl = $("#cpResSp", pane);
+        if (!(config?.spotify?.client_id || "").trim() || !(config?.spotify?.client_secret || "").trim()) {
+          resEl.className = "notice err";
+          resEl.textContent = "Сначала заполни Client ID и Client Secret из Spotify Dashboard.";
+          resEl.classList.remove("hidden");
+          return;
+        }
         btn.disabled = true;
         resEl.className = "notice";
         resEl.textContent = "Проверяю Spotify…";
@@ -1825,7 +1874,11 @@
             btn.disabled = false;
             return;
           }
-          openExternal(res.auth_url);
+          openAuthWindow({
+            url: res.auth_url,
+            title: "Вход в Spotify",
+            closeOnUrlPrefix: "http://127.0.0.1:8888/callback",
+          });
           stEl.textContent = "Жду подтверждения в браузере…";
           if (spotifyOAuthPollTimer) clearInterval(spotifyOAuthPollTimer);
           spotifyOAuthPollTimer = setInterval(async () => {
@@ -1836,7 +1889,7 @@
                 spotifyOAuthPollTimer = null;
                 const cfgRes = await api("GET", "/api/config");
                 if (cfgRes?.ok && cfgRes.config) config = cfgRes.config;
-                standaloneNeedsSync = isStandaloneMode();
+                standaloneNeedsSync = isStandaloneMode() && Boolean((config?.station?.ip || "").trim());
                 updateSyncUI();
                 updateAllCardHeaders();
                 renderMusicBody(body);
@@ -1861,7 +1914,7 @@
         await api("POST", "/api/spotify/oauth/disconnect", {});
         const cfgRes = await api("GET", "/api/config");
         if (cfgRes?.ok && cfgRes.config) config = cfgRes.config;
-        standaloneNeedsSync = isStandaloneMode();
+        standaloneNeedsSync = isStandaloneMode() && Boolean((config?.station?.ip || "").trim());
         updateSyncUI();
         updateAllCardHeaders();
         renderMusicBody(body);
@@ -1946,6 +1999,13 @@
     $("#cpTgConnect", body)?.addEventListener("click", async (e) => {
       const btn = e.currentTarget;
       const resEl = $("#cpResTg", body);
+      if (!(config?.telegram_bot?.bot_token || "").trim()) {
+        resEl.className = "notice err";
+        resEl.textContent = "Сначала вставь токен бота от @BotFather.";
+        resEl.classList.remove("hidden");
+        $("#cpTgTok", body)?.focus();
+        return;
+      }
       btn.disabled = true;
       resEl.className = "notice info";
       resEl.textContent = "Ищу твой чат и отправляю тест…";
@@ -2190,6 +2250,12 @@
     $("#cpTrkTest", body)?.addEventListener("click", async (e) => {
       const btn = e.currentTarget;
       const resEl = $("#cpResTrk", body);
+      if (!(config?.tracker?.org_id || "").trim() || !(config?.tracker?.oauth_token || "").trim()) {
+        resEl.className = "notice err";
+        resEl.textContent = "Сначала укажи ID организации и OAuth-токен Трекера.";
+        resEl.classList.remove("hidden");
+        return;
+      }
       btn.disabled = true;
       resEl.className = "notice";
       resEl.textContent = "Проверяю Трекер…";
@@ -2263,6 +2329,10 @@
     });
     $("#cpGlCancel", body)?.addEventListener("click", () => { glEditing = false; renderGitlabBody(body); });
     $("#cpGlSaveNoCheck", body)?.addEventListener("click", async () => {
+      if (!(config?.gitlab?.host || "").trim() || !(config?.gitlab?.token || "").trim()) {
+        toast("Укажи адрес GitLab и токен доступа", "warn");
+        return;
+      }
       setPath(config, "gitlab.enabled", true);
       glEditing = false;
       await saveConfig(true, true, true);
@@ -2272,6 +2342,12 @@
     $("#cpGlTest", body)?.addEventListener("click", async (e) => {
       const btn = e.currentTarget;
       const resEl = $("#cpResGl", body);
+      if (!(config?.gitlab?.host || "").trim() || !(config?.gitlab?.token || "").trim()) {
+        resEl.className = "notice err";
+        resEl.textContent = "Сначала укажи адрес GitLab и токен доступа.";
+        resEl.classList.remove("hidden");
+        return;
+      }
       btn.disabled = true;
       resEl.className = "notice";
       resEl.textContent = "Проверяю GitLab…";
@@ -2525,9 +2601,13 @@
     });
 
     $("#btnTopSync")?.addEventListener("click", async (e) => {
+      if (!(config?.station?.ip || "").trim()) {
+        window.ZHORA_WIZARD?.open("discover_speaker", { fromControlPanel: true });
+        return;
+      }
       if (isStandaloneMode()) {
-        if (!(config?.station?.ip || "").trim()) {
-          window.ZHORA_WIZARD?.open("discover_speaker");
+        if (lastInspectInfo && (!lastInspectInfo.reachable || !lastInspectInfo.quasar_bridge_healthy)) {
+          window.ZHORA_WIZARD?.open("discover_speaker", { fromControlPanel: true });
           return;
         }
         await syncStandaloneToStation({ button: e.currentTarget });
@@ -2539,15 +2619,15 @@
     });
 
     $("#btnMascotAction")?.addEventListener("click", async (e) => {
-      if (!(config?.station?.ip || "").trim()) {
-        window.ZHORA_WIZARD?.open("discover_speaker");
+      if (!(config?.station?.ip || "").trim() || (lastInspectInfo && (!lastInspectInfo.reachable || !lastInspectInfo.quasar_bridge_healthy))) {
+        window.ZHORA_WIZARD?.open("discover_speaker", { fromControlPanel: true });
       } else {
         await syncStandaloneToStation({ button: e.currentTarget });
       }
     });
 
-    $("#menuOpenWizard")?.addEventListener("click", () => { closeMenu(); window.ZHORA_WIZARD?.open("welcome"); });
-    $("#menuChangeSpeaker")?.addEventListener("click", () => { closeMenu(); window.ZHORA_WIZARD?.open("discover_speaker"); });
+    $("#menuOpenWizard")?.addEventListener("click", () => { closeMenu(); window.ZHORA_WIZARD?.open("welcome", { fromControlPanel: true }); });
+    $("#menuChangeSpeaker")?.addEventListener("click", () => { closeMenu(); window.ZHORA_WIZARD?.open("discover_speaker", { fromControlPanel: true }); });
     $("#menuOpenDiag")?.addEventListener("click", () => { closeMenu(); openDiagDialog("logs"); });
     $("#menuDonate")?.addEventListener("click", () => {
       closeMenu();
@@ -2646,6 +2726,7 @@
     window.ZHORA_WIZARD_BRIDGE = {
       api,
       openExternal,
+      openAuthWindow,
       toast,
       yandexMusicAuth: () => window.zhoraDesktop?.yandexMusicAuth?.(),
       get bootInfo() { return bootInfo; },
@@ -2713,18 +2794,23 @@
 
     await refreshStatus();
     refreshRouterStatus();
-    if ((config?.station?.ip || "").trim()) {
-      refreshSpeakerInspect();
+    const hasConfiguredIp = Boolean((config?.station?.ip || "").trim());
+    if (hasConfiguredIp) {
+      await refreshSpeakerInspect();
     }
 
-    // Launch fullscreen storytelling wizard automatically on first run
+    // Launch fullscreen storytelling wizard automatically on first run or incomplete setup
     const wizDone = (() => {
       try { return localStorage.getItem("zhora_wizard_done") === "1"; } catch { return false; }
     })();
-    if (!wizDone && !config?.llm?.api_key?.trim() && !config?.station?.ip?.trim()) {
-      window.ZHORA_WIZARD?.open("welcome");
-    } else if (!config?.llm?.api_key?.trim()) {
-      window.ZHORA_WIZARD?.open("ai_brain");
+    if (!wizDone) {
+      if (hasConfiguredIp && lastInspectInfo?.reachable && lastInspectInfo?.quasar_bridge_healthy) {
+        try { localStorage.setItem("zhora_wizard_done", "1"); } catch {}
+      } else if (!config?.llm?.api_key?.trim() && !hasConfiguredIp) {
+        window.ZHORA_WIZARD?.open("welcome", { fromControlPanel: false });
+      } else {
+        window.ZHORA_WIZARD?.open("discover_speaker", { fromControlPanel: false });
+      }
     }
 
     statusTimer = setInterval(refreshStatus, 6000);

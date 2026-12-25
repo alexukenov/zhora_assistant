@@ -192,6 +192,47 @@ function callControl(method, endpoint) {
   });
 }
 
+function fetchAppVpnStatus() {
+  if (!controlUrl) return Promise.resolve({ active: false, proxy_url: "" });
+  return new Promise((resolve) => {
+    let url;
+    try {
+      url = new URL(`${controlUrl}/api/app-vpn/status`);
+    } catch {
+      resolve({ active: false, proxy_url: "" });
+      return;
+    }
+    const req = http.request({
+      hostname: url.hostname,
+      port: url.port,
+      path: url.pathname,
+      method: "GET",
+      headers: { "X-Zhora-Token": controlToken },
+      timeout: 2000,
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        try {
+          const data = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+          resolve({
+            active: Boolean(data?.active && data?.proxy_url),
+            proxy_url: String(data?.proxy_url || "").trim(),
+          });
+        } catch {
+          resolve({ active: false, proxy_url: "" });
+        }
+      });
+    });
+    req.on("timeout", () => {
+      req.destroy();
+      resolve({ active: false, proxy_url: "" });
+    });
+    req.on("error", () => resolve({ active: false, proxy_url: "" }));
+    req.end();
+  });
+}
+
 function createTray() {
   const iconPath = path.join(__dirname, "assets", "tray-icon.png");
   let img = fs.existsSync(iconPath) ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
@@ -409,6 +450,102 @@ function registerIpc() {
       return shell.openExternal(url.trim());
     }
     return false;
+  });
+
+  ipcMain.handle("zhora:open-auth-window", async (_evt, opts = {}) => {
+    const targetUrl = String(opts?.url || "").trim();
+    if (!/^https?:\/\//i.test(targetUrl)) {
+      return { ok: false, error: "Invalid URL" };
+    }
+    if (opts?.forceSystemBrowser) {
+      await shell.openExternal(targetUrl);
+      return { ok: true, mode: "external" };
+    }
+    const vpnSt = await fetchAppVpnStatus();
+    if (!vpnSt?.active || !vpnSt?.proxy_url) {
+      await shell.openExternal(targetUrl);
+      return { ok: true, mode: "external" };
+    }
+
+    const partition = "persist:zhora-vpn-web";
+    const webSession = session.fromPartition(partition);
+    try {
+      await webSession.setProxy({
+        proxyRules: vpnSt.proxy_url,
+        proxyBypassRules: "127.0.0.1,localhost,<local>",
+      });
+    } catch {
+      await shell.openExternal(targetUrl);
+      return { ok: true, mode: "external" };
+    }
+
+    const win = new BrowserWindow({
+      width: 980,
+      height: 740,
+      title: String(opts?.title || "Станция Жора — вход"),
+      parent: mainWindow || undefined,
+      modal: false,
+      autoHideMenuBar: true,
+      backgroundColor: "#141210",
+      webPreferences: {
+        partition,
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: true,
+      },
+    });
+
+    const wc = win.webContents;
+    try {
+      wc.setUserAgent(wc.getUserAgent().replace(/\s*Electron\/[^\s]+/i, ""));
+    } catch {
+      // ignore UA errors
+    }
+
+    wc.setWindowOpenHandler(({ url: childUrl }) => {
+      if (typeof childUrl === "string" && /^https?:\/\//i.test(childUrl)) {
+        wc.loadURL(childUrl).catch(() => {});
+      }
+      return { action: "deny" };
+    });
+
+    wc.on("context-menu", (_event, params) => {
+      const items = [];
+      if (params?.selectionText) {
+        items.push({ role: "copy", label: "Копировать" });
+      }
+      if (params?.isEditable) {
+        items.push({ role: "paste", label: "Вставить" });
+      }
+      items.push({ role: "selectAll", label: "Выделить всё" });
+      items.push({ type: "separator" });
+      items.push({
+        label: "Открыть в обычном браузере",
+        click: () => {
+          const cur = wc.getURL() || targetUrl;
+          if (/^https?:\/\//i.test(cur)) shell.openExternal(cur);
+        },
+      });
+      Menu.buildFromTemplate(items).popup({ window: win });
+    });
+
+    const closePrefix = String(opts?.closeOnUrlPrefix || "").trim();
+    if (closePrefix) {
+      let closing = false;
+      wc.on("did-finish-load", () => {
+        if (closing || win.isDestroyed()) return;
+        const curUrl = wc.getURL() || "";
+        if (curUrl.startsWith(closePrefix)) {
+          closing = true;
+          setTimeout(() => {
+            if (!win.isDestroyed()) win.close();
+          }, 900);
+        }
+      });
+    }
+
+    win.loadURL(targetUrl).catch(() => {});
+    return { ok: true, mode: "proxied" };
   });
 
   ipcMain.handle("zhora:select-file", async (_evt, opts = {}) => {

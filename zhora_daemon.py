@@ -35,6 +35,7 @@ BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
+import zhora_app_vpn as ZAPPVPN
 import zhora_config as ZC
 import zhora_diagnostics as ZDIAG
 import zhora_discovery as ZDISC
@@ -371,7 +372,7 @@ def _http_json(url: str, data: dict | None = None, headers: dict | None = None, 
         hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=hdrs, method="POST" if body is not None else "GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with ZAPPVPN.open_url(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8") or "{}"
             return resp.status, json.loads(raw)
     except urllib.error.HTTPError as e:
@@ -418,7 +419,7 @@ def test_llm(params: dict) -> dict:
     except Exception as exc:
         return {
             "ok": False,
-            "error": f"Нет соединения ({type(exc).__name__}). Если ты в РФ, для Gemini API обычно нужен включённый VPN на компьютере.",
+            "error": f"Нет соединения ({type(exc).__name__}). Если ты в РФ, добавь ключ VPN на шаге «Доступ к сервисам» (или включи VPN).",
         }
 
 
@@ -452,9 +453,9 @@ def test_station(params: dict) -> dict:
 
 
 def _spotify_oauth_http(req: urllib.request.Request, timeout: float = 12.0) -> bytes:
-    """Open a Spotify OAuth request directly, falling back to local lan-vpn-proxy if available."""
+    """Open a Spotify OAuth request via APP_VPN when active, falling back to local lan-vpn-proxy."""
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with ZAPPVPN.open_url(req, timeout=timeout) as resp:
             return resp.read()
     except urllib.error.HTTPError:
         raise
@@ -730,7 +731,7 @@ def test_spotify(params: dict) -> dict:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=8.0) as r:
+        with ZAPPVPN.open_url(req, timeout=8.0) as r:
             d = json.loads(r.read().decode("utf-8"))
         return {"ok": bool(d.get("access_token")), "expires_in": d.get("expires_in")}
     except urllib.error.HTTPError as e:
@@ -897,7 +898,7 @@ def test_calendar(params: dict) -> dict:
     for feed in feeds:
         try:
             req = urllib.request.Request(feed["url"], headers={"User-Agent": "StationZhoraCalendar/1.0"})
-            with urllib.request.urlopen(req, timeout=10.0) as resp:
+            with ZAPPVPN.open_url(req, timeout=10.0) as resp:
                 raw = resp.read()
             cal = icalendar.Calendar.from_ical(raw)
             evs = recurring_ical_events.of(cal).between(now, end)
@@ -1271,7 +1272,7 @@ def search_cities(query: str) -> dict:
     )
     req = urllib.request.Request(url, headers={"User-Agent": "StationZhora/1.0"})
     try:
-        with urllib.request.urlopen(req, timeout=4.0) as resp:
+        with ZAPPVPN.open_url(req, timeout=4.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except Exception:
         ql = q_norm.lower()
@@ -1616,6 +1617,10 @@ def make_handler(manager: ServiceManager, control_token: str):
                     self._send(200, search_cities(q))
                     return
 
+                if path == "/api/app-vpn/status" and method == "GET":
+                    self._send(200, {"ok": True, **ZAPPVPN.APP_VPN.status()})
+                    return
+
                 if path == "/api/status" and method == "GET":
                     cfg = ZC.load_config()
                     services = manager.status_snapshot()
@@ -1631,6 +1636,7 @@ def make_handler(manager: ServiceManager, control_token: str):
                         "data_dir": str(ZC.get_data_dir()),
                         "lan_ip": ZC.detect_lan_ip(st.get("ip", "")),
                         "services": services,
+                        "app_vpn": ZAPPVPN.APP_VPN.status(),
                         "engine_error": llm_err,
                         "ports_conflict": ports_conflict,
                         "setup_progress": compute_setup_progress(cfg, services),
@@ -1690,6 +1696,7 @@ def make_handler(manager: ServiceManager, control_token: str):
                     JT.TZ = ZC.get_tz(saved)
                     manager.sync_all(saved, restart_running=bool(body.get("restart", False)))
                     PC_BRIDGE.sync(saved)
+                    ZAPPVPN.APP_VPN.sync(saved)
                     LOG_BUFFER.append("[daemon] configuration saved")
                     self._send(200, {"ok": True, "config": saved, "services": manager.status_snapshot()})
                     return
@@ -1724,7 +1731,7 @@ def make_handler(manager: ServiceManager, control_token: str):
                         cfg,
                         trigger=trigger,
                         stand_status=ROOT_STAND.status(),
-                        provision_status=PROVISION_JOB.status(),
+                        provision_status=PROVISION_MGR.status(),
                         inspect_info=LAST_INSPECT_INFO,
                         recent_logs=LOG_BUFFER.get(200),
                         app_version=ZC.APP_VERSION,
@@ -1743,7 +1750,7 @@ def make_handler(manager: ServiceManager, control_token: str):
                         cfg,
                         trigger=trigger,
                         stand_status=ROOT_STAND.status(),
-                        provision_status=PROVISION_JOB.status(),
+                        provision_status=PROVISION_MGR.status(),
                         inspect_info=LAST_INSPECT_INFO,
                         recent_logs=LOG_BUFFER.get(200),
                         app_version=ZC.APP_VERSION,
@@ -2053,15 +2060,20 @@ def make_handler(manager: ServiceManager, control_token: str):
                 if path == "/api/provision/vpn/test" and method == "POST":
                     body = self._read_json()
                     cfg = ZC.load_config()
+                    raw_vpn_cfg = str(body.get("config") or "")
                     ip = str(body.get("ip") or (cfg.get("station") or {}).get("ip") or "").strip()
-                    self._send(
-                        200,
-                        ZPROV.test_standalone_vpn(
-                            str(body.get("config") or ""),
-                            station_ip=ip,
-                            cfg=cfg,
-                        ),
+                    res = ZPROV.test_standalone_vpn(
+                        raw_vpn_cfg,
+                        station_ip=ip,
+                        cfg=cfg,
                     )
+                    if res.get("ok"):
+                        ZAPPVPN.APP_VPN.activate_resolved(
+                            raw_vpn_cfg,
+                            str(res.get("resolved_config") or raw_vpn_cfg),
+                            list(res.get("fallback_configs") or []),
+                        )
+                    self._send(200, res)
                     return
 
                 if path == "/api/provision/rollback" and method == "POST":
@@ -2271,6 +2283,7 @@ def main() -> int:
     if not args.no_services:
         manager.sync_all(cfg)
         PC_BRIDGE.sync(cfg)
+        ZAPPVPN.APP_VPN.sync(cfg)
 
     srv = ThreadingControlServer(("127.0.0.1", args.control_port), make_handler(manager, control_token))
     LOG_BUFFER.append(f"[daemon] {ZC.APP_TITLE} v{ZC.APP_VERSION} ready on 127.0.0.1:{args.control_port}")
@@ -2294,6 +2307,7 @@ def main() -> int:
             pass
         manager.stop_all()
         PC_BRIDGE.stop()
+        ZAPPVPN.APP_VPN.stop()
         srv.server_close()
     return 0
 

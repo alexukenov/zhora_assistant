@@ -57,6 +57,7 @@ class ZhoraConfigTest(unittest.TestCase):
 
     def test_quasar_bridge_config_uses_configured_model_and_llm_default_route(self):
         cfg = ZC.load_config()
+        cfg["station"]["mode"] = "pc_bridge"
         cfg["llm"]["model"] = "gemini-test-model"
         cfg["station"]["proxy_port"] = 18787
         ZC.save_config(cfg)
@@ -228,7 +229,7 @@ class ZhoraPlatformAndModulesTest(unittest.TestCase):
                 ]
             })
 
-        with mock.patch("zhora_daemon.urllib.request.urlopen", side_effect=_fake_open_ekb):
+        with mock.patch("zhora_daemon.ZAPPVPN.open_url", side_effect=_fake_open_ekb):
             res = ZD.search_cities("Екб")
         self.assertTrue(res["ok"])
         self.assertFalse(res["offline"])
@@ -238,13 +239,13 @@ class ZhoraPlatformAndModulesTest(unittest.TestCase):
         self.assertEqual(res["results"][0]["timezone"], "Asia/Yekaterinburg")
         self.assertIn(urllib.parse.quote("Екатеринбург"), captured_urls[0])
 
-        with mock.patch("zhora_daemon.urllib.request.urlopen", return_value=_FakeResp({})):
+        with mock.patch("zhora_daemon.ZAPPVPN.open_url", return_value=_FakeResp({})):
             res_bad = ZD.search_cities("Жопа")
         self.assertTrue(res_bad["ok"])
         self.assertFalse(res_bad["offline"])
         self.assertEqual(res_bad["results"], [])
 
-        with mock.patch("zhora_daemon.urllib.request.urlopen", side_effect=urllib.error.URLError("offline")):
+        with mock.patch("zhora_daemon.ZAPPVPN.open_url", side_effect=urllib.error.URLError("offline")):
             res_off = ZD.search_cities("Казан")
             res_off_bad = ZD.search_cities("Жопа")
         self.assertTrue(res_off["offline"])

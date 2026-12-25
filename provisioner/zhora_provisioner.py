@@ -33,6 +33,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+import zhora_app_vpn as ZAPPVPN
 import zhora_config as ZC
 from provisioner.zhora_adb import AdbError, AdbTcpClient
 
@@ -157,10 +158,21 @@ def resolve_vpn_subscription(sub_url: str, timeout: float = 12.0) -> dict[str, A
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 text = resp.read().decode("utf-8", errors="replace").strip()
         except Exception:
-            return {
-                "ok": False,
-                "error": "Не удалось загрузить ссылку подписки. Проверь ссылку и доступ в интернет или вставь отдельный ключ (vless:// или vmess://).",
-            }
+            if ZAPPVPN.APP_VPN.get_proxy_url():
+                try:
+                    req_fb = urllib.request.Request(fetch_url, headers={"User-Agent": "v2rayN/6.50"})
+                    with ZAPPVPN.open_url(req_fb, timeout=timeout, prefer_proxy=True) as resp:
+                        text = resp.read().decode("utf-8", errors="replace").strip()
+                except Exception:
+                    return {
+                        "ok": False,
+                        "error": "Не удалось загрузить ссылку подписки. Проверь ссылку и доступ в интернет или вставь отдельный ключ (vless:// или vmess://).",
+                    }
+            else:
+                return {
+                    "ok": False,
+                    "error": "Не удалось загрузить ссылку подписки. Проверь ссылку и доступ в интернет или вставь отдельный ключ (vless:// или vmess://).",
+                }
     else:
         ssl_ctx = None
         try:
@@ -208,6 +220,14 @@ def resolve_vpn_subscription(sub_url: str, timeout: float = 12.0) -> dict[str, A
             except Exception as exc:
                 last_exc = exc
 
+        if not text:
+            if ZAPPVPN.APP_VPN.get_proxy_url():
+                try:
+                    req_fb = urllib.request.Request(fetch_url, headers={"User-Agent": "v2rayN/6.50"})
+                    with ZAPPVPN.open_url(req_fb, timeout=per_try_timeout, prefer_proxy=True) as resp:
+                        text = resp.read().decode("utf-8", errors="replace").strip()
+                except Exception as exc:
+                    last_exc = exc
         if not text:
             if last_exc is not None:
                 safe_err = _redact(f"{type(last_exc).__name__}: {last_exc}", extra_secrets=[raw_url])
@@ -1031,49 +1051,18 @@ def _download_bytes(url: str, timeout: float = 60.0) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": "station-zhora-provisioner/1.0"})
     friendly_err = (
         "Не удалось скачать компонент установки с GitHub. "
-        "Проверь доступ в интернет на компьютере (если остался системный прокси от VPN — выключи или перезапусти VPN) и нажми «Повторить»."
+        "Проверь доступ в интернет на компьютере (или проверь ключ VPN на шаге «Доступ к сервисам») и нажми «Повторить»."
     )
-
-    if os.name != "nt":
-        for attempt in range(2):
-            try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    return resp.read()
-            except (urllib.error.URLError, OSError):
-                if attempt == 0:
-                    time.sleep(1.0)
-                    continue
-                raise RuntimeError(friendly_err) from None
-
-    import ssl
-    handlers: list[Any] = [urllib.request.ProxyHandler({})]
-    try:
-        import certifi
-        ctx = ssl.create_default_context(cafile=certifi.where())
-        handlers.append(urllib.request.HTTPSHandler(context=ctx))
-    except Exception:
-        pass
-    direct_opener = urllib.request.build_opener(*handlers)
-
-    def _try_default() -> bytes:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read()
-
-    def _try_direct() -> bytes:
-        with direct_opener.open(req, timeout=timeout) as resp:
-            return resp.read()
-
-    attempts = [_try_direct, _try_default] if _is_local_proxy_closed() else [_try_default, _try_direct]
-    for fn in attempts:
+    for attempt in range(2):
         try:
-            return fn()
+            with ZAPPVPN.open_url(req, timeout=timeout) as resp:
+                return resp.read()
         except (urllib.error.URLError, OSError):
-            continue
-    time.sleep(1.2)
-    try:
-        return _try_direct()
-    except (urllib.error.URLError, OSError):
-        raise RuntimeError(friendly_err) from None
+            if attempt == 0:
+                time.sleep(1.0)
+                continue
+            raise RuntimeError(friendly_err) from None
+    raise RuntimeError(friendly_err)
 
 
 def ensure_equasar_certs(
@@ -1112,7 +1101,7 @@ def ensure_equasar_certs(
             log_cb("Подготавливаю сертификаты стенда eQuasar...")
             logged = True
 
-        data = _download_bytes(f"{EQUASAR_CERTS_BASE_URL}/{name}", timeout=30.0)
+        data = _download_bytes(f"{EQUASAR_CERTS_BASE_URL}/{name}", timeout=10.0)
         if hashlib.sha256(data).hexdigest() != expected_sha:
             raise RuntimeError("Контрольная сумма TLS-сертификата стенда не совпала. Попробуй позже.")
 
@@ -2298,7 +2287,12 @@ class RootStandController:
 
         local_delta = self._read_log_delta("local.log", self._local_log_offset)
         http_quasar_seen = (
-            any(ln.strip() for ln in local_delta.splitlines())
+            any(
+                ln.strip()
+                and "браузерный шум" not in ln.lower()
+                and "/generate_204" not in ln.lower()
+                for ln in local_delta.splitlines()
+            )
             or "[SYNC-REAL]" in stand_delta
             or "/get_sync_info" in stand_delta
         )
@@ -4117,7 +4111,7 @@ def sync_standalone_config_to_station(
     st = data.setdefault("station", {})
     target_ip = str(ip or st.get("ip") or "").strip()
     if not target_ip:
-        return {"ok": False, "error": "Не указан IP колонки. Выбери колонку на вкладке «Колонка»."}
+        return {"ok": False, "error": "Не указан IP колонки. Подключи колонку в мастере настройки."}
     ssh_port = int(st.get("ssh_port") or 2222)
 
     owns = transport is None
@@ -4137,7 +4131,7 @@ def sync_standalone_config_to_station(
         if rc_chk != 0:
             return {
                 "ok": False,
-                "error": "На колонке ещё не установлен автономный режим. Нажми «Настроить колонку» на вкладке «Колонка».",
+                "error": "На колонке ещё не установлен автономный режим. Подключи колонку через мастер настройки.",
             }
 
         vpn_raw = str(st.get("vpn_config") or "").strip()

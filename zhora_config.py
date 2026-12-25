@@ -57,7 +57,7 @@ DEFAULT_CONFIG: dict = {
         "ssh_user": "root",
         "ssh_key_path": "",
         "proxy_port": 8787,
-        "mode": "pc_bridge",  # pc_bridge | standalone
+        "mode": "standalone",  # standalone | pc_bridge
         "vpn_enabled": False,
         "vpn_config": "",
         "vpn_fallback_configs": [],

@@ -219,6 +219,12 @@ def resolve(index, roots, skip=frozenset()):
 # --- downloads ----------------------------------------------------------------------
 def fetch(url, timeout=120):
     req = urllib.request.Request(url, headers=UA)
+    try:
+        import zhora_app_vpn as _app_vpn
+        with _app_vpn.open_url(req, timeout=timeout) as r:
+            return r.read()
+    except ImportError:
+        pass
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
 
