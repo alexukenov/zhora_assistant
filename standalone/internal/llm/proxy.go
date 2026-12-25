@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/alexukenov/zhora_assistant/standalone/internal/config"
+	"github.com/alexukenov/zhora_assistant/standalone/internal/diag"
 	"github.com/alexukenov/zhora_assistant/standalone/internal/tools"
 	"github.com/alexukenov/zhora_assistant/standalone/internal/vpn"
 )
@@ -66,6 +67,7 @@ type Server struct {
 	vpnMgr  *vpn.Manager
 	tools   *tools.Registry
 	version string
+	diag    *diag.Tracker
 
 	healthMu      sync.Mutex
 	modelCooldown map[string]time.Time
@@ -85,12 +87,25 @@ func NewServer(cfg config.Config, vpnMgr *vpn.Manager, reg *tools.Registry, vers
 	}
 }
 
+func (s *Server) SetDiag(t *diag.Tracker) {
+	s.diag = t
+}
+
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/health/diag", s.handleDiag)
 	mux.HandleFunc("/status", s.handleStatus)
 	mux.HandleFunc("/v1/chat/completions", s.handleChatCompletions)
 	return mux
+}
+
+func (s *Server) handleDiag(w http.ResponseWriter, _ *http.Request) {
+	var vpnSt any
+	if s.vpnMgr != nil {
+		vpnSt = s.vpnMgr.Status()
+	}
+	writeJSON(w, http.StatusOK, s.diag.Snapshot(s.version, vpnSt))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -211,9 +226,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				log.Printf("[llm] voice=true canceled elapsed=%dms", time.Since(start).Milliseconds())
 				return
 			}
-			log.Printf("[llm] completion error: %s", s.cfg.RedactSecrets(err.Error()))
+			msg := s.cfg.RedactSecrets(err.Error())
+			log.Printf("[llm] completion error: %s", msg)
+			if s.diag != nil {
+				s.diag.RecordError("llm", "completion_error", msg)
+			}
 			writeJSON(w, http.StatusBadGateway, map[string]any{
-				"error": map[string]any{"message": s.cfg.RedactSecrets(err.Error())},
+				"error": map[string]any{"message": msg},
 			})
 			return
 		}
@@ -339,7 +358,11 @@ func (s *Server) TranscribeAudio(ctx context.Context, audioBytes []byte, mimeTyp
 		if err != nil {
 			s.recordModelFailure(model, 0, true)
 			lastErr = err
-			log.Printf("[stt] model=%s failed: %s", model, s.cfg.RedactSecrets(err.Error()))
+			msg := s.cfg.RedactSecrets(err.Error())
+			log.Printf("[stt] model=%s failed: %s", model, msg)
+			if s.diag != nil {
+				s.diag.RecordError("llm", "stt_net_error", fmt.Sprintf("model=%s %s", model, msg))
+			}
 			continue
 		}
 		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
@@ -351,7 +374,11 @@ func (s *Server) TranscribeAudio(ctx context.Context, audioBytes []byte, mimeTyp
 		}
 		if resp.StatusCode >= 400 {
 			lastErr = fmt.Errorf("stt HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
-			log.Printf("[stt] model=%s rejected: %s", model, s.cfg.RedactSecrets(lastErr.Error()))
+			msg := s.cfg.RedactSecrets(lastErr.Error())
+			log.Printf("[stt] model=%s rejected: %s", model, msg)
+			if s.diag != nil {
+				s.diag.RecordError("llm", fmt.Sprintf("stt_http_%d", resp.StatusCode), fmt.Sprintf("model=%s %s", model, msg))
+			}
 			continue
 		}
 		var parsed struct {
@@ -778,25 +805,40 @@ func (s *Server) callUpstreamWithFallback(ctx context.Context, body map[string]a
 			}
 			if fatal4xx {
 				lastErr = err
-				log.Printf("[llm] model=%s rejected: %s", model, s.cfg.RedactSecrets(lastErr.Error()))
+				errMsg := s.cfg.RedactSecrets(lastErr.Error())
+				log.Printf("[llm] model=%s rejected: %s", model, errMsg)
+				if s.diag != nil {
+					s.diag.RecordError("llm", fmt.Sprintf("http_%d", status), fmt.Sprintf("model=%s %s", model, errMsg))
+				}
 				return chatReqMessage{}, nil, lastErr
 			}
 			lastErr = err
 			if status == 0 {
-				log.Printf("[llm] model=%s attempt=%d net err: %s", model, attempt+1, s.cfg.RedactSecrets(err.Error()))
+				errMsg := s.cfg.RedactSecrets(err.Error())
+				log.Printf("[llm] model=%s attempt=%d net err: %s", model, attempt+1, errMsg)
 				if attempt == 0 && ctx.Err() == nil {
 					time.Sleep(150 * time.Millisecond)
 					continue
 				}
 				s.recordModelFailure(model, 0, true)
+				if s.diag != nil {
+					s.diag.RecordError("llm", "net_error", fmt.Sprintf("model=%s %s", model, errMsg))
+				}
 				break
 			}
 			if status == http.StatusTooManyRequests || status == http.StatusNotFound || status >= 500 {
 				s.recordModelFailure(model, status, false)
 				log.Printf("[llm] model=%s status=%d (falling back)", model, status)
+				if s.diag != nil {
+					s.diag.RecordError("llm", fmt.Sprintf("http_%d", status), fmt.Sprintf("model=%s status=%d", model, status))
+				}
 				break
 			}
-			log.Printf("[llm] model=%s invalid response: %s", model, s.cfg.RedactSecrets(err.Error()))
+			errMsg := s.cfg.RedactSecrets(err.Error())
+			log.Printf("[llm] model=%s invalid response: %s", model, errMsg)
+			if s.diag != nil {
+				s.diag.RecordError("llm", "invalid_response", fmt.Sprintf("model=%s %s", model, errMsg))
+			}
 			break
 		}
 	}
@@ -884,11 +926,23 @@ func (s *Server) callUpstreamHedged(ctx context.Context, endpoint string, models
 			}
 			if res.fatal4xx {
 				raceCancel()
-				log.Printf("[llm] model=%s rejected: %s", res.model, s.cfg.RedactSecrets(res.err.Error()))
+				msg := s.cfg.RedactSecrets(res.err.Error())
+				log.Printf("[llm] model=%s rejected: %s", res.model, msg)
+				if s.diag != nil {
+					s.diag.RecordError("llm", fmt.Sprintf("http_%d", res.status), fmt.Sprintf("model=%s %s", res.model, msg))
+				}
 				return chatReqMessage{}, nil, res.err
 			}
 			s.recordModelFailure(res.model, res.status, res.status == 0)
-			log.Printf("[llm] model=%s failed status=%d err=%s", res.model, res.status, s.cfg.RedactSecrets(res.err.Error()))
+			msg := s.cfg.RedactSecrets(res.err.Error())
+			log.Printf("[llm] model=%s failed status=%d err=%s", res.model, res.status, msg)
+			if s.diag != nil {
+				code := fmt.Sprintf("http_%d", res.status)
+				if res.status == 0 {
+					code = "net_error"
+				}
+				s.diag.RecordError("llm", code, fmt.Sprintf("model=%s %s", res.model, msg))
+			}
 			lastErr = res.err
 			if nextIdx < len(plan) && inFlight < maxConcurrentHedges {
 				launch(nextIdx, plan[nextIdx])

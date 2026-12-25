@@ -3257,6 +3257,7 @@
           <div class="action-row compact">
             <button type="button" class="btn primary sm" id="wizFlashRetry">Повторить с места остановки</button>
             ${errIdx === 0 ? `<button type="button" class="btn secondary sm" id="wizOpenRouterHelp">Через роутер</button>` : ""}
+            <button type="button" class="btn secondary sm" id="wizSendDiag">Отправить отчёт</button>
             <button type="button" class="btn ghost sm" id="wizCopyDiag">Скопировать диагностику</button>
           </div>
         </div>`;
@@ -3511,6 +3512,7 @@
       else br.toast(res?.error || "Открой «Мобильный хот-спот» в настройках Windows", "info");
     });
     $("#wizCopyDiag", body)?.addEventListener("click", () => br.copyDiag());
+    $("#wizSendDiag", body)?.addEventListener("click", () => br.openReport?.("provision_error"));
 
     if (jobState === "done") {
       setFooter({

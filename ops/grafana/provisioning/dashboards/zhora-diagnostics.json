@@ -1,0 +1,190 @@
+{
+  "uid": "zhora-diagnostics",
+  "title": "Станция Жора — Диагностика и сбои",
+  "tags": ["zhora", "diagnostics", "provisioning"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-7d", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "speaker_platform",
+        "label": "Колонка",
+        "type": "query",
+        "datasource": { "type": "loki", "uid": "zhora-loki" },
+        "query": "label_values({app=\"station-zhora\"}, speaker_platform)",
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": false,
+        "current": { "text": "All", "value": "$__all" }
+      },
+      {
+        "name": "router_brand",
+        "label": "Роутер",
+        "type": "query",
+        "datasource": { "type": "loki", "uid": "zhora-loki" },
+        "query": "label_values({app=\"station-zhora\"}, router_brand)",
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": false,
+        "current": { "text": "All", "value": "$__all" }
+      },
+      {
+        "name": "failed_step",
+        "label": "Этап сбоя",
+        "type": "query",
+        "datasource": { "type": "loki", "uid": "zhora-loki" },
+        "query": "label_values({app=\"station-zhora\"}, failed_step)",
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": false,
+        "current": { "text": "All", "value": "$__all" }
+      },
+      {
+        "name": "report_id",
+        "label": "Код отчёта (ZH-...)",
+        "type": "textbox",
+        "query": "",
+        "current": { "text": "", "value": "" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Всего отчётов",
+      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "loki", "uid": "zhora-loki" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(count_over_time({app=\"station-zhora\", speaker_platform=~\"$speaker_platform\", router_brand=~\"$router_brand\", failed_step=~\"$failed_step\"} [$__range]))"
+        }
+      ],
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value" }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Ошибок прошивки",
+      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "loki", "uid": "zhora-loki" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(count_over_time({app=\"station-zhora\", provision_state=\"error\", speaker_platform=~\"$speaker_platform\", router_brand=~\"$router_brand\"} [$__range]))"
+        }
+      ],
+      "fieldConfig": { "defaults": { "color": { "mode": "fixed", "fixedColor": "red" } } },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Отказов TLS (сертификат)",
+      "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "loki", "uid": "zhora-loki" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(count_over_time({app=\"station-zhora\", tls_rejected=\"true\", speaker_platform=~\"$speaker_platform\", router_brand=~\"$router_brand\"} [$__range]))"
+        }
+      ],
+      "fieldConfig": { "defaults": { "color": { "mode": "fixed", "fixedColor": "orange" } } },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Отчётов сбоев рантайма",
+      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "loki", "uid": "zhora-loki" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(count_over_time({app=\"station-zhora\", trigger=\"manual\", speaker_platform=~\"$speaker_platform\"} [$__range]))"
+        }
+      ],
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Динамика сбоев по этапам",
+      "gridPos": { "x": 0, "y": 4, "w": 24, "h": 7 },
+      "datasource": { "type": "loki", "uid": "zhora-loki" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (failed_step) (count_over_time({app=\"station-zhora\", failed_step!=\"none\", speaker_platform=~\"$speaker_platform\", router_brand=~\"$router_brand\"} [$__interval]))",
+          "legendFormat": "{{failed_step}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "barchart",
+      "title": "Топ этапов сбоя",
+      "gridPos": { "x": 0, "y": 11, "w": 8, "h": 7 },
+      "datasource": { "type": "loki", "uid": "zhora-loki" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (failed_step) (count_over_time({app=\"station-zhora\", failed_step!=\"none\"} [$__range]))",
+          "instant": true
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "barchart",
+      "title": "По моделям колонок",
+      "gridPos": { "x": 8, "y": 11, "w": 8, "h": 7 },
+      "datasource": { "type": "loki", "uid": "zhora-loki" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (speaker_platform) (count_over_time({app=\"station-zhora\"} [$__range]))",
+          "instant": true
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "barchart",
+      "title": "По брендам роутеров",
+      "gridPos": { "x": 16, "y": 11, "w": 8, "h": 7 },
+      "datasource": { "type": "loki", "uid": "zhora-loki" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (router_brand) (count_over_time({app=\"station-zhora\"} [$__range]))",
+          "instant": true
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "logs",
+      "title": "Лента отчётов (JSON, поиск по коду ZH-...)",
+      "gridPos": { "x": 0, "y": 18, "w": 24, "h": 11 },
+      "datasource": { "type": "loki", "uid": "zhora-loki" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{app=\"station-zhora\", speaker_platform=~\"$speaker_platform\", router_brand=~\"$router_brand\", failed_step=~\"$failed_step\"} |~ \"$report_id\" | json"
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "showLabels": true,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": true,
+        "enableLogDetails": true
+      }
+    }
+  ]
+}

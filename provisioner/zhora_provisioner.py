@@ -824,7 +824,7 @@ LOG=/tmp/zhora-standalone.log
 start() {{
   [ -x "$BIN" ] || return 1
   pidof zhora-standalone >/dev/null 2>&1 && return 0
-  ZHORA_MEM_LIMIT_MB=20 nohup "$BIN" --config "$CFG" </dev/null >"$LOG" 2>&1 &
+  ZHORA_MEM_LIMIT_MB=20 nohup "$BIN" --config "$CFG" --log-file "$LOG" </dev/null >/dev/null 2>&1 &
   echo $! > "$PIDFILE"
 }}
 
@@ -2384,7 +2384,13 @@ class RootStandController:
         tls_cert_rejected = bool(tls_cert_reason)
 
         dhcp_active = ("Локальный DHCP :67 активен" in stand_delta) and not dhcp_errors
+        dhcp_discover_seen = bool(re.search(r"\[dhcp\].*\bDISCOVER\b", stand_delta, re.I))
         rdnss_active = "Локальный IPv6 RDNSS активен" in stand_delta
+        rdnss_rs_seen = bool(
+            re.search(r"(?:router solicitation|learned yandex speaker via rs|\[rdnss\].*\brs\b)", stand_delta, re.I)
+        )
+        rdnss_ra_sent = len(re.findall(r"\[rdnss\].*\b(?:RA|burst)\b", stand_delta, re.I))
+        rdnss_ipv6_dns_seen = any("fd42:7a68:6f72:6100:" in ln.lower() for ln in dns_lines)
         dhcp_ack_seen = bool(re.search(r"\[dhcp\].*\bACK ->", stand_delta))
         dhcp_router_faster = "[dhcp] роутер" in stand_delta
         server_ready = ("DNS сервер слушает" in stand_delta) and not bind_errors
@@ -2413,7 +2419,11 @@ class RootStandController:
             "mode": self._mode,
             "dhcp_auto": self._dhcp_mode,
             "dhcp_active": dhcp_active,
+            "dhcp_discover_seen": dhcp_discover_seen,
             "rdnss_active": rdnss_active,
+            "rdnss_rs_seen": rdnss_rs_seen,
+            "rdnss_ra_sent": rdnss_ra_sent,
+            "rdnss_ipv6_dns_seen": rdnss_ipv6_dns_seen,
             "dhcp_ack_seen": dhcp_ack_seen,
             "dhcp_router_faster": dhcp_router_faster,
             "dns_blocked_locally": dns_blocked_locally,
@@ -2747,6 +2757,8 @@ class ProvisionJobManager:
             "ip": ip,
             "mac": "",
             "platform": "",
+            "firmware_before": "",
+            "firmware_after": "",
             "percent": 0,
             "current_step": "",
             "steps": [
@@ -2755,6 +2767,9 @@ class ProvisionJobManager:
                     "title": title,
                     "status": "pending" if enabled_map.get(sid, True) else "skipped",
                     "detail": "",
+                    "started_at": None,
+                    "finished_at": None,
+                    "duration_ms": None,
                 }
                 for sid, title in PROVISION_STEP_DEFS
             ],
@@ -2803,6 +2818,7 @@ class ProvisionJobManager:
         detail: str = "",
         sub_progress: float | None = None,
     ) -> None:
+        now_ms = int(time.time() * 1000)
         with self._lock:
             self._state["current_step"] = step_id if status == "running" else self._state["current_step"]
             active = [s for s in self._state["steps"] if s["status"] != "skipped"]
@@ -2811,6 +2827,12 @@ class ProvisionJobManager:
                     s["status"] = status
                     if detail:
                         s["detail"] = detail
+                    if status == "running" and s.get("started_at") is None:
+                        s["started_at"] = now_ms
+                    elif status in ("done", "error"):
+                        s["finished_at"] = now_ms
+                        if s.get("started_at") is not None:
+                            s["duration_ms"] = max(0, now_ms - int(s["started_at"]))
             done = sum(1 for s in active if s["status"] == "done")
             running = sum(1 for s in active if s["status"] == "running")
             total = max(1, len(active))
@@ -2979,10 +3001,13 @@ class ProvisionJobManager:
                 )
             learned_mac = str(info.get("mac") or learned_mac).strip().lower()
             learned_platform = str(info.get("platform") or learned_platform).strip().lower()
+            fw_before = str(info.get("version_full") or "").strip()
             with self._lock:
                 self._state["ip"] = ip
                 self._state["mac"] = learned_mac
                 self._state["platform"] = learned_platform
+                if fw_before:
+                    self._state["firmware_before"] = fw_before
             if not info.get("is_root"):
                 raise RuntimeError("На колонке нет прав root (uid != 0). Сначала запусти стенд eQuasar.")
             if info.get("provisioning_supported") is False:
@@ -3921,10 +3946,13 @@ class ProvisionJobManager:
                         learned_mac = str(after["mac"]).strip().lower()
                     if after.get("platform"):
                         learned_platform = str(after["platform"]).strip().lower()
+                    fw_after = str(after.get("version_full") or "").strip()
                     with self._lock:
                         self._state["ip"] = ip
                         self._state["mac"] = learned_mac
                         self._state["platform"] = learned_platform
+                        if fw_after:
+                            self._state["firmware_after"] = fw_after
                     detail = f"QB: {'OK' if after.get('quasar_bridge_healthy') else 'нет'}"
                     if station_mode == "standalone":
                         detail += f", Автономно: {'OK' if after.get('standalone_running') else 'нет'}"
@@ -3959,7 +3987,17 @@ class ProvisionJobManager:
                 self._state["state"] = "done"
                 self._state["percent"] = 100
                 self._state["finished_at"] = int(time.time())
+                _ev_meta = {
+                    "platform": self._state.get("platform") or "",
+                    "fw_before": self._state.get("firmware_before") or "",
+                    "fw_after": self._state.get("firmware_after") or "",
+                }
             log("Готово! Колонка превращена в Станцию Жора.")
+            try:
+                import zhora_diagnostics as _ZDIAG
+                _ZDIAG.record_event("provision", "info", "provisioning completed", meta=_ev_meta, cfg=cfg)
+            except Exception:
+                pass
         except Exception as exc:
             msg = _redact(str(exc), cfg=cfg, extra_secrets=extra_secrets)
             log(f"Ошибка на шаге {current_id}: {msg}")
@@ -3968,6 +4006,17 @@ class ProvisionJobManager:
                 self._state["state"] = "cancelled" if self._cancel.is_set() else "error"
                 self._state["error"] = msg
                 self._state["finished_at"] = int(time.time())
+                _ev_state = self._state["state"]
+                _ev_meta = {
+                    "platform": self._state.get("platform") or "",
+                    "fw_before": self._state.get("firmware_before") or "",
+                    "failed_step": current_id,
+                }
+            try:
+                import zhora_diagnostics as _ZDIAG
+                _ZDIAG.record_event("provision", "error" if _ev_state == "error" else "warn", f"{current_id}: {msg}", meta=_ev_meta, cfg=cfg)
+            except Exception:
+                pass
         finally:
             with self._lock:
                 self._active_transport = None

@@ -29,6 +29,7 @@ hiddenimports = [
     "edge_tts",
     "telethon",
     "zhora_config",
+    "zhora_diagnostics",
     "zhora_discovery",
     "zhora_platform",
     "provisioner",

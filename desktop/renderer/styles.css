@@ -5225,6 +5225,40 @@ body.platform-darwin .cp-topbar {
   margin-bottom: 14px;
 }
 
+.diag-report-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 14px;
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(235, 149, 62, 0.28);
+  background: rgba(235, 149, 62, 0.06);
+}
+.diag-report-panel[hidden] { display: none; }
+.diag-report-head { display: flex; flex-direction: column; gap: 4px; }
+.diag-report-preview-wrap summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: rgba(243, 237, 228, 0.78);
+  margin-bottom: 6px;
+}
+.diag-report-preview-wrap .code-log { max-height: 220px; overflow: auto; font-size: 11.5px; }
+.diag-report-actions { display: flex; align-items: center; gap: 8px; }
+.diag-report-result {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 13px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+}
+.diag-report-result[hidden] { display: none; }
+.diag-report-result.is-ok { border: 1px solid rgba(77, 196, 132, 0.4); color: #9ae3b8; }
+.diag-report-result.is-err { border: 1px solid rgba(239, 98, 98, 0.4); color: #f6a4a4; }
+
 @media (max-width: 900px) {
   .cp-stage {
     grid-template-columns: 1fr;

@@ -2390,8 +2390,15 @@
     } catch {}
   }
 
+  let activeReportTrigger = "manual";
+
   async function copyDiagnostics() {
     try {
+      const preview = await api("GET", "/api/diagnostics/preview?trigger=manual&station_diag=0").catch(() => null);
+      if (preview?.ok && preview.bundle) {
+        await copyText(JSON.stringify(preview.bundle, null, 2), "Диагностика скопирована");
+        return;
+      }
       const logs = await api("GET", "/api/logs?limit=150");
       const summary = {
         app: bootInfo?.version || "1.0.0",
@@ -2406,6 +2413,72 @@
       await copyText(JSON.stringify(summary, null, 2), "Диагностика скопирована");
     } catch {
       toast("Не удалось скопировать диагностику", "err");
+    }
+  }
+
+  async function openDiagnosticReport(trigger = "manual") {
+    activeReportTrigger = trigger || "manual";
+    openDiagDialog("logs");
+    const panel = $("#diagReportPanel");
+    const previewEl = $("#diagReportPreview");
+    const resultEl = $("#diagReportResult");
+    const sendBtn = $("#btnConfirmSendReport");
+    if (panel) panel.hidden = false;
+    if (resultEl) {
+      resultEl.hidden = true;
+      resultEl.innerHTML = "";
+    }
+    if (sendBtn) sendBtn.disabled = true;
+    if (previewEl) previewEl.textContent = "Подготовка очищенного отчёта…";
+    try {
+      const res = await api("GET", `/api/diagnostics/preview?trigger=${encodeURIComponent(activeReportTrigger)}`);
+      if (res?.ok && res.bundle) {
+        if (previewEl) previewEl.textContent = JSON.stringify(res.bundle, null, 2);
+        if (sendBtn) sendBtn.disabled = false;
+      } else if (previewEl) {
+        previewEl.textContent = res?.error || "Не удалось собрать отчёт.";
+      }
+    } catch {
+      if (previewEl) previewEl.textContent = "Не удалось собрать отчёт.";
+    }
+  }
+
+  async function confirmSendDiagnosticReport() {
+    const sendBtn = $("#btnConfirmSendReport");
+    const noteEl = $("#diagReportNote");
+    const resultEl = $("#diagReportResult");
+    if (sendBtn) sendBtn.disabled = true;
+    if (resultEl) {
+      resultEl.hidden = false;
+      resultEl.className = "diag-report-result";
+      resultEl.textContent = "Отправляю отчёт…";
+    }
+    try {
+      const res = await api("POST", "/api/diagnostics/submit", {
+        trigger: activeReportTrigger,
+        user_note: (noteEl?.value || "").trim(),
+        include_station_diag: true,
+      });
+      if (res?.ok && res.report_id) {
+        if (resultEl) {
+          resultEl.className = "diag-report-result is-ok";
+          resultEl.innerHTML = `<span>Отправлено! Код отчёта: <strong>${esc(res.report_id)}</strong></span> <button type="button" class="btn secondary sm" id="btnCopyReportId">Скопировать код</button>`;
+          $("#btnCopyReportId")?.addEventListener("click", () => copyText(res.report_id, "Код отчёта скопирован"));
+        }
+        toast(`Отчёт отправлен (${res.report_id})`, "ok");
+      } else {
+        if (resultEl) {
+          resultEl.className = "diag-report-result is-err";
+          resultEl.textContent = res?.error || "Не удалось отправить отчёт.";
+        }
+        if (sendBtn) sendBtn.disabled = false;
+      }
+    } catch {
+      if (resultEl) {
+        resultEl.className = "diag-report-result is-err";
+        resultEl.textContent = "Не удалось отправить отчёт. Проверь интернет и попробуй ещё раз.";
+      }
+      if (sendBtn) sendBtn.disabled = false;
     }
   }
 
@@ -2534,6 +2607,12 @@
     $("#btnRefreshServices")?.addEventListener("click", () => refreshStatus());
     $("#logFilter")?.addEventListener("input", () => refreshLogs());
     $("#btnCopyDiag")?.addEventListener("click", () => copyDiagnostics());
+    $("#btnSendDiagReport")?.addEventListener("click", () => openDiagnosticReport("manual"));
+    $("#btnConfirmSendReport")?.addEventListener("click", () => confirmSendDiagnosticReport());
+    $("#btnCancelSendReport")?.addEventListener("click", () => {
+      const panel = $("#diagReportPanel");
+      if (panel) panel.hidden = true;
+    });
     $("#btnClearLogs")?.addEventListener("click", async () => {
       await api("POST", "/api/logs/clear");
       await refreshLogs();
@@ -2629,6 +2708,7 @@
         updateMascotForContext();
       },
       copyDiag: () => copyDiagnostics(),
+      openReport: (trigger) => openDiagnosticReport(trigger),
     };
 
     await refreshStatus();

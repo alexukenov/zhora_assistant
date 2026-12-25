@@ -26,6 +26,10 @@ __pycache__/
 .DS_Store
 
 # Desktop build artifacts & PyInstaller output
+website/api/config.local.php
+website/api/storage/
+ops/grafana/.env
+ops/grafana/data/
 desktop/node_modules/
 desktop/dist/
 desktop/engine/

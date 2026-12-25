@@ -18,6 +18,7 @@ import (
 	_ "time/tzdata"
 
 	"github.com/alexukenov/zhora_assistant/standalone/internal/config"
+	"github.com/alexukenov/zhora_assistant/standalone/internal/diag"
 	"github.com/alexukenov/zhora_assistant/standalone/internal/llm"
 	"github.com/alexukenov/zhora_assistant/standalone/internal/telegram"
 	"github.com/alexukenov/zhora_assistant/standalone/internal/tools"
@@ -81,6 +82,7 @@ func main() {
 	debug.SetGCPercent(40)
 
 	cfgPath := flag.String("config", "/data/opt/zhora-standalone/config.json", "Path to config.json")
+	logFile := flag.String("log-file", "", "Optional rotating log file path (max ~1MB)")
 	showVer := flag.Bool("version", false, "Print version and exit")
 	testVPN := flag.Bool("test-vpn", false, "Start VPN (if enabled), verify outbound connectivity, and exit")
 	flag.Parse()
@@ -88,6 +90,16 @@ func main() {
 	if *showVer {
 		fmt.Printf("zhora-standalone %s\n", Version)
 		return
+	}
+
+	if strings.TrimSpace(*logFile) != "" {
+		rw, err := diag.NewRotatingWriter(strings.TrimSpace(*logFile), diag.DefaultMaxLogBytes)
+		if err != nil {
+			log.Printf("[zhora] warning: rotating log open failed (%s): %v", *logFile, err)
+		} else {
+			log.SetOutput(rw)
+			defer rw.Close()
+		}
 	}
 
 	cfg, err := config.Load(*cfgPath)
@@ -101,10 +113,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	tracker := diag.NewTracker(cfg.RedactSecrets)
 	vpnMgr := vpn.NewManager()
 	startVPNSync := func() {
 		if err := vpnMgr.Start(ctx, cfg.VPN); err != nil {
-			log.Printf("[vpn] start failed: %s", cfg.RedactSecrets(err.Error()))
+			msg := cfg.RedactSecrets(err.Error())
+			log.Printf("[vpn] start failed: %s", msg)
+			tracker.RecordError("vpn", "start_failed", msg)
 			if *testVPN {
 				_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
 					"ok":    false,
@@ -145,6 +160,7 @@ func main() {
 	reg.SetCloseIdle(vpnMgr.CloseIdleConnections)
 	reg.SetOnTransportErr(vpnMgr.ReportTransportFailure)
 	srv := llm.NewServer(cfg, vpnMgr, reg, Version)
+	srv.SetDiag(tracker)
 	reg.SetCurator(srv.CompleteJSON)
 	reg.StartSpotifyHistorySync(ctx)
 	tgBot := telegram.NewBot(cfg, vpnMgr, srv)

@@ -1,0 +1,41 @@
+services:
+  loki:
+    image: grafana/loki:3.3.2
+    restart: unless-stopped
+    command: -config.file=/etc/loki/config.yaml
+    volumes:
+      - ./loki-config.yaml:/etc/loki/config.yaml:ro
+      - ./data/loki:/loki
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    restart: unless-stopped
+    depends_on:
+      - loki
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./provisioning:/etc/grafana/provisioning:ro
+      - ./data/grafana:/var/lib/grafana
+
+  collector:
+    image: python:3.12-alpine
+    restart: unless-stopped
+    depends_on:
+      - loki
+    command: ["python3", "/app/collector.py"]
+    environment:
+      ZHORA_EXPORT_URL: ${ZHORA_EXPORT_URL:-https://zhora.pro/api/export}
+      ZHORA_EXPORT_TOKEN: ${ZHORA_EXPORT_TOKEN:-}
+      LOKI_PUSH_URL: http://loki:3100/loki/api/v1/push
+      POLL_INTERVAL_SEC: ${POLL_INTERVAL_SEC:-30}
+      STATE_FILE: /state/cursor.json
+    volumes:
+      - ./collector.py:/app/collector.py:ro
+      - ./data/collector:/state

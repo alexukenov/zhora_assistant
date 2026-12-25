@@ -36,6 +36,7 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 import zhora_config as ZC
+import zhora_diagnostics as ZDIAG
 import zhora_discovery as ZDISC
 import zhora_platform as ZP
 from provisioner import zhora_provisioner as ZPROV
@@ -76,6 +77,8 @@ class LogBuffer:
         with self._lock:
             self._seq += 1
             self._lines.append({"id": self._seq, "time": ts, "level": level, "text": clean})
+        if level in ("error", "warn"):
+            ZDIAG.record_event("daemon", level, clean)
 
     def get(self, limit: int = 200) -> list[dict]:
         with self._lock:
@@ -115,6 +118,7 @@ class _StreamTee(io.TextIOBase):
 
 
 LOG_BUFFER = LogBuffer()
+LAST_INSPECT_INFO: dict = {}
 
 
 # ---------------- Service manager ----------------
@@ -1712,6 +1716,43 @@ def make_handler(manager: ServiceManager, control_token: str):
                     self._send(200, {"ok": True})
                     return
 
+                if path == "/api/diagnostics/preview" and method == "GET":
+                    trigger = (qs.get("trigger") or ["manual"])[0].strip()
+                    inc_station = (qs.get("station_diag") or ["1"])[0].strip() not in ("0", "false", "no")
+                    cfg = ZC.load_config()
+                    bundle = ZDIAG.build_diagnostic_bundle(
+                        cfg,
+                        trigger=trigger,
+                        stand_status=ROOT_STAND.status(),
+                        provision_status=PROVISION_JOB.status(),
+                        inspect_info=LAST_INSPECT_INFO,
+                        recent_logs=LOG_BUFFER.get(200),
+                        app_version=ZC.APP_VERSION,
+                        include_station_diag=inc_station,
+                    )
+                    self._send(200, {"ok": True, "bundle": bundle, "endpoint": ZDIAG.get_report_url()})
+                    return
+
+                if path == "/api/diagnostics/submit" and method == "POST":
+                    body = self._read_json()
+                    trigger = str(body.get("trigger") or "manual").strip()
+                    user_note = str(body.get("user_note") or "").strip()
+                    inc_station = bool(body.get("include_station_diag", True))
+                    cfg = ZC.load_config()
+                    bundle = ZDIAG.build_diagnostic_bundle(
+                        cfg,
+                        trigger=trigger,
+                        stand_status=ROOT_STAND.status(),
+                        provision_status=PROVISION_JOB.status(),
+                        inspect_info=LAST_INSPECT_INFO,
+                        recent_logs=LOG_BUFFER.get(200),
+                        app_version=ZC.APP_VERSION,
+                        include_station_diag=inc_station,
+                    )
+                    res = ZDIAG.submit_diagnostic_report(bundle, user_note=user_note, cfg=cfg)
+                    self._send(200 if res.get("ok") else 400, res)
+                    return
+
                 if path.startswith("/api/test/") and method == "POST":
                     target = path.removeprefix("/api/test/")
                     params = self._read_json()
@@ -1888,6 +1929,9 @@ def make_handler(manager: ServiceManager, control_token: str):
                                 mac=str(res.get("mac") or ""),
                                 platform=str(res.get("platform") or ""),
                             )
+                    if isinstance(res, dict):
+                        LAST_INSPECT_INFO.clear()
+                        LAST_INSPECT_INFO.update(res)
                     self._send(200, res)
                     return
 

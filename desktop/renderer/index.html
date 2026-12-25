@@ -174,9 +174,26 @@
           <input type="text" id="logFilter" placeholder="Фильтр по тексту…" class="search-input" />
           <div class="header-actions">
             <button type="button" class="btn secondary sm" id="btnCopyDiag">Скопировать диагностику</button>
+            <button type="button" class="btn primary sm" id="btnSendDiagReport">Отправить отчёт о сбое</button>
             <button type="button" class="btn secondary sm" id="btnClearLogs">Очистить</button>
           </div>
         </div>
+        <section id="diagReportPanel" class="diag-report-panel" hidden>
+          <div class="diag-report-head">
+            <strong>Отправить отчёт разработчику</strong>
+            <p class="muted small">В отчёт попадают только технические данные сбоя (модель колонки, прошивка, этапы настройки, RDNSS/DHCP и коды ошибок). Ключи, пароли и тексты разговоров автоматически вырезаются.</p>
+          </div>
+          <input type="text" id="diagReportNote" maxlength="400" placeholder="Опиши коротко, что произошло (необязательно)…" class="search-input" />
+          <details id="diagReportPreviewWrap" class="diag-report-preview-wrap">
+            <summary>Посмотреть JSON, который отправится</summary>
+            <pre id="diagReportPreview" class="code-log">Подготовка отчёта…</pre>
+          </details>
+          <div class="diag-report-actions">
+            <button type="button" class="btn primary sm" id="btnConfirmSendReport">Отправить сейчас</button>
+            <button type="button" class="btn ghost sm" id="btnCancelSendReport">Отмена</button>
+          </div>
+          <div id="diagReportResult" class="diag-report-result" hidden></div>
+        </section>
         <pre id="logsOutput" class="code-log tall">Загрузка логов…</pre>
       </div>
     </div>
