@@ -21,6 +21,7 @@ usage: build-kit.py [--out kit] [--cache .cache] [--dist trixie]
 """
 import argparse
 import hashlib
+import http.client
 import io
 import lzma
 import os
@@ -218,15 +219,23 @@ def resolve(index, roots, skip=frozenset()):
 
 # --- downloads ----------------------------------------------------------------------
 def fetch(url, timeout=120):
+    import time
     req = urllib.request.Request(url, headers=UA)
-    try:
-        import zhora_app_vpn as _app_vpn
-        with _app_vpn.open_url(req, timeout=timeout) as r:
-            return r.read()
-    except ImportError:
-        pass
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+    for attempt in range(3):
+        try:
+            try:
+                import zhora_app_vpn as _app_vpn
+                with _app_vpn.open_url(req, timeout=timeout) as r:
+                    return r.read()
+            except ImportError:
+                pass
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except (urllib.error.URLError, OSError, http.client.HTTPException):
+            if attempt < 2:
+                time.sleep(1.0 * (attempt + 1))
+                continue
+            raise
 
 
 def readb(path):

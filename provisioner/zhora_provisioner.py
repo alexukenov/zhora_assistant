@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import http.client
 import importlib.util
 import io
 import ipaddress
@@ -1053,13 +1054,13 @@ def _download_bytes(url: str, timeout: float = 60.0) -> bytes:
         "Не удалось скачать компонент установки с GitHub. "
         "Проверь доступ в интернет на компьютере (или проверь ключ VPN на шаге «Доступ к сервисам») и нажми «Повторить»."
     )
-    for attempt in range(2):
+    for attempt in range(3):
         try:
             with ZAPPVPN.open_url(req, timeout=timeout) as resp:
                 return resp.read()
-        except (urllib.error.URLError, OSError):
-            if attempt == 0:
-                time.sleep(1.0)
+        except (urllib.error.URLError, OSError, http.client.HTTPException):
+            if attempt < 2:
+                time.sleep(1.0 * (attempt + 1))
                 continue
             raise RuntimeError(friendly_err) from None
     raise RuntimeError(friendly_err)
@@ -1929,6 +1930,17 @@ class RootStandController:
         non_router = [ip for ip in ordered if ip != router_ip]
         return non_router + ([router_ip] if router_ip in ordered else [])
 
+    @staticmethod
+    def _line_clears_factory_ota(low: str) -> bool:
+        if not low or "factory" in low:
+            return False
+        if "[ota] прошивки нет для этой модели" in low or "hasupdate:false" in low:
+            return True
+        has_ver = ("version=" in low) or bool(re.search(r"ua=[^\s/]+/[0-9]+\.[0-9]+", low))
+        if has_ver and any(k in low for k in ("get_sync_info", "check_updates", "allow_update", "[sync-real]", "adbd-инъекция")):
+            return True
+        return False
+
     def _is_factory_ota_in_progress(self) -> bool:
         stand_delta = self._read_log_delta("stand.log", self._stand_log_offset)
         active = False
@@ -1936,11 +1948,7 @@ class RootStandController:
             low = ln.lower()
             if "[ota-factory]" in low or "[ota-auto]" in low:
                 active = True
-            elif (
-                ("get_sync_info" in low or "[sync-real]" in low or "adbd-инъекция" in low)
-                and "version=" in low
-                and "factory" not in low
-            ):
+            elif self._line_clears_factory_ota(low):
                 active = False
         return active
 
@@ -2368,9 +2376,9 @@ class RootStandController:
                     tls_cert_reason = "bad_certificate"
             elif "[sync-real]" in low or "[success]" in low or "adbd-инъекция" in low:
                 tls_cert_reason = ""
-                if "version=" in low and "factory" not in low:
+                if self._line_clears_factory_ota(low):
                     factory_ota_active = False
-            elif "get_sync_info" in low and "version=" in low and "factory" not in low:
+            elif self._line_clears_factory_ota(low):
                 factory_ota_active = False
         if self._adb_detected:
             tls_cert_reason = ""

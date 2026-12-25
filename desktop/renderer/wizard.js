@@ -332,6 +332,7 @@
     if (markDone) {
       try {
         localStorage.setItem("zhora_wizard_done", "1");
+        localStorage.removeItem("zhora_wizard_step");
       } catch {}
     }
     B()?.openControlCenter?.();
@@ -369,6 +370,11 @@
     beforeNextStep = null;
     updateExitButtonVisibility();
     const stepId = STEPS[curIdx] || "welcome";
+    if (!wizardFromControlPanel) {
+      try {
+        localStorage.setItem("zhora_wizard_step", stepId === "flash_speaker" ? "discover_speaker" : stepId);
+      } catch {}
+    }
     renderChapters(stepId);
     const body = $("#wizBody");
     if (!body) return;
@@ -971,14 +977,13 @@
           <div class="wiz-card-title">Как получить бесплатный ключ Gemini за 1 минуту</div>
           <ol class="wiz-steps-list">
             <li>${hasAppVpn
-              ? "Жора откроет Google AI Studio и проверит ключ через твой встроенный VPN — системный VPN на ПК включать не нужно."
+              ? "Жора проверит ключ через твой встроенный VPN (системный VPN нужен только если AI Studio не открывается в твоём браузере)."
               : "Если ты в РФ и Google не открывается — вернись на шаг назад и добавь ключ VPN."}</li>
             <li>Нажми кнопку ниже, войди в Google и выбери <strong>Create API key</strong>.</li>
             <li>Скопируй ключ (начинается на <code>AIza…</code>) и вставь в поле.</li>
           </ol>
           <div class="action-row compact" style="margin-bottom:14px">
-            <button type="button" class="btn secondary sm" id="wizOpenAiStudio">Открыть Google AI Studio ↗</button>
-            ${hasAppVpn ? `<button type="button" class="btn ghost sm" data-wiz-ext="https://aistudio.google.com/apikey">В обычном браузере</button>` : ""}
+            <button type="button" class="btn secondary sm" data-wiz-ext="https://aistudio.google.com/apikey">Открыть Google AI Studio ↗</button>
           </div>
           <div class="field">
             <label for="wizLlmKey">Ключ Gemini API</label>
@@ -1032,10 +1037,6 @@
     });
     $$("[data-wiz-ext]", body).forEach((b) => {
       b.addEventListener("click", () => br.openExternal(b.dataset.wizExt));
-    });
-    $("#wizOpenAiStudio", body)?.addEventListener("click", () => {
-      const openWin = br.openAuthWindow || ((opts) => br.openExternal(opts.url));
-      openWin({ url: "https://aistudio.google.com/apikey", title: "Google AI Studio — ключ Gemini" });
     });
     $("#wizLlmKey", body)?.addEventListener("input", (e) => {
       br.setConfigPath("llm.api_key", e.target.value.trim());
@@ -1452,15 +1453,7 @@
       });
     });
     $$("[data-wiz-ext]", body).forEach((b) => {
-      b.addEventListener("click", () => {
-        const url = b.dataset.wizExt || "";
-        const openWin = br.openAuthWindow || ((opts) => br.openExternal(opts.url));
-        if (url.includes("developer.spotify.com")) {
-          openWin({ url, title: "Spotify Developer Dashboard" });
-        } else {
-          br.openExternal(url);
-        }
-      });
+      b.addEventListener("click", () => br.openExternal(b.dataset.wizExt));
     });
 
     function syncSpotifyStepStates() {
@@ -1579,12 +1572,7 @@
           btn.disabled = false;
           return;
         }
-        const openWin = br.openAuthWindow || ((opts) => br.openExternal(opts.url));
-        openWin({
-          url: res.auth_url,
-          title: "Вход в Spotify",
-          closeOnUrlPrefix: "http://127.0.0.1:8888/callback",
-        });
+        br.openExternal(res.auth_url);
         stEl.textContent = "Подтверди вход в открывшемся окне браузера…";
         if (spotifyOAuthTimer) clearInterval(spotifyOAuthTimer);
         spotifyOAuthTimer = setInterval(async () => {
@@ -3013,9 +3001,6 @@
       const spName = sp.name || sp.label || "Яндекс Станция";
       const ready = Boolean(sp.ssh_open || sp.ready);
       selectedSpeaker = sp;
-      br.setConfigPath("station.ip", sp.ip);
-      if (sp.mac) br.setConfigPath("station.mac", sp.mac);
-      if (sp.platform) br.setConfigPath("station.platform", sp.platform);
 
       setMascot("party", `Нашёл! Это «${spName}». Подтверди — и начнём настройку.`, "ok");
       body.innerHTML = `<div class="wiz-inner">
@@ -3152,6 +3137,11 @@
       goToStep("flash_speaker");
     });
     beforeNextStep = () => {
+      if (selectedSpeaker?.ip) {
+        br.setConfigPath("station.ip", selectedSpeaker.ip);
+        if (selectedSpeaker.mac) br.setConfigPath("station.mac", selectedSpeaker.mac);
+        if (selectedSpeaker.platform) br.setConfigPath("station.platform", selectedSpeaker.platform);
+      }
       flashStarted = false;
       flashLastJob = null;
       flashLastStand = null;
@@ -3320,7 +3310,10 @@
       subtitle = "Можно закрывать окно и пользоваться.";
       stepStates = ["done", "done", "done", "done"];
       stepLabels = ["Готово", "Готово", "Готово", "Работает!"];
-      try { localStorage.setItem("zhora_wizard_done", "1"); } catch {}
+      try {
+        localStorage.setItem("zhora_wizard_done", "1");
+        localStorage.removeItem("zhora_wizard_step");
+      } catch {}
 
       const confettiColors = ["#eb953e", "#72c8e6", "#4dc484", "#f5c470"];
       const confetti = Array.from({ length: 14 }, (_, i) => {
@@ -3703,7 +3696,14 @@
           await br.api("POST", "/api/provision/cancel").catch(() => {});
           flashStarted = false;
           flashStarting = false;
-          close({ markDone: false });
+          flashStandStartedAt = 0;
+          flashStandReadyAt = 0;
+          flashForceResetGuide = false;
+          flashRouterFormOpen = false;
+          flashLastError = "";
+          flashLastJob = null;
+          flashLastStand = null;
+          goToStep("discover_speaker");
         },
         nextVisible: false,
       });

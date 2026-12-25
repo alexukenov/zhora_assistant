@@ -1698,6 +1698,33 @@ class TestAdbAndProvisioner(unittest.TestCase):
             self.assertFalse(st["factory_ota_active"])
             self.assertFalse(st["tls_cert_rejected"])
 
+    def test_factory_ota_clears_on_post_reboot_check_updates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = ZPROV.RootStandController()
+            ctrl._work_dir = Path(tmp)
+            log_dir = ctrl._work_dir / "log"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            stand_log = log_dir / "stand.log"
+
+            base = (
+                "[*] DNS сервер слушает\n"
+                "  >>> [OTA-FACTORY] yandexmini_2 (0.18.1.23.factory) -> автоматически отдаю проверенную 0.369.1.46.4778262943.20261013.299 <<<\n"
+                "[192.168.0.114] GET /get_sync_info?device_id=X&platform=yandexmini_2 UA=yandexmini_2/0.18.1.23.factory -> 200\n"
+                "  >>> [SYNC-REAL] ответ Яндекса + adbd (12247b) <<<\n"
+            )
+            stand_log.write_text(base, encoding="utf-8")
+            self.assertTrue(ctrl._is_factory_ota_in_progress())
+            self.assertTrue(ctrl.status_unlocked()["factory_ota_active"])
+
+            for clear_line in (
+                "[fd42:7a68:6f72:6100::1] GET /allow_update UA=yandexmini_2/0.369.1.46.4778262943.20261013.299 -> 200\n",
+                "[fd42:7a68:6f72:6100::1] GET /check_updates?device_id=X&version=0.369.1.46.4778262943.20261013.299&platform=yandexmini_2 -> 200\n",
+                "  >>> [OTA] прошивки нет для этой модели — hasUpdate:false <<<\n",
+            ):
+                stand_log.write_text(base + clear_line, encoding="utf-8")
+                self.assertFalse(ctrl._is_factory_ota_in_progress(), clear_line)
+                self.assertFalse(ctrl.status_unlocked()["factory_ota_active"], clear_line)
+
     def test_http_quasar_seen_ignores_noise_and_generate_204(self):
         with tempfile.TemporaryDirectory() as tmp:
             ctrl = ZPROV.RootStandController()

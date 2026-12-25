@@ -400,7 +400,7 @@
     if (low.includes("10061") || low.includes("actively refused") || low.includes("econnrefused") || low.includes("proxyerror")) {
       return "Системный прокси или выключенный VPN заблокировал загрузку. Проверь интернет на ПК.";
     }
-    if (low.includes("urlopen") || low.includes("winerror") || low.includes("errno") || low.includes("traceback")) {
+    if (low.includes("urlopen") || low.includes("winerror") || low.includes("errno") || low.includes("traceback") || low.includes("incompleteread") || low.includes("remotedisconnected") || low.includes("httpexception")) {
       return "Сбой связи при загрузке или подключении. Проверь Wi-Fi и попробуй снова.";
     }
     return raw.length > 220 ? `${raw.slice(0, 220)}…` : raw;
@@ -1460,7 +1460,7 @@
         renderLlmBody(body);
       });
     });
-    $("#cpGetGeminiKey", body)?.addEventListener("click", () => openAuthWindow({ url: "https://aistudio.google.com/apikey", title: "Google AI Studio — ключ Gemini" }));
+    $("#cpGetGeminiKey", body)?.addEventListener("click", () => openExternal("https://aistudio.google.com/apikey"));
     $("#cpTestLlm", body)?.addEventListener("click", async (e) => {
       const btn = e.currentTarget;
       const resEl = $("#cpResLlm", body);
@@ -1819,7 +1819,7 @@
 
       bindAutoInputs(pane);
       bindEyeToggles(pane);
-      $("#cpSpDash", pane)?.addEventListener("click", () => openAuthWindow({ url: "https://developer.spotify.com/dashboard", title: "Spotify Developer Dashboard" }));
+      $("#cpSpDash", pane)?.addEventListener("click", () => openExternal("https://developer.spotify.com/dashboard"));
       $("#cpCopySpUri", pane)?.addEventListener("click", () => copyText(redirectUri, "Redirect URI скопирован"));
       $("#cpTestSp", pane)?.addEventListener("click", async (e) => {
         const btn = e.currentTarget;
@@ -1874,11 +1874,7 @@
             btn.disabled = false;
             return;
           }
-          openAuthWindow({
-            url: res.auth_url,
-            title: "Вход в Spotify",
-            closeOnUrlPrefix: "http://127.0.0.1:8888/callback",
-          });
+          openExternal(res.auth_url);
           stEl.textContent = "Жду подтверждения в браузере…";
           if (spotifyOAuthPollTimer) clearInterval(spotifyOAuthPollTimer);
           spotifyOAuthPollTimer = setInterval(async () => {
@@ -2803,13 +2799,26 @@
     const wizDone = (() => {
       try { return localStorage.getItem("zhora_wizard_done") === "1"; } catch { return false; }
     })();
+    const savedWizStep = (() => {
+      try { return localStorage.getItem("zhora_wizard_step") || ""; } catch { return ""; }
+    })();
     if (!wizDone) {
       if (hasConfiguredIp && lastInspectInfo?.reachable && lastInspectInfo?.quasar_bridge_healthy) {
-        try { localStorage.setItem("zhora_wizard_done", "1"); } catch {}
-      } else if (!config?.llm?.api_key?.trim() && !hasConfiguredIp) {
-        window.ZHORA_WIZARD?.open("welcome", { fromControlPanel: false });
-      } else {
+        try {
+          localStorage.setItem("zhora_wizard_done", "1");
+          localStorage.removeItem("zhora_wizard_step");
+        } catch {}
+      } else if (savedWizStep) {
+        window.ZHORA_WIZARD?.open(
+          savedWizStep === "flash_speaker" ? "discover_speaker" : savedWizStep,
+          { fromControlPanel: false }
+        );
+      } else if (hasConfiguredIp) {
         window.ZHORA_WIZARD?.open("discover_speaker", { fromControlPanel: false });
+      } else if (config?.llm?.api_key?.trim()) {
+        window.ZHORA_WIZARD?.open("music", { fromControlPanel: false });
+      } else {
+        window.ZHORA_WIZARD?.open("welcome", { fromControlPanel: false });
       }
     }
 

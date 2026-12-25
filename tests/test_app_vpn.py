@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import os
@@ -165,6 +166,36 @@ class TestAppVpnRouting(unittest.TestCase):
             data = ZPROV._download_bytes("https://raw.githubusercontent.com/example/repo/main/file.bin", timeout=5.0)
         self.assertEqual(data, b"binary-data")
         m_open.assert_called_once()
+
+    def test_download_bytes_retries_incomplete_read_and_friendly_error(self):
+        class _TruncatedResp:
+            def __init__(self):
+                pass
+
+            def read(self):
+                raise http.client.IncompleteRead(b"part", 100)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        # Recovers automatically on retry
+        with mock.patch.object(ZAPPVPN, "open_url", side_effect=[_TruncatedResp(), _FakeResp(b"full-ok")]) as m_open, \
+             mock.patch.object(ZPROV.time, "sleep"):
+            data = ZPROV._download_bytes("https://github.com/example/release.tar.gz", timeout=5.0)
+        self.assertEqual(data, b"full-ok")
+        self.assertEqual(m_open.call_count, 2)
+
+        # After 3 failed attempts raises friendly Russian RuntimeError (not IncompleteRead)
+        with mock.patch.object(ZAPPVPN, "open_url", side_effect=[_TruncatedResp(), _TruncatedResp(), _TruncatedResp()]) as m_open2, \
+             mock.patch.object(ZPROV.time, "sleep"):
+            with self.assertRaises(RuntimeError) as ctx:
+                ZPROV._download_bytes("https://github.com/example/release.tar.gz", timeout=5.0)
+        self.assertEqual(m_open2.call_count, 3)
+        self.assertNotIn("IncompleteRead", str(ctx.exception))
+        self.assertIn("Не удалось скачать", str(ctx.exception))
 
 
 class TestAppVpnManager(unittest.TestCase):
