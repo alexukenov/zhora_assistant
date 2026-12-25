@@ -1,0 +1,2669 @@
+(() => {
+  "use strict";
+
+  const SERVICE_LABELS = {
+    llm_proxy: "Голосовой движок (LLM-прокси)",
+    vpn_proxy: "VPN-мост для Spotify на колонке",
+    calendar_watcher: "Служба календаря и напоминаний",
+    tg_voice_bot: "Telegram-бот",
+    station_watchdog: "Автосинхронизация IP колонки",
+  };
+
+  const VOICE_OPTIONS = [
+    ["zahar", "Захар (энергичный, уверенный)"],
+    ["ermil", "Ермил (низкий, спокойный)"],
+    ["valtz", "Вальц (глубокий, дикторский)"],
+    ["anton_samokhvalov", "Антон (выразительный, тёплый)"],
+    ["kostya", "Костя (бодрый, разговорный)"],
+    ["zahar:pitch_down", "Захар Бас (глубокий низкий тембр)"],
+    ["ermil:pitch_down", "Ермил Бас (брутальный сверхнизкий)"],
+    ["zahar:fast", "Захар Быстрый (живой, динамичный)"],
+  ];
+
+  const STYLE_OPTIONS = [
+    ["friendly", "Дружелюбный"],
+    ["witty", "Живой, с лёгким юмором"],
+    ["concise", "Коротко и по делу"],
+    ["formal", "Вежливо, на «вы»"],
+  ];
+
+  const PERSONA_CARDS = [
+    { id: "friendly", title: "Дружелюбный", desc: "Тёплый и живой на каждый день" },
+    { id: "witty", title: "С юмором", desc: "Лёгкие шутки и остроумные ответы" },
+    { id: "concise", title: "По делу", desc: "Коротко, чётко и без воды" },
+    { id: "formal", title: "Деловой", desc: "Вежливо и спокойно, на «вы»" },
+  ];
+
+  const QUICK_CITIES = [
+    { city: "Москва", tz: "Europe/Moscow" },
+    { city: "Санкт-Петербург", tz: "Europe/Moscow" },
+    { city: "Екатеринбург", tz: "Asia/Yekaterinburg" },
+    { city: "Новосибирск", tz: "Asia/Novosibirsk" },
+    { city: "Казань", tz: "Europe/Moscow" },
+    { city: "Краснодар", tz: "Europe/Moscow" },
+    { city: "Алматы", tz: "Asia/Almaty" },
+    { city: "Минск", tz: "Europe/Minsk" },
+  ];
+
+  const TIMEZONES = [
+    ["Europe/Kaliningrad", "Калининград (МСК−1 · UTC+2)", "Россия"],
+    ["Europe/Moscow", "Москва, Санкт-Петербург, Казань (МСК · UTC+3)", "Россия"],
+    ["Europe/Samara", "Самара, Ижевск, Астрахань (МСК+1 · UTC+4)", "Россия"],
+    ["Asia/Yekaterinburg", "Екатеринбург, Уфа, Челябинск, Пермь (МСК+2 · UTC+5)", "Россия"],
+    ["Asia/Omsk", "Омск (МСК+3 · UTC+6)", "Россия"],
+    ["Asia/Novosibirsk", "Новосибирск, Томск, Барнаул (МСК+4 · UTC+7)", "Россия"],
+    ["Asia/Krasnoyarsk", "Красноярск, Кемерово, Абакан (МСК+4 · UTC+7)", "Россия"],
+    ["Asia/Irkutsk", "Иркутск, Улан-Удэ (МСК+5 · UTC+8)", "Россия"],
+    ["Asia/Yakutsk", "Якутск, Чита, Благовещенск (МСК+6 · UTC+9)", "Россия"],
+    ["Asia/Vladivostok", "Владивосток, Хабаровск (МСК+7 · UTC+10)", "Россия"],
+    ["Asia/Magadan", "Магадан, Южно-Сахалинск (МСК+8 · UTC+11)", "Россия"],
+    ["Asia/Kamchatka", "Петропавловск-Камчатский, Анадырь (МСК+9 · UTC+12)", "Россия"],
+    ["Europe/Minsk", "Минск, Беларусь (UTC+3)", "СНГ и соседи"],
+    ["Europe/Kyiv", "Киев, Украина (UTC+2 / +3)", "СНГ и соседи"],
+    ["Europe/Chisinau", "Кишинёв, Молдова (UTC+2 / +3)", "СНГ и соседи"],
+    ["Asia/Tbilisi", "Тбилиси, Батуми, Грузия (UTC+4)", "СНГ и соседи"],
+    ["Asia/Yerevan", "Ереван, Армения (UTC+4)", "СНГ и соседи"],
+    ["Asia/Baku", "Баку, Азербайджан (UTC+4)", "СНГ и соседи"],
+    ["Asia/Almaty", "Алматы, Астана, Казахстан (UTC+5)", "СНГ и соседи"],
+    ["Asia/Tashkent", "Ташкент, Узбекистан (UTC+5)", "СНГ и соседи"],
+    ["Asia/Bishkek", "Бишкек, Кыргызстан (UTC+6)", "СНГ и соседи"],
+    ["Asia/Dushanbe", "Душанбе, Таджикистан (UTC+5)", "СНГ и соседи"],
+    ["Asia/Ashgabat", "Ашхабад, Туркменистан (UTC+5)", "СНГ и соседи"],
+    ["Europe/London", "Лондон, Лиссабон (UTC+0 / +1)", "Европа и Ближний Восток"],
+    ["Europe/Berlin", "Берлин, Париж, Рим, Мадрид, Белград (UTC+1 / +2)", "Европа и Ближний Восток"],
+    ["Europe/Warsaw", "Варшава, Прага, Вена, Будапешт (UTC+1 / +2)", "Европа и Ближний Восток"],
+    ["Europe/Helsinki", "Хельсинки, Таллин, Рига, Афины (UTC+2 / +3)", "Европа и Ближний Восток"],
+    ["Asia/Jerusalem", "Тель-Авив, Иерусалим (UTC+2 / +3)", "Европа и Ближний Восток"],
+    ["Asia/Nicosia", "Лимасол, Никосия, Кипр (UTC+2 / +3)", "Европа и Ближний Восток"],
+    ["Europe/Istanbul", "Стамбул, Анталья, Турция (UTC+3)", "Европа и Ближний Восток"],
+    ["Asia/Dubai", "Дубай, Абу-Даби, ОАЭ (UTC+4)", "Европа и Ближний Восток"],
+    ["Asia/Kolkata", "Дели, Мумбаи, Гоа, Индия (UTC+5:30)", "Азия и Океания"],
+    ["Asia/Bangkok", "Бангкок, Пхукет, Хошимин (UTC+7)", "Азия и Океания"],
+    ["Asia/Makassar", "Бали (Денпасар), Сингапур, Гонконг (UTC+8)", "Азия и Океания"],
+    ["Asia/Shanghai", "Пекин, Шанхай, Китай (UTC+8)", "Азия и Океания"],
+    ["Asia/Tokyo", "Токио, Сеул (UTC+9)", "Азия и Океания"],
+    ["Australia/Sydney", "Сидней, Мельбурн (UTC+10 / +11)", "Азия и Океания"],
+    ["Pacific/Auckland", "Окленд, Новая Зеландия (UTC+12 / +13)", "Азия и Океания"],
+    ["America/New_York", "Нью-Йорк, Майами, Торонто (UTC−5 / −4)", "Америка"],
+    ["America/Chicago", "Чикаго, Мехико (UTC−6 / −5)", "Америка"],
+    ["America/Los_Angeles", "Лос-Анджелес, Сан-Франциско, Ванкувер (UTC−8 / −7)", "Америка"],
+    ["America/Sao_Paulo", "Сан-Паулу, Рио-де-Жанейро (UTC−3)", "Америка"],
+    ["America/Argentina/Buenos_Aires", "Буэнос-Айрес, Аргентина (UTC−3)", "Америка"],
+  ];
+
+  const ICONS = {
+    voice: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>`,
+    brain: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5a2.5 2.5 0 0 0-4.96-.46 2.5 2.5 0 0 0-1.98 3 2.5 2.5 0 0 0 1.32 4.24 3 3 0 0 0 .34 5.58 2.5 2.5 0 0 0 2.96 3.08A2.5 2.5 0 0 0 12 19.5"/><path d="M12 4.5a2.5 2.5 0 0 1 4.96-.46 2.5 2.5 0 0 1 1.98 3 2.5 2.5 0 0 1-1.32 4.24 3 3 0 0 1-.34 5.58 2.5 2.5 0 0 1-2.96 3.08A2.5 2.5 0 0 1 12 19.5"/><path d="M12 4.5v15"/></svg>`,
+    shield: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>`,
+    music: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`,
+    send: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>`,
+    calendar: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="3"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>`,
+    tracker: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 10h8M8 14h5"/></svg>`,
+    gitlab: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21 3 14l2.5-9L9 11h6l3.5-6L21 14l-9 7Z"/></svg>`,
+    laptop: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><line x1="2" y1="20" x2="22" y2="20"/></svg>`,
+    speaker: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="3" width="12" height="18" rx="4"/><circle cx="12" cy="14" r="3"/><line x1="12" y1="7" x2="12.01" y2="7"/></svg>`,
+    chevron: `<svg class="ico cp-chevron" viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`,
+    refresh: `<svg class="ico sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M8 16H3v5"/></svg>`,
+    eye: `<svg class="ico sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`,
+    eyeOff: `<svg class="ico sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a20.8 20.8 0 0 1 5.06-5.94"/><path d="M9.9 4.24A10.94 10.94 0 0 1 12 5c6.5 0 10 7 10 7a20.8 20.8 0 0 1-3.17 4.49"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`,
+  };
+
+  const POSE_BASE = "../assets/mascot";
+  const POSES = ["welcome", "map", "brain", "shield", "music", "telegram", "engineer", "party", "troubleshoot"];
+
+  const CORE_CARDS = ["assistant", "llm", "vpn", "music"];
+  const INT_CARDS = ["telegram", "calendar", "tracker", "gitlab", "pc"];
+  const ALL_CARDS = [...CORE_CARDS, ...INT_CARDS];
+
+  const CAL_PROVIDERS = {
+    google: {
+      label: "Google",
+      url: "https://calendar.google.com/calendar/u/0/r/settings",
+      btn: "Открыть Google Календарь ↗",
+      hint: "Настройки → выбери календарь → Интеграция календаря → скопируй секретный адрес в формате iCal (.ics).",
+    },
+    yandex: {
+      label: "Яндекс",
+      url: "https://calendar.yandex.ru/",
+      btn: "Открыть Яндекс Календарь ↗",
+      hint: "Наведи на календарь слева → Настройки → Экспорт → скопируй приватную ссылку .ics.",
+    },
+    icloud: {
+      label: "Apple iCloud",
+      url: "https://www.icloud.com/calendar/",
+      btn: "Открыть iCloud ↗",
+      hint: "Иконка доступа справа от календаря → Публичный календарь → скопируй ссылку webcal://.",
+    },
+    outlook: {
+      label: "Outlook",
+      url: "https://outlook.live.com/calendar/0/options/calendar/SharedCalendars",
+      btn: "Открыть Outlook ↗",
+      hint: "Опубликовать календарь → скопируй ссылку ICS.",
+    },
+  };
+
+  // --- App State ---
+  let bootInfo = null;
+  let config = null;
+  let status = null;
+  let lastInspectInfo = null;
+  let speakerInspectInFlight = false;
+  let routerDnsStatus = { has_backup: false, can_auto_restore: false };
+  let standaloneNeedsSync = false;
+
+  let activeCardId = null; // null | "speaker" | cardId
+  let musicTab = "yandex"; // "yandex" | "spotify"
+  let calAddOpen = false;
+  let calProvider = "google";
+  let trkEditing = false;
+  let glEditing = false;
+  let tgEditing = false;
+  let tgPollTimer = null;
+  let spotifyOAuthPollTimer = null;
+  let soloistPollTimer = null;
+  let statusTimer = null;
+  let logsTimer = null;
+  let speakerTimer = null;
+  let currentPose = "welcome";
+  let lastSpeech = "";
+  let activeDiagTab = "services";
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+  // --- Helpers ---
+  function esc(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function toast(msg, type = "ok") {
+    const el = $("#toast");
+    if (!el) return;
+    el.textContent = msg;
+    el.className = `toast show ${type}`;
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => el.classList.remove("show"), 3200);
+  }
+
+  function getPath(obj, dotPath) {
+    return dotPath.split(".").reduce((acc, k) => (acc && acc[k] !== undefined ? acc[k] : undefined), obj);
+  }
+
+  function setPath(obj, dotPath, value) {
+    const keys = dotPath.split(".");
+    let cur = obj;
+    for (let i = 0; i < keys.length - 1; i++) {
+      if (!cur[keys[i]] || typeof cur[keys[i]] !== "object") cur[keys[i]] = {};
+      cur = cur[keys[i]];
+    }
+    cur[keys[keys.length - 1]] = value;
+  }
+
+  async function api(method, endpoint, body = undefined) {
+    const opts = {
+      method,
+      headers: { "X-Zhora-Token": bootInfo.controlToken },
+    };
+    if (body !== undefined) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const resp = await fetch(`${bootInfo.controlUrl}${endpoint}`, opts);
+    return resp.json();
+  }
+
+  function openExternal(url) {
+    if (window.zhoraDesktop?.openExternal) {
+      window.zhoraDesktop.openExternal(url);
+    } else {
+      window.open(url, "_blank");
+    }
+  }
+
+  async function copyText(text, label = "Скопировано") {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(label, "ok");
+    } catch {
+      toast("Не удалось скопировать", "err");
+    }
+  }
+
+  function formatTimezoneLabel(ianaTz) {
+    const raw = String(ianaTz || "").trim();
+    if (!raw) return "Не выбран";
+    const found = TIMEZONES.find(([id]) => id === raw);
+    if (found) return found[1];
+    try {
+      const parts = new Intl.DateTimeFormat("ru-RU", {
+        timeZone: raw,
+        timeZoneName: "shortOffset",
+      }).formatToParts(new Date());
+      const tzPart = parts.find((p) => p.type === "timeZoneName")?.value || "";
+      const offset = tzPart ? tzPart.replace("GMT", "UTC") : "";
+      const cityPart = raw.split("/").pop().replace(/_/g, " ");
+      return offset ? `${cityPart} (${offset})` : cityPart;
+    } catch {
+      return raw;
+    }
+  }
+
+  function formatTimeInZone(ianaTz) {
+    const raw = String(ianaTz || "").trim();
+    if (!raw) return null;
+    try {
+      const now = new Date();
+      return {
+        time: new Intl.DateTimeFormat("ru-RU", { timeZone: raw, hour: "2-digit", minute: "2-digit", hour12: false }).format(now),
+        weekday: new Intl.DateTimeFormat("ru-RU", { timeZone: raw, weekday: "long" }).format(now),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function buildTimezoneOptionsHtml(selectedTz) {
+    const sel = String(selectedTz || "").trim();
+    const groups = new Map();
+    let hasExact = false;
+    for (const [id, label, grp] of TIMEZONES) {
+      if (id === sel) hasExact = true;
+      if (!groups.has(grp)) groups.set(grp, []);
+      groups.get(grp).push([id, label]);
+    }
+    let html = "";
+    if (sel && !hasExact) {
+      html += `<option value="${esc(sel)}" selected>${esc(formatTimezoneLabel(sel))}</option>`;
+    }
+    for (const [grp, items] of groups.entries()) {
+      html += `<optgroup label="${esc(grp)}">`;
+      for (const [id, label] of items) {
+        html += `<option value="${esc(id)}" ${id === sel ? "selected" : ""}>${esc(label)}</option>`;
+      }
+      html += `</optgroup>`;
+    }
+    return html;
+  }
+
+  function secretInputHtml({ id, placeholder = "", value = "", cfgPath = "" }) {
+    const cfgAttr = cfgPath ? `data-cfg="${esc(cfgPath)}"` : "";
+    return `<div class="input-row">
+      <input type="password" id="${esc(id)}" ${cfgAttr} placeholder="${esc(placeholder)}" value="${esc(value)}" autocomplete="off" spellcheck="false" />
+      <button type="button" class="btn icon-btn" data-eye="${esc(id)}" title="Показать или скрыть" aria-label="Показать или скрыть" aria-pressed="false">${ICONS.eye}</button>
+    </div>`;
+  }
+
+  function bindEyeToggles(root) {
+    $$("[data-eye]", root).forEach((btn) => {
+      if (btn.dataset.eyeBound) return;
+      btn.dataset.eyeBound = "1";
+      btn.addEventListener("click", () => {
+        const inp = document.getElementById(btn.dataset.eye);
+        if (!inp) return;
+        const show = inp.type === "password";
+        inp.type = show ? "text" : "password";
+        btn.setAttribute("aria-pressed", show ? "true" : "false");
+        btn.innerHTML = show ? ICONS.eyeOff : ICONS.eye;
+      });
+    });
+  }
+
+  function normalizeIcsUrl(raw) {
+    return String(raw || "").trim().replace(/^webcal:\/\//i, "https://");
+  }
+
+  function inferCalName(url) {
+    try {
+      const host = new URL(normalizeIcsUrl(url)).hostname.toLowerCase();
+      if (host.includes("google.")) return "Google";
+      if (host.includes("yandex.")) return "Яндекс";
+      if (host.includes("icloud.com") || host.includes("apple.com")) return "Apple iCloud";
+      if (host.includes("outlook.") || host.includes("office365.") || host.includes("live.com")) return "Outlook";
+      if (host.includes("mail.ru")) return "Mail.ru";
+    } catch {}
+    return "Календарь";
+  }
+
+  function maskCalUrl(url) {
+    try {
+      const u = new URL(normalizeIcsUrl(url));
+      const parts = u.pathname.split("/").filter(Boolean);
+      const tail = parts.length ? parts[parts.length - 1] : "";
+      const shortTail = tail.length > 18 ? `…${tail.slice(-14)}` : tail;
+      return shortTail ? `${u.hostname}/…/${shortTail}` : u.hostname;
+    } catch {
+      return "ссылка .ics";
+    }
+  }
+
+  function getCalFeeds() {
+    const cal = config?.calendar || {};
+    const out = [];
+    const seen = new Set();
+    if (Array.isArray(cal.ics_urls)) {
+      for (const item of cal.ics_urls) {
+        const url = normalizeIcsUrl(typeof item === "string" ? item : item?.url);
+        if (!url || seen.has(url)) continue;
+        seen.add(url);
+        const name = (typeof item === "object" ? String(item?.name || "").trim() : "") || inferCalName(url);
+        out.push({ name, url });
+      }
+    }
+    if (!out.length) {
+      const legacy = normalizeIcsUrl(cal.ics_url || "");
+      if (legacy) out.push({ name: inferCalName(legacy), url: legacy });
+    }
+    return out;
+  }
+
+  function setCalFeeds(feeds) {
+    setPath(config, "calendar.ics_urls", feeds);
+    setPath(config, "calendar.ics_url", feeds[0]?.url || "");
+  }
+
+  function isStandaloneMode() {
+    return String(config?.station?.mode || "").trim().toLowerCase() === "standalone";
+  }
+
+  function humanizeProvisionError(rawMsg) {
+    const raw = String(rawMsg || "").trim();
+    const low = raw.toLowerCase();
+    if (!raw) return "Не получилось завершить шаг — попробуй снова.";
+    if (low.includes("отмен") || low.includes("canceled") || low.includes("cancelled")) {
+      return "Запрос прав администратора отменён. Нажми «Повторить» и подтверди разрешение.";
+    }
+    if (low.includes("занят") || low.includes("eaddrinuse") || low.includes("10048")) {
+      return "Порт временно занят другой программой. Закрой лишние программы или попробуй через пару секунд.";
+    }
+    if (low.includes("недостаточно места") || low.includes("enospc") || low.includes("no space")) {
+      return "На колонке не хватило места. Перезагрузи её по питанию и повтори попытку.";
+    }
+    if (low.includes("timeout") || low.includes("timed out") || low.includes("не вернулась")) {
+      return "Колонка отвечает дольше обычного. Проверь питание и Wi-Fi.";
+    }
+    if (low.includes("auth failed") || low.includes("permission denied") || low.includes("connection refused")) {
+      return "Колонка пока не пустила к себе. Выдерни питание на 5 секунд и включи обратно.";
+    }
+    if (low.includes("10061") || low.includes("actively refused") || low.includes("econnrefused") || low.includes("proxyerror")) {
+      return "Системный прокси или выключенный VPN заблокировал загрузку. Проверь интернет на ПК.";
+    }
+    if (low.includes("urlopen") || low.includes("winerror") || low.includes("errno") || low.includes("traceback")) {
+      return "Сбой связи при загрузке или подключении. Проверь Wi-Fi и попробуй снова.";
+    }
+    return raw.length > 220 ? `${raw.slice(0, 220)}…` : raw;
+  }
+
+  // --- Modern Web Guidance Top-Layer Dialog Helpers ---
+  let supportsDisplayTransition;
+  function canTransitionDisplay() {
+    if (supportsDisplayTransition !== undefined) return supportsDisplayTransition;
+    if (!window.CSS?.supports?.("transition-behavior", "allow-discrete") || !document.body) return false;
+    const probe = document.createElement("div");
+    probe.style.cssText = "transition: display 1s allow-discrete !important; display: block;";
+    document.body.appendChild(probe);
+    getComputedStyle(probe).display;
+    probe.style.display = "none";
+    supportsDisplayTransition = getComputedStyle(probe).display === "block";
+    probe.remove();
+    return supportsDisplayTransition;
+  }
+
+  function supportsTopLayerExit() {
+    return Boolean(window.CSS?.supports?.("overlay", "auto") && canTransitionDisplay());
+  }
+
+  async function closeTopLayer(dialog) {
+    if (!dialog || !dialog.open) return;
+    if (!supportsTopLayerExit()) {
+      dialog.setAttribute("data-closing", "");
+      const animations = dialog.getAnimations({ subtree: true });
+      if (animations.length > 0) {
+        await Promise.race([
+          Promise.allSettled(animations.map((a) => a.finished)),
+          new Promise((r) => setTimeout(r, 1200)),
+        ]);
+      }
+      if (!dialog.hasAttribute("data-closing")) return;
+      dialog.removeAttribute("data-closing");
+    }
+    dialog.close();
+  }
+
+  function installDialogLightDismiss(dialog) {
+    if (!dialog) return;
+    dialog.addEventListener("cancel", (e) => {
+      e.preventDefault();
+      closeTopLayer(dialog);
+    });
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      dialog.addEventListener("click", (e) => {
+        if (e.target !== dialog) return;
+        const r = dialog.getBoundingClientRect();
+        const inside = r.top <= e.clientY && e.clientY <= r.top + r.height && r.left <= e.clientX && e.clientX <= r.left + r.width;
+        if (!inside) closeTopLayer(dialog);
+      });
+    }
+  }
+
+  // --- Config Save & Station Sync ---
+  async function saveConfig(restart = false, silent = true, markSync = true) {
+    if (!config) return false;
+    try {
+      const res = await api("POST", "/api/config", { config, restart });
+      if (!res?.ok) {
+        if (!silent) toast(res?.error || "Не удалось сохранить настройки", "err");
+        return false;
+      }
+      if (res.config) config = res.config;
+      if (window.zhoraDesktop?.setPrefs) {
+        window.zhoraDesktop.setPrefs({
+          auto_start: Boolean(config?.system?.auto_start),
+          minimize_to_tray: Boolean(config?.system?.minimize_to_tray ?? true),
+        }).catch(() => {});
+      }
+      if (markSync && isStandaloneMode() && (config?.station?.ip || "").trim()) {
+        standaloneNeedsSync = true;
+      }
+      applyTheme();
+      updateSyncUI();
+      updateAllCardHeaders();
+      renderQuickStrip();
+      updateSpeakerPill();
+      updateMascotForContext();
+      if (!silent) toast("Сохранено", "ok");
+      return true;
+    } catch (e) {
+      if (!silent) toast(`Ошибка сохранения: ${e.message}`, "err");
+      return false;
+    }
+  }
+
+  async function syncStandaloneToStation({ button = null, silent = false } = {}) {
+    if (!isStandaloneMode()) return null;
+    const ip = (config?.station?.ip || "").trim();
+    if (!ip) {
+      toast("Сначала подключи колонку", "warn");
+      window.ZHORA_WIZARD?.open("discover_speaker");
+      return { ok: false, error: "no_station" };
+    }
+    const prev = button ? button.textContent : "";
+    if (button) {
+      button.disabled = true;
+      button.textContent = "Загружаю…";
+    }
+    setCpMascot("engineer", "Заливаю свежие настройки прямо в колонку — пару секунд!", "warm");
+    try {
+      await saveConfig(false, true, false);
+      const res = await api("POST", "/api/station/sync-standalone-config", { ip });
+      if (res?.ok) {
+        standaloneNeedsSync = false;
+        updateSyncUI();
+        const mods = Array.isArray(res.modules) && res.modules.length ? ` (${res.modules.join(", ")})` : "";
+        toast(`Настройки загружены в колонку${mods}`, "ok");
+        setCpMascot("party", "Готово! Всё уже на колонке и работает.", "ok");
+        refreshSpeakerInspect();
+      } else {
+        standaloneNeedsSync = true;
+        updateSyncUI();
+        if (!silent) toast(res?.error || "Не удалось загрузить настройки в колонку", "warn");
+        setCpMascot("troubleshoot", "Колонка пока не ответила — проверь питание и Wi-Fi.", "warn");
+      }
+      return res;
+    } catch (e) {
+      standaloneNeedsSync = true;
+      updateSyncUI();
+      if (!silent) toast(`Ошибка загрузки: ${e.message}`, "err");
+      setCpMascot("troubleshoot", "Не получилось достучаться до колонки.", "warn");
+      return { ok: false, error: e.message };
+    } finally {
+      if (button) {
+        button.disabled = false;
+        if (prev) button.textContent = prev;
+      }
+      updateSyncUI();
+    }
+  }
+
+  function updateSyncUI() {
+    const btn = $("#btnTopSync");
+    const lbl = $("#btnTopSyncLabel");
+    const cta = $("#btnMascotAction");
+    const modeBadge = $("#cpModeBadge");
+    if (modeBadge) {
+      modeBadge.textContent = isStandaloneMode() ? "Автономно 24/7" : "Вместе с ПК";
+    }
+    if (!btn || !lbl) return;
+    if (isStandaloneMode()) {
+      const hasIp = Boolean((config?.station?.ip || "").trim());
+      if (!hasIp) {
+        btn.className = "btn primary sm cp-sync-btn";
+        lbl.textContent = "Подключить колонку";
+        if (cta) {
+          cta.textContent = "Найти колонку";
+          cta.classList.remove("hidden");
+        }
+      } else if (standaloneNeedsSync) {
+        btn.className = "btn primary sm cp-sync-btn is-dirty";
+        lbl.textContent = "Загрузить в колонку";
+        if (cta) {
+          cta.textContent = "Загрузить в колонку";
+          cta.classList.remove("hidden");
+        }
+      } else {
+        btn.className = "btn secondary sm cp-sync-btn is-synced";
+        lbl.textContent = "На колонке ✓";
+        if (cta) cta.classList.add("hidden");
+      }
+    } else {
+      const running = Boolean(status?.services?.llm_proxy?.running);
+      btn.className = running ? "btn secondary sm cp-sync-btn is-synced" : "btn primary sm cp-sync-btn is-dirty";
+      lbl.textContent = running ? "ПК-мост работает" : "Запустить ПК-мост";
+      if (cta) cta.classList.add("hidden");
+    }
+  }
+
+  function applyTheme() {
+    document.body.classList.toggle("kids-theme", Boolean(config?.assistant?.kids_mode));
+  }
+
+  // --- Live Reactive Mascot ---
+  function preloadPoses() {
+    for (const p of POSES) {
+      const img = new Image();
+      img.src = `${POSE_BASE}/${p}.png`;
+    }
+  }
+
+  function setCpMascot(pose, speech, mood = "warm") {
+    const img = $("#cpMascotImg");
+    const aura = $("#cpMascotAura");
+    const txt = $("#cpSpeechText");
+    if (aura) {
+      aura.classList.remove("mood-warm", "mood-cyan", "mood-ok", "mood-warn");
+      aura.classList.add(`mood-${mood}`);
+    }
+    if (img && pose && pose !== currentPose) {
+      currentPose = pose;
+      img.classList.add("is-swapping");
+      setTimeout(() => {
+        img.src = `${POSE_BASE}/${pose}.png`;
+        img.onload = () => img.classList.remove("is-swapping");
+        setTimeout(() => img.classList.remove("is-swapping"), 260);
+      }, 100);
+    }
+    if (txt && typeof speech === "string" && speech !== lastSpeech) {
+      lastSpeech = speech;
+      txt.textContent = speech;
+    }
+  }
+
+  function updateMascotForContext() {
+    if (!config) return;
+    const kids = Boolean(config?.assistant?.kids_mode);
+    const name = (config?.assistant?.user_name || "").trim();
+    const prefix = name ? `${name}, ` : "";
+
+    if (activeCardId === "assistant") {
+      setCpMascot(kids ? "party" : "welcome", kids ? "Детский режим включён! Фильтрую всё взрослое и общаюсь бережно." : "Здесь можно поменять мой голос, характер, город и детский режим 0+.", kids ? "cyan" : "warm");
+      return;
+    }
+    if (activeCardId === "llm") {
+      setCpMascot("brain", "Это мои мозги! Вставь ключ Gemini или OpenAI-совместимого сервиса.", "warm");
+      return;
+    }
+    if (activeCardId === "vpn") {
+      setCpMascot("shield", "Меняй подписку или ключ прямо здесь — потом жми «Загрузить в колонку», перепрошивать не нужно.", "cyan");
+      return;
+    }
+    if (activeCardId === "music") {
+      setCpMascot("music", "Выбирай Яндекс Музыку из коробки или Spotify. Умная волна и поиск по словам работают с обоими!", "cyan");
+      return;
+    }
+    if (activeCardId === "telegram") {
+      setCpMascot("telegram", "Подключи бота — буду присылать планы дня, ссылки на встречи и принимать голосовые.", "cyan");
+      return;
+    }
+    if (activeCardId === "calendar") {
+      setCpMascot("map", "Могу следить сразу за несколькими календарями — Google, Яндекс, iCloud и Outlook.", "warm");
+      return;
+    }
+    if (activeCardId === "tracker" || activeCardId === "gitlab" || activeCardId === "pc" || activeCardId === "speaker") {
+      const textMap = {
+        tracker: "Подключи Яндекс Трекер — буду собирать задачи и утренний план дня.",
+        gitlab: "Подключи GitLab — подскажу статус пайплайнов и твоих MR голосом.",
+        pc: "Пока компьютер включён, могу открывать сайты, приложения и менять громкость ПК.",
+        speaker: "Тут статус твоей колонки, переключение режима и быстрая загрузка настроек.",
+      };
+      setCpMascot("engineer", textMap[activeCardId], "warm");
+      return;
+    }
+
+    if (!(config?.station?.ip || "").trim()) {
+      setCpMascot("troubleshoot", `${prefix}колонка пока не подключена. Нажми «Найти колонку», и я всё настрою сам!`, "warn");
+      return;
+    }
+    if (!(config?.llm?.api_key || "").trim()) {
+      setCpMascot("brain", `${prefix}не хватает ключа нейросети. Раскрой карточку «Интеллект» справа!`, "warn");
+      return;
+    }
+    if (standaloneNeedsSync && isStandaloneMode()) {
+      setCpMascot("engineer", `${prefix}настройки обновлены! Нажми «Загрузить в колонку», чтобы я их подхватил.`, "warn");
+      return;
+    }
+    if (lastInspectInfo && !lastInspectInfo.reachable) {
+      setCpMascot("troubleshoot", `${prefix}колонка сейчас не отвечает по Wi-Fi. Проверь, включена ли она в розетку.`, "warn");
+      return;
+    }
+    if (kids) {
+      setCpMascot("party", `${prefix}включён детский режим 0+! Всё чисто, безопасно и на связи.`, "cyan");
+      return;
+    }
+    setCpMascot("party", `${prefix}я на связи и готов помочь! Нажми на любую карточку справа, чтобы что-то подкрутить.`, "ok");
+  }
+
+  // --- Speaker Card & Status ---
+  function getSpeakerModelName() {
+    const plat = config?.station?.platform || lastInspectInfo?.platform || "";
+    const guide = window.ZHORA_STATION_MODELS?.getStationResetGuide?.(plat);
+    return guide?.fullName || "Яндекс Станция";
+  }
+
+  function activeMusicLabel() {
+    const sp = Boolean(config?.spotify?.enabled);
+    const ym = Boolean(config?.yandex_music?.enabled && (config?.yandex_music?.oauth_token || "").trim());
+    if (sp) return "Spotify";
+    if (ym) return "Яндекс Музыка";
+    return "Алиса из коробки";
+  }
+
+  function updateSpeakerPill() {
+    const dot = $("#cpSpeakerPillDot");
+    const txt = $("#cpSpeakerPillText");
+    if (!dot || !txt) return;
+    const ip = (config?.station?.ip || "").trim();
+    if (!ip) {
+      dot.className = "cp-live-dot warn";
+      txt.textContent = "Колонка не подключена";
+      return;
+    }
+    const name = getSpeakerModelName().replace(/^Яндекс\s+/, "");
+    if (lastInspectInfo?.reachable && lastInspectInfo?.quasar_bridge_healthy) {
+      dot.className = "cp-live-dot ok";
+      txt.textContent = `${name} · В сети`;
+    } else if (lastInspectInfo && !lastInspectInfo.reachable) {
+      dot.className = "cp-live-dot err";
+      txt.textContent = `${name} · Не в сети`;
+    } else {
+      dot.className = "cp-live-dot warn";
+      txt.textContent = `${name} · ${ip}`;
+    }
+  }
+
+  function renderSpeakerCard() {
+    const host = $("#cpSpeakerCard");
+    if (!host || !config) return;
+    const ip = (config?.station?.ip || "").trim();
+    const isOpen = activeCardId === "speaker";
+    host.classList.toggle("is-open", isOpen);
+
+    const modelName = ip ? getSpeakerModelName() : "Подключить Яндекс Станцию";
+    const online = Boolean(lastInspectInfo?.reachable && lastInspectInfo?.quasar_bridge_healthy);
+    const badgeText = !ip ? "Не выбрана" : online ? "В сети" : lastInspectInfo ? "Нет связи" : "Проверка…";
+    const badgeCls = !ip ? "warn" : online ? "ok" : lastInspectInfo ? "err" : "";
+    const vpnOn = Boolean(config?.station?.vpn_enabled && (config?.station?.vpn_config || "").trim());
+    const vpnSub = /^(?:https?|ssconf):\/\//i.test(String(config?.station?.vpn_config || "").trim());
+    const wwText = lastInspectInfo?.wakeword_mode === "zhora_only" ? "Только «Жора»"
+      : lastInspectInfo?.wakeword_mode === "zhora_and_alisa" ? "«Жора» и «Алиса»"
+      : "«Алиса»";
+
+    const pills = ip
+      ? `<div class="cp-speaker-meta-pills">
+          <span class="wiz-pill ${isStandaloneMode() ? "ok" : "amber"}">${isStandaloneMode() ? "Автономно 24/7" : "Вместе с ПК"}</span>
+          <span class="wiz-pill cyan">${esc(activeMusicLabel())}</span>
+          ${vpnOn ? `<span class="wiz-pill">${vpnSub ? "VPN · мульти-подписка" : "VPN включён"}</span>` : ""}
+        </div>`
+      : `<div class="cp-card-sub">Запусти мастер, чтобы автоматически найти и настроить колонку.</div>`;
+
+    host.innerHTML = `
+      <button type="button" class="cp-card-head" data-toggle-card="speaker" aria-expanded="${isOpen}">
+        <div class="cp-card-left">
+          <span class="cp-card-ico">${ICONS.speaker}</span>
+          <div class="cp-card-copy">
+            <span class="cp-card-title">${esc(modelName)}</span>
+            ${pills}
+          </div>
+        </div>
+        <div class="cp-card-right">
+          <span class="status-badge ${badgeCls}">${esc(badgeText)}</span>
+          ${ICONS.chevron}
+        </div>
+      </button>
+      <div class="cp-card-collapse">
+        <div class="cp-card-collapse-inner">
+          <div class="cp-card-body">
+            ${!ip ? `
+              <p class="muted small">Колонка ещё не привязана. Мастер найдёт её в домашнем Wi-Fi и проведёт по всем шагам с иллюстрациями.</p>
+              <div class="action-row compact">
+                <button type="button" class="btn primary sm" id="spOpenWizard">Найти и настроить колонку</button>
+              </div>
+            ` : `
+              <div class="cp-speaker-grid">
+                <div class="cp-stat-tile"><span>Адрес (IP)</span><strong>${esc(ip)}</strong></div>
+                <div class="cp-stat-tile"><span>Ассистент Жора</span><strong>${online ? "Работает" : lastInspectInfo ? "Нет связи" : "Проверка…"}</strong></div>
+                <div class="cp-stat-tile"><span>Слово активации</span><strong>${esc(wwText)}</strong></div>
+                <div class="cp-stat-tile"><span>Музыка</span><strong>${esc(activeMusicLabel())}</strong></div>
+              </div>
+
+              <div class="wiz-choice-grid" style="margin:4px 0 0">
+                <button type="button" class="wiz-choice-card ${isStandaloneMode() ? "active" : ""}" data-sp-mode="standalone">
+                  <div class="wiz-choice-head">
+                    <span class="wiz-choice-title">Автономно на колонке</span>
+                    <span class="wiz-pill ok">Без ПК</span>
+                  </div>
+                  <span class="wiz-choice-desc">Работает 24/7 сама по себе прямо на колонке.</span>
+                </button>
+                <button type="button" class="wiz-choice-card ${!isStandaloneMode() ? "active" : ""}" data-sp-mode="pc_bridge">
+                  <div class="wiz-choice-head">
+                    <span class="wiz-choice-title">Вместе с компьютером</span>
+                  </div>
+                  <span class="wiz-choice-desc">Использует этот ПК и его VPN как мост.</span>
+                </button>
+              </div>
+
+              <div class="action-row compact">
+                ${isStandaloneMode() ? `<button type="button" class="btn primary sm" id="spSyncNow">Загрузить настройки в колонку</button>` : ""}
+                <button type="button" class="btn secondary sm" id="spRefresh">${ICONS.refresh}<span>Обновить статус</span></button>
+                <button type="button" class="btn secondary sm" id="spReconfigure">Перенастроить / сменить колонку</button>
+              </div>
+
+              <details class="subtle-details" style="margin-top:4px">
+                <summary>Вернуть заводскую Алису</summary>
+                <div class="details-body">
+                  <p class="muted small" style="margin-bottom:8px">Откатывает Жору и возвращает стандартную работу колонки.</p>
+                  <div class="check-group" style="margin-bottom:10px">
+                    <label class="check-row"><input type="checkbox" id="optRollbackWakeword" /> <span>Вернуть активацию «Алиса»</span></label>
+                    <label class="check-row"><input type="checkbox" id="optRollbackOta" /> <span>Вернуть обновления Яндекс (OTA)</span></label>
+                  </div>
+                  <button type="button" class="btn danger sm" id="btnSpRollback">Откатить колонку</button>
+                  <div class="notice hidden" id="spRollbackRes" style="margin-top:8px"></div>
+                </div>
+              </details>
+            `}
+          </div>
+        </div>
+      </div>
+    `;
+
+    host.querySelector('[data-toggle-card="speaker"]')?.addEventListener("click", () => toggleCard("speaker"));
+    $("#spOpenWizard", host)?.addEventListener("click", () => window.ZHORA_WIZARD?.open("discover_speaker"));
+    $("#spReconfigure", host)?.addEventListener("click", () => window.ZHORA_WIZARD?.open("discover_speaker"));
+    $("#spRefresh", host)?.addEventListener("click", async () => {
+      await refreshSpeakerInspect();
+      toast("Статус обновлён", "ok");
+    });
+    $("#spSyncNow", host)?.addEventListener("click", (e) => syncStandaloneToStation({ button: e.currentTarget }));
+    $$("[data-sp-mode]", host).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const nextMode = btn.dataset.spMode;
+        if (config?.station?.mode === nextMode) return;
+        setPath(config, "station.mode", nextMode);
+        await saveConfig(true, true, true);
+        renderSpeakerCard();
+        toast(nextMode === "standalone" ? "Выбран автономный режим" : "Выбран режим с компьютером", "ok");
+      });
+    });
+    $("#btnSpRollback", host)?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const resEl = $("#spRollbackRes", host);
+      btn.disabled = true;
+      if (resEl) {
+        resEl.className = "notice";
+        resEl.textContent = "Откатываю колонку…";
+        resEl.classList.remove("hidden");
+      }
+      try {
+        const res = await api("POST", "/api/provision/rollback", {
+          ip,
+          restore_wakeword: Boolean($("#optRollbackWakeword", host)?.checked),
+          restore_ota: Boolean($("#optRollbackOta", host)?.checked),
+        });
+        if (res?.ok) {
+          if (resEl) {
+            resEl.className = "notice ok";
+            resEl.textContent = "Готово! Заводская Алиса восстановлена.";
+          }
+          refreshSpeakerInspect();
+        } else if (resEl) {
+          resEl.className = "notice err";
+          resEl.textContent = res?.error || "Не удалось откатить колонку.";
+        }
+      } catch (err) {
+        if (resEl) {
+          resEl.className = "notice err";
+          resEl.textContent = err?.message || "Ошибка связи при откате.";
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  async function refreshSpeakerInspect() {
+    const ip = (config?.station?.ip || "").trim();
+    if (!ip || speakerInspectInFlight) return;
+    speakerInspectInFlight = true;
+    try {
+      const res = await api("POST", "/api/provision/inspect", { ip });
+      if (res && typeof res === "object") {
+        lastInspectInfo = res;
+        if (res.platform && res.platform !== config?.station?.platform) {
+          setPath(config, "station.platform", res.platform);
+        }
+      }
+    } catch {
+      lastInspectInfo = { reachable: false };
+    } finally {
+      speakerInspectInFlight = false;
+      updateSpeakerPill();
+      updateContextualBanners();
+      if (activeCardId !== "speaker") {
+        renderSpeakerCard();
+      } else {
+        const badge = $("#cpSpeakerCard .status-badge");
+        if (badge) {
+          const online = Boolean(lastInspectInfo?.reachable && lastInspectInfo?.quasar_bridge_healthy);
+          badge.className = `status-badge ${online ? "ok" : "err"}`;
+          badge.textContent = online ? "В сети" : "Нет связи";
+        }
+      }
+      updateMascotForContext();
+    }
+  }
+
+  function updateContextualBanners() {
+    const portBanner = $("#cpPortBanner");
+    if (portBanner) {
+      const conflict = status?.port_conflict;
+      portBanner.classList.toggle("hidden", !conflict);
+      if (conflict && $("#cpPortBannerText")) {
+        $("#cpPortBannerText").textContent = conflict.message || "Порт занят другой программой — можно подобрать свободный автоматически.";
+      }
+    }
+
+    const orphanBanner = $("#cpOrphanDnsBanner");
+    if (orphanBanner) {
+      const show = Boolean(routerDnsStatus?.has_backup);
+      orphanBanner.classList.toggle("hidden", !show);
+      if (show) {
+        $("#orphanDnsCreds")?.classList.toggle("hidden", Boolean(routerDnsStatus.can_auto_restore));
+      }
+    }
+
+    const soloistBanner = $("#cpSoloistBanner");
+    if (soloistBanner) {
+      const needPair = Boolean(
+        config?.spotify?.enabled &&
+        lastInspectInfo?.soloist_running &&
+        lastInspectInfo?.soloist_logged_in === false
+      );
+      soloistBanner.classList.toggle("hidden", !needPair);
+    }
+  }
+
+  // --- Quick Toggle Strip ---
+  function renderQuickStrip() {
+    const host = $("#cpQuickStrip");
+    if (!host || !config) return;
+    const kids = Boolean(config?.assistant?.kids_mode);
+    const vpnOn = Boolean(config?.station?.vpn_enabled);
+    const pcOn = Boolean(config?.pc_control?.enabled);
+
+    host.innerHTML = `
+      <label class="cp-quick-chip kids ${kids ? "is-on" : ""}">
+        <div class="cp-quick-label">
+          <strong>Детский режим 0+</strong>
+          <span>${kids ? "Фильтр 18+ активен" : "Обычный режим"}</span>
+        </div>
+        <input type="checkbox" class="toggle" id="qKids" ${kids ? "checked" : ""} />
+      </label>
+      <label class="cp-quick-chip ${vpnOn ? "is-on" : ""}">
+        <div class="cp-quick-label">
+          <strong>VPN на колонке</strong>
+          <span>${vpnOn ? "Включён" : "Выключен"}</span>
+        </div>
+        <input type="checkbox" class="toggle" id="qVpn" ${vpnOn ? "checked" : ""} />
+      </label>
+      <label class="cp-quick-chip ${pcOn ? "is-on" : ""}">
+        <div class="cp-quick-label">
+          <strong>Управление ПК</strong>
+          <span>${pcOn ? "Разрешено" : "Выключено"}</span>
+        </div>
+        <input type="checkbox" class="toggle" id="qPc" ${pcOn ? "checked" : ""} />
+      </label>
+    `;
+
+    $("#qKids", host)?.addEventListener("change", async (e) => {
+      const on = Boolean(e.target.checked);
+      setPath(config, "assistant.kids_mode", on);
+      if (on) setPath(config, "assistant.allow_profanity_mirror", false);
+      await saveConfig(true, true, true);
+      if (activeCardId === "assistant") renderCardBody("assistant");
+      toast(on ? "Детский режим 0+ включён" : "Детский режим выключен", "ok");
+    });
+    $("#qVpn", host)?.addEventListener("change", async (e) => {
+      const on = Boolean(e.target.checked);
+      setPath(config, "station.vpn_enabled", on);
+      await saveConfig(false, true, true);
+      if (activeCardId === "vpn") renderCardBody("vpn");
+      toast(on ? "VPN включён" : "VPN выключен", "ok");
+    });
+    $("#qPc", host)?.addEventListener("change", async (e) => {
+      const on = Boolean(e.target.checked);
+      setPath(config, "pc_control.enabled", on);
+      await saveConfig(true, true, true);
+      if (activeCardId === "pc") renderCardBody("pc");
+      toast(on ? "Управление ПК включено" : "Управление ПК выключено", "ok");
+    });
+  }
+
+  // --- Card Metadata (single source of truth for headers & badges) ---
+  function getCardMeta(id) {
+    const voiceLabel = (VOICE_OPTIONS.find(([v]) => v === config?.assistant?.voice) || [null, "Захар"])[1].split(" (")[0];
+    const kids = Boolean(config?.assistant?.kids_mode);
+    const hasKey = Boolean((config?.llm?.api_key || "").trim());
+    const vpnOn = Boolean(config?.station?.vpn_enabled);
+    const vpnCfg = String(config?.station?.vpn_config || "").trim();
+    const vpnIsSub = /^(?:https?|ssconf):\/\//i.test(vpnCfg);
+    const vpnFbCount = Array.isArray(config?.station?.vpn_fallback_configs)
+      ? config.station.vpn_fallback_configs.filter((x) => String(x || "").trim()).length
+      : 0;
+    const spOn = Boolean(config?.spotify?.enabled);
+    const ymOn = Boolean(config?.yandex_music?.enabled && (config?.yandex_music?.oauth_token || "").trim());
+    const tgOn = Boolean(config?.telegram_bot?.enabled);
+    const tgReady = Boolean(tgOn && (config?.telegram_bot?.bot_token || "").trim() && (config?.telegram_bot?.chat_id || "").trim());
+    const calFeeds = getCalFeeds();
+    const calOn = Boolean(config?.calendar?.enabled);
+    const calReady = Boolean(calOn && calFeeds.length > 0);
+    const trkOn = Boolean(config?.tracker?.enabled);
+    const trkReady = Boolean(trkOn && (config?.tracker?.oauth_token || "").trim() && (config?.tracker?.org_id || "").trim());
+    const glOn = Boolean(config?.gitlab?.enabled);
+    const glReady = Boolean(glOn && (config?.gitlab?.host || "").trim() && (config?.gitlab?.token || "").trim());
+    const pcOn = Boolean(config?.pc_control?.enabled);
+
+    switch (id) {
+      case "assistant":
+        return {
+          title: "Голос и характер",
+          sub: `${voiceLabel} · ${config?.assistant?.city || "Город не указан"}${kids ? " · Детский режим 0+" : ""}`,
+          icon: ICONS.voice,
+          badge: kids ? "0+" : voiceLabel,
+          badgeCls: kids ? "cyan" : "ok",
+          isOn: true,
+        };
+      case "llm":
+        return {
+          title: "Интеллект",
+          sub: config?.llm?.provider === "openai_compatible" ? `OpenAI-совместимый · ${config?.llm?.model || ""}` : "Gemini (рекомендуется)",
+          icon: ICONS.brain,
+          badge: hasKey ? "Подключён" : "Нужен ключ",
+          badgeCls: hasKey ? "ok" : "warn",
+          isOn: hasKey,
+        };
+      case "vpn":
+        return {
+          title: "VPN на колонке",
+          sub: "Для нейросети и Spotify из России. Яндекс всегда идёт напрямую.",
+          icon: ICONS.shield,
+          badge: vpnOn ? (vpnCfg ? (vpnIsSub ? "Подписка (мульти)" : vpnFbCount > 0 ? `+${vpnFbCount} рез.` : "Включён") : "Нужен ключ") : "Выключен",
+          badgeCls: vpnOn ? (vpnCfg ? "ok" : "warn") : "",
+          isOn: vpnOn,
+        };
+      case "music":
+        return {
+          title: "Музыка",
+          sub: ymOn ? `Яндекс Музыка · ${config?.yandex_music?.account_name || "умная волна"}` : spOn ? "Spotify · умная волна и поиск по словам" : "Выбери Яндекс Музыку или Spotify",
+          icon: ICONS.music,
+          badge: ymOn ? "Яндекс Музыка" : spOn ? "Spotify" : "Не выбран",
+          badgeCls: (ymOn || spOn) ? "ok" : "warn",
+          isOn: ymOn || spOn,
+        };
+      case "telegram":
+        return {
+          title: "Telegram-бот",
+          sub: "Планы дня, ссылки и двустороннее общение голосом и текстом.",
+          icon: ICONS.send,
+          badge: tgReady ? "Подключён" : tgOn ? "Нужен токен" : "Выключен",
+          badgeCls: tgReady ? "ok" : tgOn ? "warn" : "",
+          isOn: tgOn,
+        };
+      case "calendar":
+        return {
+          title: "Календарь",
+          sub: "Google, Яндекс, Apple iCloud и Outlook в одном расписании.",
+          icon: ICONS.calendar,
+          badge: calReady ? (calFeeds.length > 1 ? `${calFeeds.length} календаря` : "Подключён") : calOn ? "Нужна ссылка" : "Выключен",
+          badgeCls: calReady ? "ok" : calOn ? "warn" : "",
+          isOn: calOn,
+        };
+      case "tracker":
+        return {
+          title: "Яндекс Трекер",
+          sub: "Твои задачи и утренний план рабочего дня.",
+          icon: ICONS.tracker,
+          badge: trkReady ? "Подключён" : trkOn ? "Настроить" : "Выключен",
+          badgeCls: trkReady ? "ok" : trkOn ? "warn" : "",
+          isOn: trkOn,
+        };
+      case "gitlab":
+        return {
+          title: "GitLab",
+          sub: "Проверка пайплайнов, MR и задач голосом.",
+          icon: ICONS.gitlab,
+          badge: glReady ? (config?.gitlab?.host || "Подключён") : glOn ? "Настроить" : "Выключен",
+          badgeCls: glReady ? "ok" : glOn ? "warn" : "",
+          isOn: glOn,
+        };
+      case "pc":
+      default:
+        return {
+          title: "Управление компьютером",
+          sub: "Сайты, приложения, громкость ПК, автозапуск и трей.",
+          icon: ICONS.laptop,
+          badge: pcOn ? "Включено" : "Выключено",
+          badgeCls: pcOn ? "ok" : "",
+          isOn: pcOn,
+        };
+    }
+  }
+
+  function mountCards() {
+    const buildShell = (id) => {
+      const m = getCardMeta(id);
+      return `
+        <article class="cp-card ${m.isOn ? "is-on" : ""}" id="cpCard-${id}" data-card-id="${id}">
+          <button type="button" class="cp-card-head" data-toggle-card="${id}" aria-expanded="false">
+            <div class="cp-card-left">
+              <span class="cp-card-ico">${m.icon}</span>
+              <div class="cp-card-copy">
+                <span class="cp-card-title">${esc(m.title)}</span>
+                <span class="cp-card-sub" data-card-sub="${id}">${esc(m.sub)}</span>
+              </div>
+            </div>
+            <div class="cp-card-right">
+              <span class="status-badge ${m.badgeCls}" data-card-badge="${id}">${esc(m.badge)}</span>
+              ${ICONS.chevron}
+            </div>
+          </button>
+          <div class="cp-card-collapse">
+            <div class="cp-card-collapse-inner">
+              <div class="cp-card-body" id="cpBody-${id}"></div>
+            </div>
+          </div>
+        </article>`;
+    };
+    const core = $("#cpGroupCore");
+    const ints = $("#cpGroupIntegrations");
+    if (core) core.innerHTML = CORE_CARDS.map(buildShell).join("");
+    if (ints) ints.innerHTML = INT_CARDS.map(buildShell).join("");
+
+    $$("[data-toggle-card]").forEach((btn) => {
+      btn.addEventListener("click", () => toggleCard(btn.dataset.toggleCard));
+    });
+  }
+
+  function updateAllCardHeaders() {
+    if (!config) return;
+    for (const id of ALL_CARDS) {
+      const card = $(`#cpCard-${id}`);
+      if (!card) continue;
+      const m = getCardMeta(id);
+      card.classList.toggle("is-on", m.isOn);
+      const sub = card.querySelector(`[data-card-sub="${id}"]`);
+      const badge = card.querySelector(`[data-card-badge="${id}"]`);
+      if (sub) sub.textContent = m.sub;
+      if (badge) {
+        badge.textContent = m.badge;
+        badge.className = `status-badge ${m.badgeCls}`;
+      }
+    }
+  }
+
+  function clearCardTimers() {
+    if (tgPollTimer) { clearInterval(tgPollTimer); tgPollTimer = null; }
+    if (spotifyOAuthPollTimer) { clearInterval(spotifyOAuthPollTimer); spotifyOAuthPollTimer = null; }
+    if (soloistPollTimer) { clearInterval(soloistPollTimer); soloistPollTimer = null; }
+  }
+
+  function toggleCard(id) {
+    clearCardTimers();
+    const prev = activeCardId;
+    activeCardId = prev === id ? null : id;
+
+    // Close speaker card if needed
+    const spCard = $("#cpSpeakerCard");
+    if (spCard) {
+      const spOpen = activeCardId === "speaker";
+      spCard.classList.toggle("is-open", spOpen);
+      spCard.querySelector('[data-toggle-card="speaker"]')?.setAttribute("aria-expanded", String(spOpen));
+      if (spOpen) renderSpeakerCard();
+    }
+
+    for (const cid of ALL_CARDS) {
+      const card = $(`#cpCard-${cid}`);
+      if (!card) continue;
+      const open = activeCardId === cid;
+      card.classList.toggle("is-open", open);
+      card.querySelector(`[data-toggle-card="${cid}"]`)?.setAttribute("aria-expanded", String(open));
+      if (open) {
+        if (cid === "music") {
+          musicTab = config?.spotify?.enabled ? "spotify" : "yandex";
+        }
+        renderCardBody(cid);
+        setTimeout(() => card.scrollIntoView({ behavior: "smooth", block: "nearest" }), 60);
+      }
+    }
+    updateMascotForContext();
+  }
+
+  function bindAutoInputs(root, onAfterSave = null) {
+    let t = null;
+    $$("[data-cfg]", root).forEach((el) => {
+      const path = el.dataset.cfg;
+      if (el.type === "checkbox") {
+        el.addEventListener("change", async () => {
+          setPath(config, path, Boolean(el.checked));
+          await saveConfig(true, true, true);
+          if (onAfterSave) onAfterSave(path);
+        });
+      } else if (el.tagName === "SELECT") {
+        el.addEventListener("change", async () => {
+          setPath(config, path, el.value);
+          await saveConfig(true, true, true);
+          if (onAfterSave) onAfterSave(path);
+        });
+      } else {
+        el.addEventListener("input", () => {
+          setPath(config, path, el.value.trim());
+          clearTimeout(t);
+          t = setTimeout(async () => {
+            await saveConfig(false, true, true);
+            if (onAfterSave) onAfterSave(path);
+          }, 350);
+        });
+      }
+    });
+  }
+
+  // --- Per-Card Bodies ---
+  function renderCardBody(id) {
+    const body = $(`#cpBody-${id}`);
+    if (!body || !config) return;
+    switch (id) {
+      case "assistant": renderAssistantBody(body); break;
+      case "llm": renderLlmBody(body); break;
+      case "vpn": renderVpnBody(body); break;
+      case "music": renderMusicBody(body); break;
+      case "telegram": renderTelegramBody(body); break;
+      case "calendar": renderCalendarBody(body); break;
+      case "tracker": renderTrackerBody(body); break;
+      case "gitlab": renderGitlabBody(body); break;
+      case "pc": renderPcBody(body); break;
+    }
+    bindEyeToggles(body);
+  }
+
+  function renderAssistantBody(body) {
+    const a = config.assistant || {};
+    const curCity = a.city || "";
+    const curTz = a.timezone || "Europe/Moscow";
+    const clock = formatTimeInZone(curTz);
+    const kids = Boolean(a.kids_mode);
+
+    body.innerHTML = `
+      <div class="field-grid">
+        <div class="field">
+          <label for="cpUserName">Как тебя называть</label>
+          <input type="text" id="cpUserName" data-cfg="assistant.user_name" value="${esc(a.user_name || "")}" placeholder="Например: Алексей" />
+        </div>
+        <div class="field">
+          <label for="cpAsstName">Имя ассистента</label>
+          <input type="text" id="cpAsstName" data-cfg="assistant.name" value="${esc(a.name || "Жора")}" placeholder="Жора" />
+        </div>
+      </div>
+
+      <div class="field-grid">
+        <div class="field cp-geo-wrap">
+          <label for="cpCity">Город (для погоды и времени)</label>
+          <input type="text" id="cpCity" value="${esc(curCity)}" placeholder="Начни вводить город…" autocomplete="off" />
+          <div class="cp-geo-dropdown hidden" id="cpGeoDrop"></div>
+        </div>
+        <div class="field">
+          <label for="cpTz">Часовой пояс ${clock ? `<span class="muted small">· сейчас ${esc(clock.time)}</span>` : ""}</label>
+          <select id="cpTz" data-cfg="assistant.timezone">${buildTimezoneOptionsHtml(curTz)}</select>
+        </div>
+      </div>
+
+      <div class="wiz-city-chips" style="margin-top:-4px">
+        ${QUICK_CITIES.map((c) => `<button type="button" class="wiz-chip ${curCity === c.city ? "active" : ""}" data-qcity="${esc(c.city)}" data-qtz="${esc(c.tz)}">${esc(c.city)}</button>`).join("")}
+      </div>
+
+      <div class="field">
+        <label for="cpVoice">Голос озвучки</label>
+        <select id="cpVoice" data-cfg="assistant.voice">
+          ${VOICE_OPTIONS.map(([val, label]) => `<option value="${esc(val)}" ${val === (a.voice || "zahar") ? "selected" : ""}>${esc(label)}</option>`).join("")}
+        </select>
+      </div>
+
+      <div class="field">
+        <label>Характер общения</label>
+        <div class="wiz-persona-grid">
+          ${PERSONA_CARDS.map((p) => `
+            <button type="button" class="wiz-persona-card ${(a.persona_style || "friendly") === p.id ? "active" : ""}" data-persona="${p.id}">
+              <strong>${esc(p.title)}</strong>
+              <span>${esc(p.desc)}</span>
+            </button>`).join("")}
+        </div>
+      </div>
+
+      <label class="switch-row">
+        <div>
+          <div class="switch-title">Детский режим (0+)</div>
+          <div class="switch-desc">Строго фильтрует мат, темы 18+, насилие и опасный контент.</div>
+        </div>
+        <input type="checkbox" class="toggle" id="cpKidsToggle" ${kids ? "checked" : ""} />
+      </label>
+
+      <label class="switch-row">
+        <div>
+          <div class="switch-title">Зеркалить резкий тон</div>
+          <div class="switch-desc">Отвечает дерзко, только если ты сам заговорил резко.</div>
+        </div>
+        <input type="checkbox" class="toggle" id="cpProfToggle" ${a.allow_profanity_mirror && !kids ? "checked" : ""} ${kids ? "disabled" : ""} />
+      </label>
+
+      <div class="field">
+        <label for="cpCustomPrompt">Дополнительные указания (по желанию)</label>
+        <textarea id="cpCustomPrompt" data-cfg="assistant.custom_prompt" rows="2" placeholder="Например: отвечай максимально коротко, без лишних шуток.">${esc(a.custom_prompt || "")}</textarea>
+      </div>
+    `;
+
+    bindAutoInputs(body);
+
+    $$("[data-qcity]", body).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        setPath(config, "assistant.city", btn.dataset.qcity);
+        setPath(config, "assistant.timezone", btn.dataset.qtz);
+        await saveConfig(true, true, true);
+        renderAssistantBody(body);
+        toast(`Город: ${btn.dataset.qcity}`, "ok");
+      });
+    });
+
+    $$("[data-persona]", body).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        setPath(config, "assistant.persona_style", btn.dataset.persona);
+        $$("[data-persona]", body).forEach((b) => b.classList.toggle("active", b === btn));
+        await saveConfig(true, true, true);
+      });
+    });
+
+    $("#cpKidsToggle", body)?.addEventListener("change", async (e) => {
+      const on = Boolean(e.target.checked);
+      setPath(config, "assistant.kids_mode", on);
+      if (on) setPath(config, "assistant.allow_profanity_mirror", false);
+      await saveConfig(true, true, true);
+      renderAssistantBody(body);
+    });
+
+    $("#cpProfToggle", body)?.addEventListener("change", async (e) => {
+      const on = Boolean(e.target.checked);
+      setPath(config, "assistant.allow_profanity_mirror", on);
+      if (on) setPath(config, "assistant.kids_mode", false);
+      await saveConfig(true, true, true);
+      renderAssistantBody(body);
+    });
+
+    // Smart city autocomplete via /api/geo/search
+    const cityInp = $("#cpCity", body);
+    const drop = $("#cpGeoDrop", body);
+    let geoTimer = null;
+    cityInp?.addEventListener("input", () => {
+      clearTimeout(geoTimer);
+      const q = (cityInp.value || "").trim();
+      if (q.length < 2) {
+        drop?.classList.add("hidden");
+        return;
+      }
+      geoTimer = setTimeout(async () => {
+        try {
+          const res = await api("GET", `/api/geo/search?q=${encodeURIComponent(q)}`);
+          const items = Array.isArray(res?.results) ? res.results : [];
+          if (!items.length || !drop) {
+            drop?.classList.add("hidden");
+            return;
+          }
+          drop.innerHTML = items.slice(0, 6).map((it) => `
+            <button type="button" class="cp-geo-item" data-geo-city="${esc(it.name || it.city || "")}" data-geo-tz="${esc(it.timezone || "Europe/Moscow")}">
+              <span>${esc(it.name || it.city || "")}</span>
+              <small>${esc([it.admin1, it.country].filter(Boolean).join(", "))}</small>
+            </button>`).join("");
+          drop.classList.remove("hidden");
+          $$("[data-geo-city]", drop).forEach((b) => {
+            b.addEventListener("click", async () => {
+              setPath(config, "assistant.city", b.dataset.geoCity);
+              setPath(config, "assistant.timezone", b.dataset.geoTz);
+              drop.classList.add("hidden");
+              await saveConfig(true, true, true);
+              renderAssistantBody(body);
+              toast(`Город: ${b.dataset.geoCity}`, "ok");
+            });
+          });
+        } catch {
+          drop?.classList.add("hidden");
+        }
+      }, 280);
+    });
+  }
+
+  function renderLlmBody(body) {
+    const llm = config.llm || {};
+    const isGemini = (llm.provider || "gemini") !== "openai_compatible";
+
+    body.innerHTML = `
+      <div class="wiz-choice-grid" style="margin:0">
+        <button type="button" class="wiz-choice-card ${isGemini ? "active" : ""}" data-llm-prov="gemini">
+          <div class="wiz-choice-head">
+            <span class="wiz-choice-title">Google Gemini</span>
+            <span class="wiz-pill ok">Бесплатно</span>
+          </div>
+          <span class="wiz-choice-desc">Быстрый, умный и поддерживает голосовые в Telegram.</span>
+        </button>
+        <button type="button" class="wiz-choice-card ${!isGemini ? "active" : ""}" data-llm-prov="openai_compatible">
+          <div class="wiz-choice-head">
+            <span class="wiz-choice-title">OpenAI / Свой сервер</span>
+          </div>
+          <span class="wiz-choice-desc">OpenAI, OpenRouter, DeepSeek или локальная модель.</span>
+        </button>
+      </div>
+
+      ${!isGemini ? `
+        <div class="field-grid">
+          <div class="field">
+            <label for="cpLlmBase">Base URL</label>
+            <input type="text" id="cpLlmBase" data-cfg="llm.base_url" value="${esc(llm.base_url || "")}" placeholder="https://api.openai.com/v1" />
+          </div>
+          <div class="field">
+            <label for="cpLlmModel">Модель</label>
+            <input type="text" id="cpLlmModel" data-cfg="llm.model" value="${esc(llm.model || "")}" placeholder="gpt-4o-mini" />
+          </div>
+        </div>
+      ` : ""}
+
+      <div class="field">
+        <label for="cpLlmKey">API-ключ</label>
+        ${secretInputHtml({ id: "cpLlmKey", cfgPath: "llm.api_key", value: llm.api_key || "", placeholder: isGemini ? "AIza…" : "sk-…" })}
+      </div>
+
+      <div class="action-row compact">
+        <button type="button" class="btn primary sm" id="cpTestLlm">Проверить ключ</button>
+        ${isGemini ? `<button type="button" class="btn secondary sm" id="cpGetGeminiKey">Получить бесплатный ключ ↗</button>` : ""}
+      </div>
+      <div class="notice hidden" id="cpResLlm"></div>
+    `;
+
+    bindAutoInputs(body);
+    $$("[data-llm-prov]", body).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const prov = btn.dataset.llmProv;
+        setPath(config, "llm.provider", prov);
+        if (prov === "gemini") {
+          setPath(config, "llm.base_url", "https://generativelanguage.googleapis.com/v1beta/openai");
+          setPath(config, "llm.model", "gemini-3.1-flash-lite");
+        } else if (String(config?.llm?.base_url || "").includes("googleapis.com")) {
+          setPath(config, "llm.base_url", "https://api.openai.com/v1");
+          setPath(config, "llm.model", "gpt-4o-mini");
+        }
+        await saveConfig(true, true, true);
+        renderLlmBody(body);
+      });
+    });
+    $("#cpGetGeminiKey", body)?.addEventListener("click", () => openExternal("https://aistudio.google.com/apikey"));
+    $("#cpTestLlm", body)?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const resEl = $("#cpResLlm", body);
+      btn.disabled = true;
+      resEl.className = "notice";
+      resEl.textContent = "Проверяю ключ…";
+      resEl.classList.remove("hidden");
+      try {
+        await saveConfig(false, true, true);
+        const res = await api("POST", "/api/test/llm", config.llm);
+        if (res?.ok) {
+          resEl.className = "notice ok";
+          resEl.textContent = `Работает (${res.latency_ms} мс): «${res.reply}»`;
+          setCpMascot("party", "Ключ рабочий! Готов отвечать на любые вопросы.", "ok");
+        } else {
+          resEl.className = "notice err";
+          resEl.textContent = res?.error || "Ключ не подошёл.";
+          setCpMascot("troubleshoot", "Не получилось достучаться до нейросети — проверь ключ и VPN.", "warn");
+        }
+      } catch (err) {
+        resEl.className = "notice err";
+        resEl.textContent = err?.message || "Ошибка проверки.";
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  function renderVpnBody(body) {
+    const st = config.station || {};
+    body.innerHTML = `
+      <label class="switch-row">
+        <div>
+          <div class="switch-title">Включить VPN на колонке</div>
+          <div class="switch-desc">Нужен в России для Gemini, Telegram-бота и Spotify.</div>
+        </div>
+        <input type="checkbox" class="toggle" id="cpVpnToggle" data-cfg="station.vpn_enabled" ${st.vpn_enabled ? "checked" : ""} />
+      </label>
+
+      <div class="field">
+        <label for="cpVpnCfg">Ссылка подписки или ключ VPN</label>
+        <textarea id="cpVpnCfg" rows="3" spellcheck="false" autocomplete="off"
+          placeholder="Вставь ссылку подписки v2ray (https://…), ключ (vless://, vmess://, ss://) или загрузи файл .conf">${esc(st.vpn_config || "")}</textarea>
+      </div>
+
+      <div class="vpn-actions-row">
+        <div class="action-row compact">
+          <button type="button" class="btn secondary sm" id="cpPickVpnFile">Загрузить файл…</button>
+          <button type="button" class="btn primary sm" id="cpTestVpn">Проверить ключ</button>
+        </div>
+        <span class="vpn-detect-pill hidden" id="cpVpnDetect"></span>
+      </div>
+      <div class="notice hidden" id="cpResVpn"></div>
+      <div class="notice warn hidden" id="cpVpnHint"></div>
+    `;
+
+    bindAutoInputs(body);
+    const inp = $("#cpVpnCfg", body);
+    const pill = $("#cpVpnDetect", body);
+    const hint = $("#cpVpnHint", body);
+    const resEl = $("#cpResVpn", body);
+    const toggle = $("#cpVpnToggle", body);
+    let t = null;
+
+    const refreshPreview = async () => {
+      const raw = (inp?.value || "").trim();
+      if (!pill) return;
+      if (!raw) {
+        pill.classList.add("hidden");
+        hint?.classList.add("hidden");
+        return;
+      }
+      try {
+        const res = await api("POST", "/api/provision/vpn/parse", { config: raw });
+        if (res?.ok) {
+          pill.textContent = `✓ ${res.protocol_label || res.protocol} · ${res.label || res.server}`;
+          pill.className = "vpn-detect-pill ok";
+          if (hint) {
+            if (res.protocol === "subscription") {
+              hint.textContent = "Ссылка подписки сохранится целиком — при загрузке в колонку Жора сам подтянет рабочий сервер и до 3 резервных.";
+              hint.className = "notice";
+            } else if (res.protocol === "wireguard" || res.protocol === "shadowsocks") {
+              hint.textContent = "В РФ этот протокол иногда блокируется провайдерами. Надёжнее всего VLESS (Reality) или AmneziaWG.";
+              hint.className = "notice warn";
+            } else {
+              hint.classList.add("hidden");
+            }
+          }
+        } else {
+          pill.textContent = "Формат не распознан";
+          pill.className = "vpn-detect-pill err";
+          hint?.classList.add("hidden");
+        }
+        pill.classList.remove("hidden");
+      } catch {
+        pill.classList.add("hidden");
+      }
+    };
+    if ((inp?.value || "").trim()) refreshPreview();
+
+    inp?.addEventListener("input", () => {
+      const val = (inp.value || "").trim();
+      setPath(config, "station.vpn_config", val);
+      setPath(config, "station.vpn_fallback_configs", []);
+      resEl?.classList.add("hidden");
+      clearTimeout(t);
+      t = setTimeout(async () => {
+        await saveConfig(false, true, true);
+        refreshPreview();
+      }, 300);
+    });
+
+    $("#cpPickVpnFile", body)?.addEventListener("click", async () => {
+      if (!window.zhoraDesktop?.pickTextFile) {
+        toast("Загрузка файла доступна в приложении", "warn");
+        return;
+      }
+      const res = await window.zhoraDesktop.pickTextFile({
+        title: "Выбери файл VPN (.conf)",
+        filters: [{ name: "VPN конфиг", extensions: ["conf", "txt"] }],
+      });
+      if (res?.ok && res.content) {
+        inp.value = res.content.trim();
+        setPath(config, "station.vpn_config", inp.value);
+        setPath(config, "station.vpn_fallback_configs", []);
+        setPath(config, "station.vpn_enabled", true);
+        if (toggle) toggle.checked = true;
+        await saveConfig(false, true, true);
+        refreshPreview();
+        toast(`Загружен ${res.name || "VPN-файл"}`, "ok");
+      }
+    });
+
+    $("#cpTestVpn", body)?.addEventListener("click", async (e) => {
+      const raw = (inp?.value || "").trim();
+      if (!raw) {
+        toast("Сначала вставь ссылку подписки или ключ VPN", "warn");
+        inp?.focus();
+        return;
+      }
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      resEl.className = "notice";
+      resEl.textContent = "Проверяю подключение…";
+      resEl.classList.remove("hidden");
+      try {
+        const ip = (config?.station?.ip || "").trim();
+        const res = await api("POST", "/api/provision/vpn/test", { config: raw, ip });
+        if (res?.ok) {
+          const fbs = Array.isArray(res.fallback_configs) ? res.fallback_configs : [];
+          if (res.from_subscription) {
+            setPath(config, "station.vpn_config", raw);
+            setPath(config, "station.vpn_fallback_configs", []);
+          } else if (res.resolved_config) {
+            inp.value = res.resolved_config;
+            setPath(config, "station.vpn_config", res.resolved_config);
+            setPath(config, "station.vpn_fallback_configs", fbs);
+          }
+          setPath(config, "station.vpn_enabled", true);
+          if (toggle) toggle.checked = true;
+          await saveConfig(false, true, true);
+          const lat = res.latency_ms != null ? ` (${res.latency_ms} мс)` : "";
+          const where = res.tested_on === "station" ? "прямо на колонке" : "на этом ПК";
+          const fbTxt = fbs.length > 0 ? ` · +${fbs.length} рез.` : "";
+          const subNote = res.from_subscription ? ` (из подписки · ${res.nodes_count || "?"} серв.${fbTxt})` : "";
+          resEl.className = "notice ok";
+          resEl.textContent = `Работает ${where}${lat} · ${res.protocol_label || res.protocol} · ${res.label || res.server}${subNote}`;
+          setCpMascot("party", "VPN работает! Жми «Загрузить в колонку», чтобы применить.", "ok");
+          refreshPreview();
+        } else {
+          resEl.className = "notice err";
+          resEl.textContent = res?.error || "Не удалось подключиться.";
+          setCpMascot("troubleshoot", "Этот ключ не завёлся. Попробуй другую ссылку или сервер.", "warn");
+        }
+      } catch (err) {
+        resEl.className = "notice err";
+        resEl.textContent = err?.message || "Ошибка проверки VPN.";
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  function renderMusicBody(body) {
+    const ym = config.yandex_music || {};
+    const sp = config.spotify || {};
+    const ymReady = Boolean(ym.enabled && (ym.oauth_token || "").trim());
+    const spKeysOk = Boolean((sp.client_id || "").trim() && (sp.client_secret || "").trim());
+    const spOAuthOk = Boolean((sp.refresh_token || "").trim());
+
+    body.innerHTML = `
+      <div class="cp-seg" role="tablist" aria-label="Музыкальный сервис">
+        <button type="button" role="tab" aria-selected="${musicTab === "yandex"}" data-mtab="yandex">Яндекс Музыка</button>
+        <button type="button" role="tab" aria-selected="${musicTab === "spotify"}" data-mtab="spotify">Spotify</button>
+      </div>
+      <div id="cpMusicPane"></div>
+    `;
+
+    $$("[data-mtab]", body).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        musicTab = btn.dataset.mtab;
+        renderMusicBody(body);
+      });
+    });
+
+    const pane = $("#cpMusicPane", body);
+    if (!pane) return;
+
+    if (musicTab === "yandex") {
+      pane.innerHTML = ymReady ? `
+        <div class="wiz-mini-step is-done">
+          <div class="wiz-mini-head">
+            <div class="wiz-mini-title-row">
+              <span class="wiz-mini-num">✓</span>
+              <strong>Яндекс Музыка подключена</strong>
+            </div>
+            <button type="button" class="btn secondary sm" id="cpYmDisconnect">Отключить</button>
+          </div>
+          <div class="muted small">Аккаунт: <strong>${esc(ym.account_name || "Яндекс")}</strong> · Умная волна и поиск по словам работают прямо через родной плеер колонки без VPN.</div>
+        </div>
+      ` : `
+        <div class="wiz-mini-step">
+          <div class="wiz-mini-head">
+            <div class="wiz-mini-title-row">
+              <span class="wiz-mini-num">1</span>
+              <strong>Вход в Яндекс Музыку в 1 клик</strong>
+            </div>
+          </div>
+          <div class="wiz-mini-desc">Сохраняется родной плеер колонки без VPN, а сверху подключается наша умная волна, поиск по словам и Taste DNA.</div>
+          <div class="action-row compact">
+            <button type="button" class="btn primary sm" id="cpYmAuth">Войти в Яндекс</button>
+          </div>
+          <div class="notice hidden" id="cpYmStatus" style="margin-top:10px"></div>
+        </div>
+      `;
+
+      $("#cpYmAuth", pane)?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        const stEl = $("#cpYmStatus", pane);
+        btn.disabled = true;
+        stEl.className = "notice info";
+        stEl.textContent = "Открываю окно входа Яндекса…";
+        stEl.classList.remove("hidden");
+        try {
+          const auth = await window.zhoraDesktop?.yandexMusicAuth?.();
+          if (!auth?.ok) {
+            if (auth?.canceled) stEl.classList.add("hidden");
+            else {
+              stEl.className = "notice err";
+              stEl.textContent = auth?.error || "Не удалось открыть вход в Яндекс.";
+            }
+            btn.disabled = false;
+            return;
+          }
+          stEl.textContent = "Проверяю аккаунт и колонку…";
+          const res = await api("POST", "/api/yandex-music/complete-auth", {
+            oauth_token: auth.oauth_token,
+            session_cookie: auth.session_cookie || "",
+          });
+          if (res?.ok) {
+            const cfgRes = await api("GET", "/api/config");
+            if (cfgRes?.ok && cfgRes.config) config = cfgRes.config;
+            standaloneNeedsSync = isStandaloneMode();
+            updateSyncUI();
+            updateAllCardHeaders();
+            renderSpeakerCard();
+            renderMusicBody(body);
+            toast(`Яндекс Музыка подключена (${res.account_name || "Яндекс"})`, "ok");
+            setCpMascot("party", "Яндекс Музыка подключена! Загрузи настройки в колонку.", "ok");
+          } else {
+            stEl.className = "notice err";
+            stEl.textContent = res?.error || "Не удалось подключить Яндекс Музыку.";
+            btn.disabled = false;
+          }
+        } catch (err) {
+          stEl.className = "notice err";
+          stEl.textContent = err?.message || "Ошибка входа в Яндекс.";
+          btn.disabled = false;
+        }
+      });
+
+      $("#cpYmDisconnect", pane)?.addEventListener("click", async () => {
+        await api("POST", "/api/yandex-music/disconnect", {});
+        const cfgRes = await api("GET", "/api/config");
+        if (cfgRes?.ok && cfgRes.config) config = cfgRes.config;
+        standaloneNeedsSync = isStandaloneMode();
+        updateSyncUI();
+        updateAllCardHeaders();
+        renderSpeakerCard();
+        renderMusicBody(body);
+        toast("Яндекс Музыка отключена", "info");
+      });
+    } else {
+      const redirectUri = "http://127.0.0.1:8786/api/spotify/oauth/callback";
+      pane.innerHTML = `
+        <div class="wiz-step-stack">
+          <div class="wiz-mini-step ${spKeysOk ? "is-done" : ""}">
+            <div class="wiz-mini-head">
+              <div class="wiz-mini-title-row">
+                <span class="wiz-mini-num">${spKeysOk ? "✓" : "1"}</span>
+                <strong>Ключи приложения Spotify</strong>
+              </div>
+              <button type="button" class="btn secondary sm" id="cpSpDash">Spotify Dashboard ↗</button>
+            </div>
+            <div class="wiz-mini-desc">
+              Создай приложение в Dashboard и добавь Redirect URI:
+              <span class="wiz-copy-uri"><code>${esc(redirectUri)}</code> <button type="button" class="btn-link" id="cpCopySpUri">Копировать</button></span>
+            </div>
+            <div class="field-grid">
+              <div class="field">
+                <label for="cpSpId">Client ID</label>
+                <input type="text" id="cpSpId" data-cfg="spotify.client_id" value="${esc(sp.client_id || "")}" placeholder="Client ID" />
+              </div>
+              <div class="field">
+                <label for="cpSpSec">Client Secret</label>
+                ${secretInputHtml({ id: "cpSpSec", cfgPath: "spotify.client_secret", value: sp.client_secret || "", placeholder: "Client Secret" })}
+              </div>
+            </div>
+            <div class="action-row compact" style="margin-top:8px">
+              <button type="button" class="btn secondary sm" id="cpTestSp">Проверить и включить Spotify</button>
+            </div>
+            <div class="notice hidden" id="cpResSp" style="margin-top:8px"></div>
+          </div>
+
+          <div class="wiz-mini-step ${spOAuthOk ? "is-done" : ""}">
+            <div class="wiz-mini-head">
+              <div class="wiz-mini-title-row">
+                <span class="wiz-mini-num">${spOAuthOk ? "✓" : "2"}</span>
+                <strong>${spOAuthOk ? `Аккаунт Spotify подключён (${esc(sp.account_name || "OK")})` : "Вход в аккаунт для умного подбора"}</strong>
+              </div>
+              ${spOAuthOk ? `<button type="button" class="btn secondary sm" id="cpSpDisc">Отключить</button>` : ""}
+            </div>
+            ${!spOAuthOk ? `
+              <div class="wiz-mini-desc">Подтянет твои лайки и топ-артистов для Taste DNA.</div>
+              <button type="button" class="btn primary sm" id="cpSpOAuth" ${spKeysOk ? "" : "disabled"}>Войти в Spotify</button>
+              <div class="notice hidden" id="cpSpOAuthRes" style="margin-top:8px"></div>
+            ` : ""}
+          </div>
+        </div>
+      `;
+
+      bindAutoInputs(pane);
+      bindEyeToggles(pane);
+      $("#cpSpDash", pane)?.addEventListener("click", () => openExternal("https://developer.spotify.com/dashboard"));
+      $("#cpCopySpUri", pane)?.addEventListener("click", () => copyText(redirectUri, "Redirect URI скопирован"));
+      $("#cpTestSp", pane)?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        const resEl = $("#cpResSp", pane);
+        btn.disabled = true;
+        resEl.className = "notice";
+        resEl.textContent = "Проверяю Spotify…";
+        resEl.classList.remove("hidden");
+        try {
+          await saveConfig(false, true, true);
+          const res = await api("POST", "/api/test/spotify", config.spotify);
+          if (res?.ok) {
+            setPath(config, "spotify.enabled", true);
+            setPath(config, "yandex_music.enabled", false);
+            await saveConfig(true, true, true);
+            renderMusicBody(body);
+            toast("Spotify включён!", "ok");
+          } else {
+            resEl.className = "notice err";
+            resEl.textContent = res?.error || "Не удалось подключиться к Spotify.";
+          }
+        } catch (err) {
+          resEl.className = "notice err";
+          resEl.textContent = err?.message || "Ошибка проверки.";
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      $("#cpSpOAuth", pane)?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        const stEl = $("#cpSpOAuthRes", pane);
+        btn.disabled = true;
+        stEl.className = "notice info";
+        stEl.textContent = "Открываю браузер для входа…";
+        stEl.classList.remove("hidden");
+        try {
+          await saveConfig(false, true, true);
+          const res = await api("POST", "/api/spotify/oauth/start", {
+            client_id: config?.spotify?.client_id || "",
+            client_secret: config?.spotify?.client_secret || "",
+          });
+          if (!res?.ok || !res.auth_url) {
+            stEl.className = "notice err";
+            stEl.textContent = res?.error || "Не удалось начать вход в Spotify.";
+            btn.disabled = false;
+            return;
+          }
+          openExternal(res.auth_url);
+          stEl.textContent = "Жду подтверждения в браузере…";
+          if (spotifyOAuthPollTimer) clearInterval(spotifyOAuthPollTimer);
+          spotifyOAuthPollTimer = setInterval(async () => {
+            try {
+              const st = await api("GET", "/api/spotify/oauth/status");
+              if (st?.state === "done" && st.connected) {
+                clearInterval(spotifyOAuthPollTimer);
+                spotifyOAuthPollTimer = null;
+                const cfgRes = await api("GET", "/api/config");
+                if (cfgRes?.ok && cfgRes.config) config = cfgRes.config;
+                standaloneNeedsSync = isStandaloneMode();
+                updateSyncUI();
+                updateAllCardHeaders();
+                renderMusicBody(body);
+                toast("Аккаунт Spotify подключён!", "ok");
+              } else if (st?.state === "error") {
+                clearInterval(spotifyOAuthPollTimer);
+                spotifyOAuthPollTimer = null;
+                stEl.className = "notice err";
+                stEl.textContent = st.error || "Ошибка входа в Spotify.";
+                btn.disabled = false;
+              }
+            } catch {}
+          }, 1500);
+        } catch (err) {
+          stEl.className = "notice err";
+          stEl.textContent = err?.message || "Ошибка запроса.";
+          btn.disabled = false;
+        }
+      });
+
+      $("#cpSpDisc", pane)?.addEventListener("click", async () => {
+        await api("POST", "/api/spotify/oauth/disconnect", {});
+        const cfgRes = await api("GET", "/api/config");
+        if (cfgRes?.ok && cfgRes.config) config = cfgRes.config;
+        standaloneNeedsSync = isStandaloneMode();
+        updateSyncUI();
+        updateAllCardHeaders();
+        renderMusicBody(body);
+        toast("Аккаунт Spotify отключён", "info");
+      });
+    }
+  }
+
+  function renderTelegramBody(body) {
+    const tg = config.telegram_bot || {};
+    const ready = Boolean(tg.enabled && (tg.bot_token || "").trim() && (tg.chat_id || "").trim());
+
+    if (ready && !tgEditing) {
+      body.innerHTML = `
+        <div class="wiz-mini-step is-done">
+          <div class="wiz-mini-head">
+            <div class="wiz-mini-title-row">
+              <span class="wiz-mini-num">✓</span>
+              <strong>Telegram-бот подключён</strong>
+            </div>
+            <div class="action-row compact">
+              <button type="button" class="btn secondary sm" id="cpTgTest">Отправить тест</button>
+              <button type="button" class="btn secondary sm" id="cpTgEdit">Изменить</button>
+            </div>
+          </div>
+          <div class="muted small">Присылает планы дня, ссылки и принимает голосовые прямо на колонке.</div>
+          <div class="notice hidden" id="cpResTg" style="margin-top:8px"></div>
+        </div>
+      `;
+      $("#cpTgEdit", body)?.addEventListener("click", () => { tgEditing = true; renderTelegramBody(body); });
+      $("#cpTgTest", body)?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        const resEl = $("#cpResTg", body);
+        btn.disabled = true;
+        try {
+          const res = await api("POST", "/api/test/telegram", { ...config.telegram_bot, send_test: true });
+          resEl.className = res?.ok ? "notice ok" : "notice err";
+          resEl.textContent = res?.ok ? "Тестовое сообщение отправлено!" : (res?.error || "Ошибка отправки.");
+          resEl.classList.remove("hidden");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+      return;
+    }
+
+    body.innerHTML = `
+      <div class="wiz-step-stack">
+        <div class="wiz-mini-step">
+          <div class="wiz-mini-head">
+            <div class="wiz-mini-title-row">
+              <span class="wiz-mini-num">1</span>
+              <strong>Создай бота в @BotFather</strong>
+            </div>
+            <button type="button" class="btn secondary sm" id="cpOpenBF">Открыть @BotFather ↗</button>
+          </div>
+          <div class="field">
+            <label for="cpTgTok">Токен бота</label>
+            ${secretInputHtml({ id: "cpTgTok", cfgPath: "telegram_bot.bot_token", value: tg.bot_token || "", placeholder: "123456:ABC-DEF…" })}
+          </div>
+        </div>
+        <div class="wiz-mini-step">
+          <div class="wiz-mini-head">
+            <div class="wiz-mini-title-row">
+              <span class="wiz-mini-num">2</span>
+              <strong>Привяжи свой чат</strong>
+            </div>
+          </div>
+          <div class="wiz-mini-desc">Напиши боту «Привет» в Telegram и нажми кнопку ниже — я найду твой чат автоматически.</div>
+          <div class="action-row compact">
+            <button type="button" class="btn primary sm" id="cpTgConnect">Подключить и проверить</button>
+            ${ready ? `<button type="button" class="btn secondary sm" id="cpTgCancel">Отмена</button>` : ""}
+          </div>
+          <div class="notice hidden" id="cpResTg" style="margin-top:8px"></div>
+        </div>
+      </div>
+    `;
+
+    bindAutoInputs(body);
+    $("#cpOpenBF", body)?.addEventListener("click", () => openExternal("https://t.me/BotFather"));
+    $("#cpTgCancel", body)?.addEventListener("click", () => { tgEditing = false; renderTelegramBody(body); });
+    $("#cpTgConnect", body)?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const resEl = $("#cpResTg", body);
+      btn.disabled = true;
+      resEl.className = "notice info";
+      resEl.textContent = "Ищу твой чат и отправляю тест…";
+      resEl.classList.remove("hidden");
+      try {
+        await saveConfig(false, true, true);
+        const res = await api("POST", "/api/test/telegram", { ...config.telegram_bot, send_test_if_found: true });
+        if (res?.ok && res.chat_id) {
+          setPath(config, "telegram_bot.chat_id", String(res.chat_id));
+          setPath(config, "telegram_bot.enabled", true);
+          tgEditing = false;
+          await saveConfig(true, true, true);
+          renderTelegramBody(body);
+          toast("Telegram-бот подключён!", "ok");
+        } else {
+          resEl.className = "notice err";
+          resEl.textContent = res?.error || res?.hint || "Сначала напиши боту любое сообщение в Telegram.";
+        }
+      } catch (err) {
+        resEl.className = "notice err";
+        resEl.textContent = err?.message || "Ошибка подключения.";
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  function renderCalendarBody(body) {
+    const cal = config.calendar || {};
+    const feeds = getCalFeeds();
+    const leads = Array.isArray(cal.remind_leads) && cal.remind_leads.length ? cal.remind_leads : [10, 2];
+    const presetLeads = [60, 30, 15, 10, 5, 2];
+    const prov = CAL_PROVIDERS[calProvider] || CAL_PROVIDERS.google;
+
+    body.innerHTML = `
+      <label class="switch-row">
+        <div>
+          <div class="switch-title">Включить календарь</div>
+          <div class="switch-desc">Расписание встреч и голосовые напоминания.</div>
+        </div>
+        <input type="checkbox" class="toggle" data-cfg="calendar.enabled" ${cal.enabled ? "checked" : ""} />
+      </label>
+
+      ${feeds.length ? `
+        <div class="cal-feed-list">
+          ${feeds.map((f, i) => `
+            <div class="cal-feed-row">
+              <span class="wiz-pill amber">${esc(f.name)}</span>
+              <span class="cal-feed-url">${esc(maskCalUrl(f.url))}</span>
+              <button type="button" class="btn-link" data-cal-del="${i}" aria-label="Удалить">×</button>
+            </div>`).join("")}
+        </div>
+      ` : ""}
+
+      <div class="action-row compact">
+        <button type="button" class="btn secondary sm" id="cpCalToggleAdd">${calAddOpen ? "Скрыть форму" : "+ Добавить календарь"}</button>
+        ${feeds.length ? `<button type="button" class="btn secondary sm" id="cpCalCheckAll">Проверить все</button>` : ""}
+      </div>
+
+      ${(calAddOpen || !feeds.length) ? `
+        <div class="wiz-mini-step">
+          <div class="wiz-city-chips" style="margin:0 0 10px">
+            ${Object.entries(CAL_PROVIDERS).map(([k, v]) => `<button type="button" class="wiz-chip ${k === calProvider ? "active" : ""}" data-cal-prov="${k}">${esc(v.label)}</button>`).join("")}
+          </div>
+          <p class="muted small" style="margin-bottom:10px">${esc(prov.hint)}</p>
+          <div class="action-row compact" style="margin-bottom:10px">
+            <button type="button" class="btn secondary sm" id="cpCalOpenProv">${esc(prov.btn)}</button>
+            <button type="button" class="btn secondary sm" id="cpCalPaste">Вставить из буфера</button>
+          </div>
+          <div class="input-row">
+            <input type="text" id="cpCalNewUrl" placeholder="https://…/basic.ics" autocomplete="off" />
+            <button type="button" class="btn primary sm" id="cpCalAddBtn">Добавить</button>
+          </div>
+        </div>
+      ` : ""}
+
+      <div class="notice hidden" id="cpResCal"></div>
+
+      <div class="field">
+        <label>Напоминать до встречи за</label>
+        <div class="cal-leads-wrap">
+          ${presetLeads.map((m) => `<button type="button" class="wiz-chip ${leads.includes(m) ? "active" : ""}" data-cal-lead="${m}">${m} мин</button>`).join("")}
+        </div>
+      </div>
+
+      <label class="switch-row">
+        <div>
+          <div class="switch-title">Озвучивать напоминания</div>
+          <div class="switch-desc">Тихие часы: не бужу с ${esc(cal.quiet_start || "22:00")} до ${esc(cal.quiet_end || "08:30")}.</div>
+        </div>
+        <input type="checkbox" class="toggle" data-cfg="calendar.speak_reminders" ${cal.speak_reminders !== false ? "checked" : ""} />
+      </label>
+    `;
+
+    bindAutoInputs(body);
+    $("#cpCalToggleAdd", body)?.addEventListener("click", () => { calAddOpen = !calAddOpen; renderCalendarBody(body); });
+    $$("[data-cal-prov]", body).forEach((b) => {
+      b.addEventListener("click", () => { calProvider = b.dataset.calProv; renderCalendarBody(body); });
+    });
+    $("#cpCalOpenProv", body)?.addEventListener("click", () => openExternal(prov.url));
+
+    const addFeed = async (raw) => {
+      const clean = normalizeIcsUrl(raw);
+      const resEl = $("#cpResCal", body);
+      if (!/^https?:\/\//i.test(clean)) {
+        toast("Нужна ссылка .ics (https:// или webcal://)", "warn");
+        return;
+      }
+      const cur = getCalFeeds();
+      if (cur.some((f) => f.url === clean)) {
+        toast("Этот календарь уже добавлен", "info");
+        return;
+      }
+      const name = inferCalName(clean);
+      resEl.className = "notice";
+      resEl.textContent = `Проверяю «${name}»…`;
+      resEl.classList.remove("hidden");
+      try {
+        const res = await api("POST", "/api/test/calendar", { single_url: clean, name });
+        if (res?.ok) {
+          setCalFeeds([...cur, { name, url: clean }]);
+          setPath(config, "calendar.enabled", true);
+          calAddOpen = false;
+          await saveConfig(true, true, true);
+          renderCalendarBody(body);
+          toast(`Добавлен «${name}» · встреч: ${res.events_next_7d ?? 0}`, "ok");
+        } else {
+          resEl.className = "notice err";
+          resEl.textContent = res?.error || "Не удалось загрузить календарь.";
+        }
+      } catch (err) {
+        resEl.className = "notice err";
+        resEl.textContent = err?.message || "Ошибка проверки.";
+      }
+    };
+
+    $("#cpCalAddBtn", body)?.addEventListener("click", () => addFeed($("#cpCalNewUrl", body)?.value));
+    $("#cpCalPaste", body)?.addEventListener("click", async () => {
+      try {
+        const txt = await navigator.clipboard.readText();
+        const inp = $("#cpCalNewUrl", body);
+        if (inp) inp.value = normalizeIcsUrl(txt);
+        await addFeed(txt);
+      } catch {
+        toast("Вставь ссылку вручную (Ctrl+V)", "info");
+      }
+    });
+    $$("[data-cal-del]", body).forEach((b) => {
+      b.addEventListener("click", async () => {
+        const idx = Number(b.dataset.calDel);
+        setCalFeeds(getCalFeeds().filter((_, i) => i !== idx));
+        await saveConfig(true, true, true);
+        renderCalendarBody(body);
+      });
+    });
+    $$("[data-cal-lead]", body).forEach((b) => {
+      b.addEventListener("click", async () => {
+        const m = Number(b.dataset.calLead);
+        const cur = Array.isArray(config.calendar?.remind_leads) ? [...config.calendar.remind_leads] : [10, 2];
+        const next = cur.includes(m) ? cur.filter((x) => x !== m) : [...cur, m].sort((a, z) => z - a);
+        setPath(config, "calendar.remind_leads", next.length ? next : [10]);
+        await saveConfig(true, true, true);
+        renderCalendarBody(body);
+      });
+    });
+    $("#cpCalCheckAll", body)?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const resEl = $("#cpResCal", body);
+      btn.disabled = true;
+      resEl.className = "notice";
+      resEl.textContent = "Проверяю календари…";
+      resEl.classList.remove("hidden");
+      try {
+        const res = await api("POST", "/api/test/calendar", { ics_urls: getCalFeeds() });
+        resEl.className = res?.ok ? "notice ok" : "notice err";
+        resEl.textContent = res?.ok ? `Всё работает! Встреч на 7 дней: ${res.events_next_7d ?? 0}` : (res?.error || "Ошибка проверки.");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  function renderTrackerBody(body) {
+    const tr = config.tracker || {};
+    const ready = Boolean(tr.enabled && (tr.oauth_token || "").trim() && (tr.org_id || "").trim());
+
+    if (ready && !trkEditing) {
+      body.innerHTML = `
+        <div class="wiz-mini-step is-done">
+          <div class="wiz-mini-head">
+            <div class="wiz-mini-title-row">
+              <span class="wiz-mini-num">✓</span>
+              <strong>Яндекс Трекер подключён</strong>
+            </div>
+            <button type="button" class="btn secondary sm" id="cpTrkEdit">Изменить</button>
+          </div>
+          <div class="muted small">Org ID: ${esc(tr.org_id)} · Рабочий день: ${esc(tr.daily_hours || 8)} ч</div>
+          <div class="wiz-city-chips" style="margin-top:10px">
+            ${[6, 7, 8, 9, 10].map((h) => `<button type="button" class="wiz-chip ${Number(tr.daily_hours || 8) === h ? "active" : ""}" data-trk-h="${h}">${h} ч</button>`).join("")}
+          </div>
+        </div>
+      `;
+      $("#cpTrkEdit", body)?.addEventListener("click", () => { trkEditing = true; renderTrackerBody(body); });
+      $$("[data-trk-h]", body).forEach((b) => {
+        b.addEventListener("click", async () => {
+          setPath(config, "tracker.daily_hours", Number(b.dataset.trkH));
+          await saveConfig(false, true, true);
+          renderTrackerBody(body);
+        });
+      });
+      return;
+    }
+
+    body.innerHTML = `
+      <div class="field-grid">
+        <div class="field">
+          <label for="cpTrkOrg">ID организации</label>
+          <input type="text" id="cpTrkOrg" data-cfg="tracker.org_id" value="${esc(tr.org_id || "")}" placeholder="Например: 123456" />
+        </div>
+        <div class="field">
+          <label for="cpTrkQueue">Очередь по умолчанию</label>
+          <input type="text" id="cpTrkQueue" data-cfg="tracker.default_queue" value="${esc(tr.default_queue || "")}" placeholder="Например: TEAM" />
+        </div>
+      </div>
+      <div class="field">
+        <label for="cpTrkTok">OAuth-токен Трекера</label>
+        ${secretInputHtml({ id: "cpTrkTok", cfgPath: "tracker.oauth_token", value: tr.oauth_token || "", placeholder: "y0_…" })}
+      </div>
+      <div class="action-row compact">
+        <button type="button" class="btn primary sm" id="cpTrkTest">Подключить</button>
+        <button type="button" class="btn secondary sm" id="cpTrkOpenSet">Настройки Трекера ↗</button>
+        <button type="button" class="btn secondary sm" id="cpTrkOpenOAuth">Создать OAuth ↗</button>
+        ${ready ? `<button type="button" class="btn secondary sm" id="cpTrkCancel">Отмена</button>` : ""}
+      </div>
+      <div class="notice hidden" id="cpResTrk"></div>
+    `;
+
+    bindAutoInputs(body);
+    $("#cpTrkOpenSet", body)?.addEventListener("click", () => openExternal("https://tracker.yandex.ru/settings"));
+    $("#cpTrkOpenOAuth", body)?.addEventListener("click", () => openExternal("https://oauth.yandex.ru/client/new"));
+    $("#cpTrkCancel", body)?.addEventListener("click", () => { trkEditing = false; renderTrackerBody(body); });
+    $("#cpTrkTest", body)?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const resEl = $("#cpResTrk", body);
+      btn.disabled = true;
+      resEl.className = "notice";
+      resEl.textContent = "Проверяю Трекер…";
+      resEl.classList.remove("hidden");
+      try {
+        await saveConfig(false, true, true);
+        const res = await api("POST", "/api/test/tracker", { org_id: config.tracker.org_id, oauth_token: config.tracker.oauth_token });
+        if (res?.ok) {
+          setPath(config, "tracker.enabled", true);
+          if (res.org_type) setPath(config, "tracker.org_type", res.org_type);
+          trkEditing = false;
+          await saveConfig(true, true, true);
+          renderTrackerBody(body);
+          toast("Яндекс Трекер подключён!", "ok");
+        } else {
+          resEl.className = "notice err";
+          resEl.textContent = res?.error || "Не удалось подключиться к Трекеру.";
+        }
+      } catch (err) {
+        resEl.className = "notice err";
+        resEl.textContent = err?.message || "Ошибка проверки.";
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  function renderGitlabBody(body) {
+    const gl = config.gitlab || {};
+    const ready = Boolean(gl.enabled && (gl.host || "").trim() && (gl.token || "").trim());
+
+    if (ready && !glEditing) {
+      body.innerHTML = `
+        <div class="wiz-mini-step is-done">
+          <div class="wiz-mini-head">
+            <div class="wiz-mini-title-row">
+              <span class="wiz-mini-num">✓</span>
+              <strong>GitLab подключён</strong>
+            </div>
+            <button type="button" class="btn secondary sm" id="cpGlEdit">Изменить</button>
+          </div>
+          <div class="muted small">Сервер: ${esc(gl.host)}</div>
+        </div>
+      `;
+      $("#cpGlEdit", body)?.addEventListener("click", () => { glEditing = true; renderGitlabBody(body); });
+      return;
+    }
+
+    body.innerHTML = `
+      <div class="field">
+        <label for="cpGlHost">Адрес GitLab (без https://)</label>
+        <input type="text" id="cpGlHost" data-cfg="gitlab.host" value="${esc(gl.host || "")}" placeholder="gitlab.com" />
+      </div>
+      <div class="field">
+        <label for="cpGlTok">Токен доступа (read_api)</label>
+        ${secretInputHtml({ id: "cpGlTok", cfgPath: "gitlab.token", value: gl.token || "", placeholder: "glpat-…" })}
+      </div>
+      <div class="action-row compact">
+        <button type="button" class="btn primary sm" id="cpGlTest">Подключить</button>
+        <button type="button" class="btn secondary sm" id="cpGlOpenTok">Создать токен ↗</button>
+        <button type="button" class="btn ghost sm" id="cpGlSaveNoCheck">Сохранить без проверки</button>
+        ${ready ? `<button type="button" class="btn secondary sm" id="cpGlCancel">Отмена</button>` : ""}
+      </div>
+      <div class="notice hidden" id="cpResGl"></div>
+    `;
+
+    bindAutoInputs(body);
+    $("#cpGlOpenTok", body)?.addEventListener("click", () => {
+      const h = (config?.gitlab?.host || "gitlab.com").replace(/^https?:\/\//i, "").replace(/\/+$/, "") || "gitlab.com";
+      openExternal(`https://${h}/-/user_settings/personal_access_tokens?name=StationZhora&scopes=read_api`);
+    });
+    $("#cpGlCancel", body)?.addEventListener("click", () => { glEditing = false; renderGitlabBody(body); });
+    $("#cpGlSaveNoCheck", body)?.addEventListener("click", async () => {
+      setPath(config, "gitlab.enabled", true);
+      glEditing = false;
+      await saveConfig(true, true, true);
+      renderGitlabBody(body);
+      toast("GitLab сохранён", "ok");
+    });
+    $("#cpGlTest", body)?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const resEl = $("#cpResGl", body);
+      btn.disabled = true;
+      resEl.className = "notice";
+      resEl.textContent = "Проверяю GitLab…";
+      resEl.classList.remove("hidden");
+      try {
+        await saveConfig(false, true, true);
+        const res = await api("POST", "/api/test/gitlab", { host: config.gitlab.host, token: config.gitlab.token });
+        if (res?.ok) {
+          setPath(config, "gitlab.enabled", true);
+          glEditing = false;
+          await saveConfig(true, true, true);
+          renderGitlabBody(body);
+          toast("GitLab подключён!", "ok");
+        } else {
+          resEl.className = "notice err";
+          resEl.textContent = res?.error || "Не удалось подключиться к GitLab.";
+        }
+      } catch (err) {
+        resEl.className = "notice err";
+        resEl.textContent = err?.message || "Ошибка связи.";
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  function renderPcBody(body) {
+    body.innerHTML = `
+      <label class="switch-row">
+        <div>
+          <div class="switch-title">Управлять ПК голосом</div>
+          <div class="switch-desc">Открывать сайты, программы, менять громкость ПК и статус батареи.</div>
+        </div>
+        <input type="checkbox" class="toggle" data-cfg="pc_control.enabled" ${config?.pc_control?.enabled ? "checked" : ""} />
+      </label>
+      <label class="switch-row">
+        <div>
+          <div class="switch-title">Запускать при входе в систему</div>
+          <div class="switch-desc">Чтобы Жора был на связи сразу после включения компьютера.</div>
+        </div>
+        <input type="checkbox" class="toggle" data-cfg="system.auto_start" ${config?.system?.auto_start ? "checked" : ""} />
+      </label>
+      <label class="switch-row">
+        <div>
+          <div class="switch-title">Сворачивать в трей при закрытии</div>
+          <div class="switch-desc">Окно скроется, а приложение продолжит работать в фоне.</div>
+        </div>
+        <input type="checkbox" class="toggle" data-cfg="system.minimize_to_tray" ${config?.system?.minimize_to_tray !== false ? "checked" : ""} />
+      </label>
+    `;
+    bindAutoInputs(body);
+  }
+
+  // --- Status & Diagnostics Modal ---
+  async function refreshStatus() {
+    try {
+      const res = await api("GET", "/api/status");
+      if (!res?.ok) return;
+      status = res;
+      if ($("#lanIpChip")) $("#lanIpChip").textContent = `IP: ${res.lan_ip || "—"}`;
+      renderServicesList();
+      updateSyncUI();
+      updateContextualBanners();
+    } catch {
+      // daemon may be restarting
+    }
+  }
+
+  function renderServicesList() {
+    const el = $("#servicesList");
+    if (!el || !status?.services) return;
+    el.innerHTML = Object.entries(SERVICE_LABELS).map(([key, label]) => {
+      const s = status.services[key] || {};
+      const run = Boolean(s.running);
+      const act = run ? "stop" : "start";
+      return `
+        <div class="service-row">
+          <div>
+            <strong>${esc(label)}</strong>
+            <div class="muted small">${run ? "Работает" : "Остановлен"}${s.port ? ` · порт ${s.port}` : ""}</div>
+          </div>
+          <button type="button" class="btn secondary sm" data-svc="${key}" data-act="${act}">${run ? "Стоп" : "Старт"}</button>
+        </div>`;
+    }).join("");
+
+    $$("[data-svc]", el).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          await api("POST", `/api/services/${btn.dataset.svc}/${btn.dataset.act}`);
+          await refreshStatus();
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
+  async function refreshLogs() {
+    try {
+      const res = await api("GET", "/api/logs?limit=250");
+      if (!res?.ok) return;
+      const filter = ($("#logFilter")?.value || "").trim().toLowerCase();
+      const out = $("#logsOutput");
+      if (!out) return;
+      const lines = (res.logs || []).filter((l) => !filter || l.text.toLowerCase().includes(filter));
+      if (!lines.length) {
+        out.textContent = "Логов пока нет.";
+        return;
+      }
+      out.innerHTML = lines.map((l) => {
+        const cls = l.level === "error" ? "log-err" : l.level === "warn" ? "log-warn" : "";
+        return `<span class="${cls}">[${esc(l.time)}] ${esc(l.text)}</span>`;
+      }).join("\n");
+      out.scrollTop = out.scrollHeight;
+    } catch {}
+  }
+
+  async function copyDiagnostics() {
+    try {
+      const logs = await api("GET", "/api/logs?limit=150");
+      const summary = {
+        app: bootInfo?.version || "1.0.0",
+        platform: bootInfo?.platform || navigator.platform,
+        mode: config?.station?.mode || "standalone",
+        station_platform: config?.station?.platform || "",
+        station_online: Boolean(lastInspectInfo?.reachable),
+        music: activeMusicLabel(),
+        vpn_enabled: Boolean(config?.station?.vpn_enabled),
+        recent_logs: (logs?.logs || []).slice(-60).map((l) => `[${l.time}] ${l.text}`),
+      };
+      await copyText(JSON.stringify(summary, null, 2), "Диагностика скопирована");
+    } catch {
+      toast("Не удалось скопировать диагностику", "err");
+    }
+  }
+
+  function switchDiagTab(tab) {
+    activeDiagTab = tab;
+    $$("[data-diag-tab]").forEach((b) => {
+      b.setAttribute("aria-selected", String(b.dataset.diagTab === tab));
+    });
+    const svcPane = $("#diagPaneServices");
+    const logPane = $("#diagPaneLogs");
+    if (svcPane) svcPane.hidden = tab !== "services";
+    if (logPane) logPane.hidden = tab !== "logs";
+    if (tab === "logs") refreshLogs();
+  }
+
+  function openDiagDialog(tab = "services") {
+    const dlg = $("#diagDialog");
+    if (!dlg) return;
+    switchDiagTab(tab);
+    refreshStatus();
+    if (!dlg.open) dlg.showModal();
+  }
+
+  async function refreshRouterStatus() {
+    try {
+      const res = await api("GET", "/api/provision/router/status");
+      if (res?.ok) {
+        routerDnsStatus = res;
+        updateContextualBanners();
+      }
+    } catch {}
+  }
+
+  // --- Bind Shell Controls ---
+  function bindShell() {
+    const topMenu = $("#cpTopMenu");
+    const closeMenu = () => {
+      try { if (topMenu?.matches?.(":popover-open")) topMenu.hidePopover(); } catch {}
+    };
+
+    $("#cpSpeakerPill")?.addEventListener("click", () => {
+      if (activeCardId !== "speaker") toggleCard("speaker");
+      $("#cpSpeakerCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+
+    $("#btnTopSync")?.addEventListener("click", async (e) => {
+      if (isStandaloneMode()) {
+        if (!(config?.station?.ip || "").trim()) {
+          window.ZHORA_WIZARD?.open("discover_speaker");
+          return;
+        }
+        await syncStandaloneToStation({ button: e.currentTarget });
+      } else {
+        const running = Boolean(status?.services?.llm_proxy?.running);
+        await api("POST", `/api/services/llm_proxy/${running ? "stop" : "start"}`);
+        await refreshStatus();
+      }
+    });
+
+    $("#btnMascotAction")?.addEventListener("click", async (e) => {
+      if (!(config?.station?.ip || "").trim()) {
+        window.ZHORA_WIZARD?.open("discover_speaker");
+      } else {
+        await syncStandaloneToStation({ button: e.currentTarget });
+      }
+    });
+
+    $("#menuOpenWizard")?.addEventListener("click", () => { closeMenu(); window.ZHORA_WIZARD?.open("welcome"); });
+    $("#menuChangeSpeaker")?.addEventListener("click", () => { closeMenu(); window.ZHORA_WIZARD?.open("discover_speaker"); });
+    $("#menuOpenDiag")?.addEventListener("click", () => { closeMenu(); openDiagDialog("logs"); });
+    $("#menuDonate")?.addEventListener("click", () => {
+      closeMenu();
+      const url = config?.system?.donate_url || "https://boosty.to/your-handle";
+      openExternal(url);
+    });
+
+    $("#btnFixPorts")?.addEventListener("click", async () => {
+      await api("POST", "/api/services/fix-ports");
+      toast("Порты обновлены", "ok");
+      await refreshStatus();
+    });
+    $("#btnDiagFixPorts")?.addEventListener("click", async () => {
+      await api("POST", "/api/services/fix-ports");
+      toast("Порты обновлены", "ok");
+      await refreshStatus();
+    });
+    $("#btnOrphanDnsRestore")?.addEventListener("click", async () => {
+      const payload = {
+        user: ($("#f_orphan_router_user")?.value || "admin").trim(),
+        password: $("#f_orphan_router_pass")?.value || "",
+      };
+      const res = await api("POST", "/api/provision/router/restore", payload);
+      if (res?.ok) {
+        toast("Обычный DNS роутера восстановлен", "ok");
+        await refreshRouterStatus();
+      } else {
+        toast(res?.error || "Не удалось восстановить DNS", "err");
+      }
+    });
+    $("#btnCheckSoloistLogin")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        const res = await api("POST", "/api/spotify/check-station");
+        if (res?.logged_in) {
+          toast("Spotify подключён к колонке!", "ok");
+          await refreshSpeakerInspect();
+        } else {
+          toast("Пока не вижу выбора колонки в Spotify Connect.", "info");
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // Diagnostics Modal
+    const diagDlg = $("#diagDialog");
+    installDialogLightDismiss(diagDlg);
+    $("#btnCloseDiag")?.addEventListener("click", () => closeTopLayer(diagDlg));
+    $$("[data-diag-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => switchDiagTab(btn.dataset.diagTab));
+    });
+    $("#lanIpChip")?.addEventListener("click", () => {
+      if (status?.lan_ip) copyText(status.lan_ip, "IP скопирован");
+    });
+    $("#btnRefreshServices")?.addEventListener("click", () => refreshStatus());
+    $("#logFilter")?.addEventListener("input", () => refreshLogs());
+    $("#btnCopyDiag")?.addEventListener("click", () => copyDiagnostics());
+    $("#btnClearLogs")?.addEventListener("click", async () => {
+      await api("POST", "/api/logs/clear");
+      await refreshLogs();
+    });
+  }
+
+  // --- Init ---
+  async function init() {
+    bootInfo = window.zhoraDesktop?.getBootInfo
+      ? await window.zhoraDesktop.getBootInfo()
+      : { controlUrl: window.location.origin, controlToken: "", platform: "win32", version: "1.0.0" };
+
+    document.body.classList.add(`platform-${bootInfo.platform || "win32"}`);
+    if ($("#appVersion")) $("#appVersion").textContent = `v${bootInfo.version || "1.0.0"}`;
+    preloadPoses();
+
+    const cfgRes = await api("GET", "/api/config");
+    config = cfgRes?.config || {};
+
+    bindShell();
+    applyTheme();
+    mountCards();
+    renderQuickStrip();
+    renderSpeakerCard();
+    updateSpeakerPill();
+    updateSyncUI();
+    updateMascotForContext();
+
+    // Full bridge preserved for fullscreen storytelling wizard.js
+    const sm = window.ZHORA_STATION_MODELS || {};
+    window.ZHORA_WIZARD_BRIDGE = {
+      api,
+      openExternal,
+      toast,
+      yandexMusicAuth: () => window.zhoraDesktop?.yandexMusicAuth?.(),
+      get bootInfo() { return bootInfo; },
+      getConfig: () => config,
+      setConfigPath: (dotPath, val) => setPath(config, dotPath, val),
+      reloadConfig: async () => {
+        const res = await api("GET", "/api/config");
+        if (res?.ok && res.config) config = res.config;
+        applyTheme();
+        updateAllCardHeaders();
+        renderQuickStrip();
+        renderSpeakerCard();
+        updateSpeakerPill();
+        updateSyncUI();
+        return config;
+      },
+      saveConfig: (restart = false, silent = true) => saveConfig(restart, silent, false),
+      getStatus: () => status,
+      refreshStatus,
+      VOICE_OPTIONS,
+      STYLE_OPTIONS,
+      TIMEZONES,
+      formatTimezoneLabel,
+      formatTimeInZone,
+      buildTimezoneOptionsHtml,
+      STATION_RESET_MODELS: sm.STATION_RESET_MODELS || [],
+      getResetGuide: (plat) => sm.getStationResetGuide?.(plat) || null,
+      getResetStepsHtml: (plat) => sm.getFactoryResetStepsHtml?.(plat) || "",
+      humanizeProvisionError,
+      collectProvisionPayload: (ip) => {
+        const stMode = config?.station?.mode === "pc_bridge" ? "pc_bridge" : "standalone";
+        const vpnEnabled = stMode === "standalone" && Boolean(config?.station?.vpn_enabled);
+        const vpnConfig = vpnEnabled ? String(config?.station?.vpn_config || "").trim() : "";
+        const sp = config?.spotify || {};
+        const spReady = Boolean(sp.enabled && String(sp.soloist_key || "").trim());
+        return {
+          ip,
+          install_ssh_ota: true,
+          install_quasar_bridge: true,
+          station_mode: stMode,
+          vpn_enabled: vpnEnabled,
+          vpn_config: vpnConfig,
+          install_soloist: spReady,
+          soloist_key: String(sp.soloist_key || "").trim(),
+          install_wakeword: true,
+          wakeword_mode: "zhora_only",
+          reboot_after: true,
+        };
+      },
+      openControlCenter: () => {
+        standaloneNeedsSync = false;
+        applyTheme();
+        updateAllCardHeaders();
+        renderQuickStrip();
+        renderSpeakerCard();
+        updateSpeakerPill();
+        updateSyncUI();
+        refreshStatus();
+        refreshSpeakerInspect();
+        updateMascotForContext();
+      },
+      copyDiag: () => copyDiagnostics(),
+    };
+
+    await refreshStatus();
+    refreshRouterStatus();
+    if ((config?.station?.ip || "").trim()) {
+      refreshSpeakerInspect();
+    }
+
+    // Launch fullscreen storytelling wizard automatically on first run
+    const wizDone = (() => {
+      try { return localStorage.getItem("zhora_wizard_done") === "1"; } catch { return false; }
+    })();
+    if (!wizDone && !config?.llm?.api_key?.trim() && !config?.station?.ip?.trim()) {
+      window.ZHORA_WIZARD?.open("welcome");
+    } else if (!config?.llm?.api_key?.trim()) {
+      window.ZHORA_WIZARD?.open("ai_brain");
+    }
+
+    statusTimer = setInterval(refreshStatus, 6000);
+    logsTimer = setInterval(() => {
+      if ($("#diagDialog")?.open && activeDiagTab === "logs") refreshLogs();
+    }, 3000);
+    speakerTimer = setInterval(() => {
+      if ((config?.station?.ip || "").trim() && !document.hidden) {
+        refreshSpeakerInspect();
+      }
+    }, 15000);
+
+    window.addEventListener("beforeunload", () => {
+      clearCardTimers();
+      clearInterval(statusTimer);
+      clearInterval(logsTimer);
+      clearInterval(speakerTimer);
+    });
+  }
+
+  document.addEventListener("DOMContentLoaded", init);
+})();

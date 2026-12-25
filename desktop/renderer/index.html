@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src http://127.0.0.1:*; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:;" />
+  <title>Станция Жора</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="cp-shell" id="cpShell">
+    <div class="cp-ambient" id="cpAmbient" aria-hidden="true"></div>
+
+    <!-- CLEAN TOPBAR (matches wizard aesthetic) -->
+    <header class="cp-topbar">
+      <div class="cp-brand">
+        <span class="avatar-ring brand-avatar">
+          <img src="../assets/mascot.png" alt="Жора" />
+        </span>
+        <div class="cp-brand-copy">
+          <span class="cp-brand-title">Станция Жора</span>
+          <span class="cp-brand-ver" id="appVersion">v1.0.0</span>
+        </div>
+      </div>
+
+      <button type="button" class="cp-speaker-pill" id="cpSpeakerPill" title="Показать статус колонки">
+        <span class="cp-live-dot" id="cpSpeakerPillDot" aria-hidden="true"></span>
+        <span id="cpSpeakerPillText">Проверка колонки…</span>
+      </button>
+
+      <div class="cp-top-actions">
+        <button type="button" class="btn primary sm cp-sync-btn" id="btnTopSync">
+          <span class="cp-sync-dot" aria-hidden="true"></span>
+          <span id="btnTopSyncLabel">Загрузить в колонку</span>
+        </button>
+
+        <button type="button" class="btn icon-btn ghost cp-menu-trigger" id="btnTopMenu" popovertarget="cpTopMenu" aria-label="Меню" aria-haspopup="menu">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/>
+            <circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/>
+            <circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none"/>
+          </svg>
+        </button>
+
+        <div id="cpTopMenu" class="cp-popover-menu" popover="auto" role="menu">
+          <button type="button" class="cp-menu-item" role="menuitem" id="menuOpenWizard">
+            <span>Пройти мастер настройки</span>
+          </button>
+          <button type="button" class="cp-menu-item" role="menuitem" id="menuChangeSpeaker">
+            <span>Сменить или перепрошить колонку</span>
+          </button>
+          <button type="button" class="cp-menu-item" role="menuitem" id="menuOpenDiag">
+            <span>Логи и диагностика</span>
+          </button>
+          <div class="cp-menu-sep" role="separator"></div>
+          <button type="button" class="cp-menu-item" role="menuitem" id="menuDonate">
+            <span>Поддержать проект</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- SINGLE SEAMLESS STAGE -->
+    <main class="cp-stage">
+      <!-- Sticky Live Mascot Column -->
+      <aside class="cp-mascot-col" aria-live="polite">
+        <div class="cp-mascot-wrap mood-warm" id="cpMascotAura">
+          <div class="cp-mascot-ring" aria-hidden="true"></div>
+          <div class="cp-mascot-frame">
+            <img id="cpMascotImg" src="../assets/mascot/welcome.png" alt="Жора" />
+          </div>
+          <div class="cp-wave" aria-hidden="true">
+            <span></span><span></span><span></span><span></span><span></span>
+          </div>
+        </div>
+
+        <div class="cp-speech" id="cpSpeechBubble">
+          <div class="cp-speech-tail" aria-hidden="true"></div>
+          <div class="cp-speech-head">
+            <span class="cp-speech-name" id="cpSpeechName">Жора</span>
+            <span class="cp-mode-pill" id="cpModeBadge">Автономно 24/7</span>
+          </div>
+          <p id="cpSpeechText">Привет! Всё под рукой — нажимай на любую карточку справа, и она раскроется прямо здесь.</p>
+        </div>
+
+        <button type="button" class="btn primary cp-mascot-cta hidden" id="btnMascotAction">Загрузить в колонку</button>
+      </aside>
+
+      <!-- Single Scrollable Control Canvas -->
+      <section class="cp-main-col" id="cpMainCol">
+        <!-- Contextual Banners (shown only when needed) -->
+        <div class="cp-banner warn hidden" id="cpPortBanner">
+          <div class="cp-banner-copy">
+            <strong>Порт занят другой программой</strong>
+            <span id="cpPortBannerText">Можно автоматически подобрать свободный порт, и Жора сразу запустится.</span>
+          </div>
+          <button type="button" class="btn primary sm" id="btnFixPorts">Починить</button>
+        </div>
+
+        <div class="cp-banner warn hidden" id="cpOrphanDnsBanner">
+          <div class="cp-banner-copy">
+            <strong>На роутере остался временный DNS</strong>
+            <span id="cpOrphanDnsText">Верни обычный DNS роутера, чтобы стабильно работал домашний Wi-Fi.</span>
+            <div class="cp-inline-creds hidden" id="orphanDnsCreds">
+              <input type="text" id="f_orphan_router_user" value="admin" placeholder="Логин" autocomplete="off" />
+              <input type="password" id="f_orphan_router_pass" placeholder="Пароль роутера" autocomplete="off" />
+            </div>
+          </div>
+          <button type="button" class="btn primary sm" id="btnOrphanDnsRestore">Вернуть DNS</button>
+        </div>
+
+        <div class="cp-banner info hidden" id="cpSoloistBanner">
+          <div class="cp-banner-copy">
+            <strong>Один шаг до Spotify на колонке</strong>
+            <span>Открой Spotify на телефоне в этом же Wi-Fi и один раз выбери свою Станцию в Spotify Connect.</span>
+          </div>
+          <button type="button" class="btn primary sm" id="btnCheckSoloistLogin">Проверить</button>
+        </div>
+
+        <!-- Inline Expandable Speaker Hero Card -->
+        <section class="cp-speaker-card" id="cpSpeakerCard" aria-label="Статус колонки"></section>
+
+        <!-- Instant Quick Toggles -->
+        <section class="cp-quick-strip" id="cpQuickStrip" aria-label="Быстрые переключатели"></section>
+
+        <!-- Group: Core -->
+        <div class="cp-section-label"><span>Основа</span></div>
+        <section class="cp-card-list" id="cpGroupCore" aria-label="Основные настройки"></section>
+
+        <!-- Group: Integrations -->
+        <div class="cp-section-label"><span>Интеграции</span></div>
+        <section class="cp-card-list" id="cpGroupIntegrations" aria-label="Интеграции"></section>
+
+        <footer class="cp-footer-note">
+          Все ключи хранятся локально на этом компьютере.
+        </footer>
+      </section>
+    </main>
+  </div>
+
+  <!-- COMPACT DIAGNOSTICS MODAL (only modal in Control Panel) -->
+  <dialog id="diagDialog" class="cp-modal" closedby="any" aria-labelledby="diagTitle">
+    <div class="cp-modal-head">
+      <div>
+        <h2 id="diagTitle">Логи и диагностика</h2>
+        <p class="muted small">Фоновые сервисы, локальный адрес и журнал событий.</p>
+      </div>
+      <button type="button" class="btn icon-btn ghost" id="btnCloseDiag" aria-label="Закрыть">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M18 6 6 18"/>
+          <path d="m6 6 12 12"/>
+        </svg>
+      </button>
+    </div>
+
+    <div class="cp-modal-tabs" role="tablist" aria-label="Разделы диагностики">
+      <button type="button" class="cp-tab-btn" role="tab" id="diagTabBtnServices" aria-selected="true" data-diag-tab="services">Сервисы и сеть</button>
+      <button type="button" class="cp-tab-btn" role="tab" id="diagTabBtnLogs" aria-selected="false" data-diag-tab="logs">Журнал событий</button>
+    </div>
+
+    <div class="cp-modal-body">
+      <div id="diagPaneServices" role="tabpanel" aria-labelledby="diagTabBtnServices">
+        <div class="cp-diag-top">
+          <span class="muted small">IP этого ПК в локальной сети:</span>
+          <button type="button" class="lan-chip" id="lanIpChip" title="Нажми, чтобы скопировать">IP: —</button>
+          <button type="button" class="btn secondary sm" id="btnRefreshServices">Обновить</button>
+          <button type="button" class="btn secondary sm" id="btnDiagFixPorts">Починить порты</button>
+        </div>
+        <div class="services-list" id="servicesList"></div>
+      </div>
+
+      <div id="diagPaneLogs" role="tabpanel" aria-labelledby="diagTabBtnLogs" hidden>
+        <div class="logs-toolbar">
+          <input type="text" id="logFilter" placeholder="Фильтр по тексту…" class="search-input" />
+          <div class="header-actions">
+            <button type="button" class="btn secondary sm" id="btnCopyDiag">Скопировать диагностику</button>
+            <button type="button" class="btn secondary sm" id="btnClearLogs">Очистить</button>
+          </div>
+        </div>
+        <pre id="logsOutput" class="code-log tall">Загрузка логов…</pre>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- FULLSCREEN STORYTELLING SETUP WIZARD (kept intact) -->
+  <div id="setupWizardOverlay" class="wizard-overlay hidden" role="dialog" aria-modal="true" aria-label="Знакомство со Станцией Жора">
+    <div class="wizard-ambient" aria-hidden="true"></div>
+
+    <header class="wizard-topbar">
+      <div class="wizard-brand">
+        <span class="avatar-ring brand-avatar">
+          <img src="../assets/mascot.png" alt="Жора" />
+        </span>
+        <span class="wizard-brand-name">Станция Жора</span>
+      </div>
+
+      <div class="wizard-chapters" id="wizChapters" aria-label="Этапы настройки"></div>
+
+      <button type="button" class="btn ghost sm wizard-exit-btn" id="btnWizSkipToApp">В Пункт управления →</button>
+    </header>
+
+    <div class="wizard-progress-track" aria-hidden="true">
+      <div class="wizard-progress-fill" id="wizProgressFill"></div>
+    </div>
+
+    <main class="wizard-stage">
+      <aside class="wizard-mascot-col" aria-live="polite">
+        <div class="wizard-mascot-wrap mood-warm" id="wizMascotAura">
+          <div class="wizard-mascot-ring" aria-hidden="true"></div>
+          <div class="wizard-mascot-frame">
+            <img id="wizMascotImg" src="../assets/mascot/welcome.png" alt="Жора" />
+          </div>
+          <div class="wizard-wave" aria-hidden="true">
+            <span></span><span></span><span></span><span></span><span></span>
+          </div>
+        </div>
+        <div class="wizard-speech" id="wizSpeechBubble">
+          <div class="wizard-speech-tail" aria-hidden="true"></div>
+          <div class="wizard-speech-name">Жора</div>
+          <p id="wizSpeechText">Привет! Я Жора. Давай познакомимся и настроим всё за пару минут.</p>
+        </div>
+        <div class="wizard-step-meta" id="wizStepMeta">Знакомство · Шаг 1</div>
+      </aside>
+
+      <section class="wizard-card-col">
+        <div class="wizard-body" id="wizBody"></div>
+        <footer class="wizard-footer" id="wizFooter">
+          <button type="button" class="btn secondary" id="wizPrev">← Назад</button>
+          <div class="wizard-footer-right">
+            <button type="button" class="btn ghost hidden" id="wizSecondary">Пропустить</button>
+            <button type="button" class="btn primary wizard-next-btn" id="wizNext">Далее →</button>
+          </div>
+        </footer>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="station_models.js"></script>
+  <script src="app.js"></script>
+  <script src="wizard.js"></script>
+</body>
+</html>

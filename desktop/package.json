@@ -1,0 +1,84 @@
+{
+  "name": "station-zhora",
+  "productName": "Станция Жора",
+  "version": "1.0.0",
+  "description": "Голосовой AI-ассистент «Станция Жора» для Яндекс Станции: Gemini, Spotify, Календарь, Telegram и управление ПК",
+  "main": "main.js",
+  "author": "Station Zhora Community",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder",
+    "dist:mac": "electron-builder --mac",
+    "dist:win": "electron-builder --win",
+    "dist:linux": "electron-builder --linux"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.0"
+  },
+  "build": {
+    "appId": "app.stationzhora.desktop",
+    "productName": "Станция Жора",
+    "copyright": "Station Zhora",
+    "afterPack": "./scripts/afterPack.js",
+    "directories": {
+      "output": "dist",
+      "buildResources": "assets"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "discovery.js",
+      "renderer/**/*",
+      "assets/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "engine",
+        "to": "engine",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.utilities",
+      "icon": "assets/icon.png",
+      "extendInfo": {
+        "NSLocalNetworkUsageDescription": "«Станция Жора» использует локальную сеть для поиска Яндекс Станции и связи с ней по Wi-Fi.",
+        "NSBonjourServices": [
+          "_yandexio._tcp",
+          "_spotify-connect._tcp"
+        ]
+      },
+      "target": [
+        "dmg",
+        "zip"
+      ]
+    },
+    "win": {
+      "icon": "assets/icon.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    },
+    "linux": {
+      "category": "Utility",
+      "icon": "assets/icon.png",
+      "target": [
+        "AppImage",
+        "deb"
+      ]
+    }
+  }
+}

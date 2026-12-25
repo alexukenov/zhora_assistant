@@ -1,0 +1,6 @@
+edge-tts
+icalendar
+recurring-ical-events
+ddgs
+telethon
+tzdata

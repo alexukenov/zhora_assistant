@@ -1,0 +1,202 @@
+{
+  "name": "Станция Жора — мультиголосая TFLite-модель активации «Жора»",
+  "version": "ru-RU-custom-zhora-alisa-v1-int8-io",
+  "weights_source": "ep10.weights.h5",
+  "size_bytes": 113616,
+  "sha256": "6cd17ce460f0f6105ee9e5f353dad9c95d79b1ff3c45e9e433b099a8224613e8",
+  "classes": [
+    "filler",
+    "алиса",
+    "жора"
+  ],
+  "kernels": [
+    9,
+    13,
+    17,
+    21,
+    25,
+    29,
+    33
+  ],
+  "width": 64,
+  "holdout_voices": [
+    "piper-denis",
+    "shift-holdout-bass",
+    "shift-holdout-child",
+    "silero-xenia"
+  ],
+  "opcodes": [
+    [
+      "QUANTIZE",
+      1
+    ],
+    [
+      "CONV_2D",
+      3
+    ],
+    [
+      "STRIDED_SLICE",
+      2
+    ],
+    [
+      "CONCATENATION",
+      2
+    ],
+    [
+      "DEPTHWISE_CONV_2D",
+      3
+    ],
+    [
+      "DEQUANTIZE",
+      2
+    ]
+  ],
+  "recommended_thresholds": {
+    "zhora_only": {
+      "thresholds": "0.99:0.45",
+      "subthresholds": "0.99:0.29"
+    },
+    "zhora_and_alisa": {
+      "thresholds": "0.65:0.45",
+      "subthresholds": "0.42:0.29"
+    }
+  },
+  "metrics": {
+    "zhora": {
+      "thr": 0.45,
+      "recall_all": 0.818,
+      "recall_male": 0.694,
+      "recall_female": 0.967,
+      "recall_holdout": 0.729,
+      "fa_files": 5,
+      "fa_total": 363,
+      "fa_per_hour": 6.0
+    },
+    "alisa": {
+      "thr": 0.65,
+      "recall_all": 0.891,
+      "fa_files": 2,
+      "fa_per_hour": 23.99
+    },
+    "test_pos_zhora_count": 132,
+    "test_neg_count": 308
+  },
+  "sweep_zhora": [
+    {
+      "thr": 0.35,
+      "recall_all": 0.826,
+      "recall_male": 0.708,
+      "recall_female": 0.967,
+      "recall_holdout": 0.729,
+      "fa_files": 10,
+      "fa_total": 363,
+      "fa_per_hour": 17.99
+    },
+    {
+      "thr": 0.4,
+      "recall_all": 0.818,
+      "recall_male": 0.694,
+      "recall_female": 0.967,
+      "recall_holdout": 0.729,
+      "fa_files": 5,
+      "fa_total": 363,
+      "fa_per_hour": 11.99
+    },
+    {
+      "thr": 0.45,
+      "recall_all": 0.818,
+      "recall_male": 0.694,
+      "recall_female": 0.967,
+      "recall_holdout": 0.729,
+      "fa_files": 5,
+      "fa_total": 363,
+      "fa_per_hour": 6.0
+    },
+    {
+      "thr": 0.5,
+      "recall_all": 0.795,
+      "recall_male": 0.667,
+      "recall_female": 0.95,
+      "recall_holdout": 0.708,
+      "fa_files": 4,
+      "fa_total": 363,
+      "fa_per_hour": 6.0
+    },
+    {
+      "thr": 0.55,
+      "recall_all": 0.765,
+      "recall_male": 0.625,
+      "recall_female": 0.933,
+      "recall_holdout": 0.646,
+      "fa_files": 2,
+      "fa_total": 363,
+      "fa_per_hour": 6.0
+    },
+    {
+      "thr": 0.6,
+      "recall_all": 0.712,
+      "recall_male": 0.542,
+      "recall_female": 0.917,
+      "recall_holdout": 0.562,
+      "fa_files": 2,
+      "fa_total": 363,
+      "fa_per_hour": 6.0
+    },
+    {
+      "thr": 0.65,
+      "recall_all": 0.682,
+      "recall_male": 0.5,
+      "recall_female": 0.9,
+      "recall_holdout": 0.562,
+      "fa_files": 2,
+      "fa_total": 363,
+      "fa_per_hour": 6.0
+    },
+    {
+      "thr": 0.7,
+      "recall_all": 0.644,
+      "recall_male": 0.458,
+      "recall_female": 0.867,
+      "recall_holdout": 0.542,
+      "fa_files": 1,
+      "fa_total": 363,
+      "fa_per_hour": 6.0
+    },
+    {
+      "thr": 0.75,
+      "recall_all": 0.598,
+      "recall_male": 0.417,
+      "recall_female": 0.817,
+      "recall_holdout": 0.521,
+      "fa_files": 1,
+      "fa_total": 363,
+      "fa_per_hour": 6.0
+    }
+  ],
+  "sweep_alisa": [
+    {
+      "thr": 0.35,
+      "recall_all": 0.982,
+      "fa_files": 16,
+      "fa_per_hour": 107.94
+    },
+    {
+      "thr": 0.45,
+      "recall_all": 0.982,
+      "fa_files": 7,
+      "fa_per_hour": 77.96
+    },
+    {
+      "thr": 0.55,
+      "recall_all": 0.945,
+      "fa_files": 5,
+      "fa_per_hour": 59.97
+    },
+    {
+      "thr": 0.65,
+      "recall_all": 0.891,
+      "fa_files": 2,
+      "fa_per_hour": 23.99
+    }
+  ]
+}

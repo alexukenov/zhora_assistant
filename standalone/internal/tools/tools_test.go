@@ -1,0 +1,200 @@
+package tools
+
+import (
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/alexukenov/zhora_assistant/standalone/internal/config"
+)
+
+func TestParseGoogleNewsRSS(t *testing.T) {
+	xmlData := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <item>
+    <title>Новость дня - РБК</title>
+    <link>https://example.com/news/1</link>
+    <pubDate>Tue, 22 Dec 2026 19:00:00 GMT</pubDate>
+    <source>РБК</source>
+  </item>
+</channel></rss>`)
+	items := parseGoogleNewsRSS(xmlData, 5)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 news item, got %d", len(items))
+	}
+	if items[0]["title"] != "Новость дня - РБК" || items[0]["url"] != "https://example.com/news/1" {
+		t.Fatalf("unexpected item: %+v", items[0])
+	}
+}
+
+func TestExtractDDGHrefAndParseResults(t *testing.T) {
+	page := `<a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fpage%3Fa%3D1&amp;rut=abc" class='result-link'>Пример <b>сайта</b></a>
+	<td class='result-snippet'>Краткое описание страницы</td>`
+	items := parseDDGLiteResults(page, 5)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 result, got %d", len(items))
+	}
+	if items[0]["url"] != "https://example.org/page?a=1" {
+		t.Fatalf("unexpected decoded url: %q", items[0]["url"])
+	}
+	if items[0]["title"] != "Пример сайта" {
+		t.Fatalf("unexpected title: %q", items[0]["title"])
+	}
+}
+
+func TestParseICSEventsBetween(t *testing.T) {
+	ics := strings.Join([]string{
+		"BEGIN:VCALENDAR",
+		"BEGIN:VEVENT",
+		"SUMMARY:Дейли команды",
+		"DTSTART:20261221T070000Z",
+		"DTEND:20261221T073000Z",
+		"RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR",
+		"DESCRIPTION:Созвон https://telemost.yandex.ru/j/123456",
+		"END:VEVENT",
+		"BEGIN:VEVENT",
+		"SUMMARY:Отменённая встреча",
+		"STATUS:CANCELLED",
+		"DTSTART:20261223T090000Z",
+		"DTEND:20261223T100000Z",
+		"END:VEVENT",
+		"BEGIN:VEVENT",
+		"SUMMARY:Отклонённая встреча",
+		"DTSTART:20261223T110000Z",
+		"DTEND:20261223T120000Z",
+		"ATTENDEE;PARTSTAT=DECLINED:mailto:me@example.com",
+		"END:VEVENT",
+		"END:VCALENDAR",
+	}, "\r\n")
+
+	loc := time.UTC
+	ws := time.Date(2026, 12, 23, 0, 0, 0, 0, loc)
+	we := time.Date(2026, 12, 23, 23, 59, 59, 0, loc)
+	events := parseICSEventsBetween(ics, ws, we, loc, "me@example.com")
+	if len(events) != 1 {
+		t.Fatalf("expected 1 event on Wednesday, got %d: %+v", len(events), events)
+	}
+	if events[0].Summary != "Дейли команды" {
+		t.Fatalf("unexpected summary: %q", events[0].Summary)
+	}
+	if events[0].MeetingLink != "https://telemost.yandex.ru/j/123456" {
+		t.Fatalf("unexpected link: %q", events[0].MeetingLink)
+	}
+}
+
+func TestSelectForQueryIncludesNewTools(t *testing.T) {
+	cfg := config.Default()
+	cfg.Telegram = config.TelegramConfig{Enabled: true, BotToken: "tok", ChatID: "123"}
+	cfg.Tracker = config.TrackerConfig{Enabled: true, OAuthToken: "tr", OrgID: "1"}
+	cfg.GitLab = config.GitLabConfig{Enabled: true, Host: "gitlab.example.com", Token: "gl"}
+	cfg.Calendar = config.CalendarConfig{Enabled: true, ICSURL: "https://example.com/cal.ics"}
+	reg := NewRegistry(cfg, func(time.Duration) *http.Client { return http.DefaultClient }, func(time.Duration) *http.Client { return http.DefaultClient })
+
+	hasTool := func(defs []ToolDef, name string) bool {
+		for _, d := range defs {
+			if d.Function.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	if !hasTool(reg.SelectForQuery("Какие новости в Екатеринбурге?"), "get_news") {
+		t.Fatal("expected get_news for news query")
+	}
+	if !hasTool(reg.SelectForQuery("Какие у меня задачи в трекере?"), "tracker_my_tasks") {
+		t.Fatal("expected tracker_my_tasks")
+	}
+	if !hasTool(reg.SelectForQuery("Что с пайплайном в гитлабе?"), "gitlab_pipelines") {
+		t.Fatal("expected gitlab_pipelines")
+	}
+	if !hasTool(reg.SelectForQuery("Какие встречи сегодня в календаре?"), "calendar_schedule") {
+		t.Fatal("expected calendar_schedule")
+	}
+	if !hasTool(reg.SelectForQuery("А на четверг?"), "calendar_schedule") {
+		t.Fatal("expected calendar_schedule for weekday follow-up")
+	}
+}
+
+func TestParseICSOldRecurringSeriesAndRecurrenceIDOverride(t *testing.T) {
+	ics := strings.Join([]string{
+		"BEGIN:VCALENDAR",
+		"BEGIN:VEVENT",
+		"UID:series-2023",
+		"SUMMARY:Еженедельный синк",
+		"DTSTART:20230104T070000Z",
+		"DTEND:20230104T073000Z",
+		"RRULE:FREQ=WEEKLY;BYDAY=WE",
+		"END:VEVENT",
+		// Override Wednesday 2026-12-23 07:00Z -> moved to 11:00Z
+		"BEGIN:VEVENT",
+		"UID:series-2023",
+		"RECURRENCE-ID:20261223T070000Z",
+		"SUMMARY:Еженедельный синк (перенесён)",
+		"DTSTART:20261223T110000Z",
+		"DTEND:20261223T113000Z",
+		"END:VEVENT",
+		// Cancel Wednesday 2026-12-30
+		"BEGIN:VEVENT",
+		"UID:series-2023",
+		"RECURRENCE-ID:20261230T070000Z",
+		"STATUS:CANCELLED",
+		"DTSTART:20261230T070000Z",
+		"DTEND:20261230T073000Z",
+		"END:VEVENT",
+		"END:VCALENDAR",
+	}, "\r\n")
+
+	loc, err := time.LoadLocation("Europe/Moscow")
+	if err != nil {
+		t.Fatalf("failed to load Europe/Moscow: %v", err)
+	}
+	ws := time.Date(2026, 12, 23, 0, 0, 0, 0, loc)
+	we := time.Date(2026, 12, 31, 23, 59, 59, 0, loc)
+	events := parseICSEventsBetween(ics, ws, we, loc, "")
+	if len(events) != 1 {
+		t.Fatalf("expected exactly 1 moved event (cancelled one suppressed), got %d: %+v", len(events), events)
+	}
+	if events[0].Summary != "Еженедельный синк (перенесён)" {
+		t.Fatalf("unexpected summary: %q", events[0].Summary)
+	}
+	if events[0].Start.Hour() != 14 { // 11:00Z == 14:00 MSK
+		t.Fatalf("expected 14:00 MSK, got %v", events[0].Start)
+	}
+}
+
+func TestSelectForQueryIncludesCalendarForDaily(t *testing.T) {
+	hasTool := func(defs []ToolDef, name string) bool {
+		for _, d := range defs {
+			if d.Function.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	cfg := config.Default()
+	cfg.Calendar = config.CalendarConfig{Enabled: true, ICSURL: "https://example.com/cal.ics"}
+	reg := NewRegistry(cfg, func(time.Duration) *http.Client { return http.DefaultClient }, func(time.Duration) *http.Client { return http.DefaultClient })
+
+	for _, q := range []string{"Когда у меня каша daily", "Во сколько созвон", "Привет, как дела?"} {
+		if !hasTool(reg.SelectForQuery(q), "calendar_schedule") {
+			t.Fatalf("expected calendar_schedule for query %q when calendar enabled", q)
+		}
+	}
+	mods := reg.EnabledIntegrations()
+	if len(mods) != 1 || mods[0] != "Календарь" {
+		t.Fatalf("unexpected enabled integrations: %+v", mods)
+	}
+
+	cfgOff := config.Default()
+	cfgOff.Calendar = config.CalendarConfig{Enabled: false, ICSURL: "https://example.com/cal.ics"}
+	regOff := NewRegistry(cfgOff, func(time.Duration) *http.Client { return http.DefaultClient }, func(time.Duration) *http.Client { return http.DefaultClient })
+	if hasTool(regOff.SelectForQuery("Когда у меня каша daily"), "calendar_schedule") {
+		t.Fatal("did not expect calendar_schedule when calendar is disabled")
+	}
+	if len(regOff.EnabledIntegrations()) != 0 {
+		t.Fatalf("expected no enabled integrations, got %+v", regOff.EnabledIntegrations())
+	}
+}

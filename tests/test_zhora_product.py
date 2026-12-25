@@ -1,0 +1,900 @@
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import zhora_config as ZC
+import zhora_discovery as ZDISC
+import zhora_platform as ZP
+import zhora_daemon as ZD
+import jarvis_gitlab as JG
+import morning_digest as MD
+
+
+class ZhoraConfigTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_env = os.environ.get("ZHORA_DATA_DIR")
+        os.environ["ZHORA_DATA_DIR"] = self._tmp.name
+        ZC.invalidate_cache()
+
+    def tearDown(self):
+        if self._orig_env is None:
+            os.environ.pop("ZHORA_DATA_DIR", None)
+        else:
+            os.environ["ZHORA_DATA_DIR"] = self._orig_env
+        ZC.invalidate_cache()
+        self._tmp.cleanup()
+
+    def test_save_load_and_deep_merge(self):
+        cfg = ZC.load_config()
+        cfg["assistant"]["user_name"] = "Макс"
+        cfg["llm"]["api_key"] = "AIzaTESTKEY123456789"
+        ZC.save_config(cfg)
+
+        loaded = ZC.load_config(force_reload=True)
+        self.assertEqual(loaded["assistant"]["user_name"], "Макс")
+        self.assertEqual(loaded["llm"]["api_key"], "AIzaTESTKEY123456789")
+        self.assertFalse(loaded["tracker"]["enabled"])
+        self.assertFalse(loaded["gitlab"]["enabled"])
+        self.assertEqual(loaded["gitlab"]["host"], "")
+
+    def test_secret_redaction_masks_tokens_and_ics_param(self):
+        cfg = ZC.load_config()
+        cfg["llm"]["api_key"] = "AIzaSECRETKEY987654"
+        cfg["spotify"]["soloist_key"] = "spak_TESTSOLOISTKEY123456"
+        cfg["calendar"]["ics_url"] = "https://cal.example/export?private_token=SUPERSECRETTOKEN&tz=UTC"
+        ZC.save_config(cfg)
+
+        line = "error calling with AIzaSECRETKEY987654, spak_TESTSOLOISTKEY123456 and token=SUPERSECRETTOKEN"
+        clean = ZC.redact_secrets(line)
+        self.assertNotIn("AIzaSECRETKEY987654", clean)
+        self.assertNotIn("spak_TESTSOLOISTKEY123456", clean)
+        self.assertNotIn("SUPERSECRETTOKEN", clean)
+        self.assertIn("***", clean)
+
+    def test_quasar_bridge_config_uses_configured_model_and_llm_default_route(self):
+        cfg = ZC.load_config()
+        cfg["llm"]["model"] = "gemini-test-model"
+        cfg["station"]["proxy_port"] = 18787
+        ZC.save_config(cfg)
+
+        qb = ZC.generate_quasar_bridge_config(cfg)
+        self.assertEqual(qb["llm_model"], "gemini-test-model")
+        self.assertTrue(qb["llm_base_url"].endswith(":18787/v1"))
+        self.assertEqual(qb["routing"]["default_route"], "llm")
+        self.assertTrue(qb["dialogue_context"]["enabled"])
+
+    def test_ssh_cmd_omits_control_master_on_windows(self):
+        cfg = ZC.load_config()
+        cfg["station"]["ip"] = "192.168.1.50"
+        cfg["station"]["ssh_port"] = 2222
+        with mock.patch("zhora_config.os.name", "nt"):
+            cmd = ZC.build_ssh_cmd("echo OK", cfg=cfg, use_control_master=True)
+        joined = " ".join(cmd)
+        self.assertNotIn("ControlMaster", joined)
+        self.assertIn("root@192.168.1.50", cmd)
+
+    def test_kids_mode_config_and_prompt(self):
+        import importlib.util
+        import socket
+
+        self.assertFalse(ZC.DEFAULT_CONFIG["assistant"]["kids_mode"])
+
+        cfg = ZC.load_config()
+        cfg["assistant"]["kids_mode"] = True
+        cfg["assistant"]["allow_profanity_mirror"] = True
+        cfg["assistant"]["custom_prompt"] = "Говори короче."
+        ZC.save_config(cfg)
+
+        sa = ZC.generate_standalone_config(cfg)
+        self.assertTrue(sa["assistant"]["kids_mode"])
+        self.assertFalse(sa["assistant"]["allow_profanity_mirror"])
+
+        proxy_path = Path(__file__).resolve().parent.parent / "gemini-proxy.py"
+        orig_getaddrinfo = socket.getaddrinfo
+        try:
+            spec = importlib.util.spec_from_file_location("gemini_proxy_kids_test", proxy_path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        finally:
+            socket.getaddrinfo = orig_getaddrinfo
+
+        p_kids = mod.build_system_prompt(cfg)
+        self.assertIn("ДЕТСКИЙ РЕЖИМ", p_kids)
+        self.assertNotIn("можешь зеркалить тон", p_kids)
+        self.assertIn("приоритет над любыми дополнительными указаниями", p_kids)
+
+        cfg_off = ZC.load_config()
+        cfg_off["assistant"]["kids_mode"] = False
+        cfg_off["assistant"]["allow_profanity_mirror"] = True
+        p_off = mod.build_system_prompt(cfg_off)
+        self.assertNotIn("ДЕТСКИЙ РЕЖИМ", p_off)
+        self.assertIn("можешь зеркалить тон", p_off)
+
+    def test_station_voice_normalization_maps_unsupported_voices(self):
+        expected_male = (
+            "zahar", "ermil", "valtz", "anton_samokhvalov",
+            "kostya", "zahar:pitch_down", "ermil:pitch_down", "zahar:fast",
+        )
+        for alias in ("filipp", "dude", "smoky", "robot", "zombie"):
+            self.assertEqual(ZC.normalize_station_voice(alias), "ermil", alias)
+        for alias in ("kolya", "krosh"):
+            self.assertEqual(ZC.normalize_station_voice(alias), "kostya", alias)
+        for legacy in ("alena", "oksana", "jane", "omazh", "shitova.us", "unknown_voice"):
+            self.assertEqual(ZC.normalize_station_voice(legacy), "zahar", legacy)
+        for voice in expected_male:
+            self.assertEqual(ZC.normalize_station_voice(voice), voice, voice)
+
+        self.assertEqual(ZC.format_speaker_tag("zahar"), '<speaker voice="zahar">')
+        self.assertEqual(ZC.format_speaker_tag("zahar:pitch_down"), '<speaker voice="zahar" effect="pitch_down">')
+        self.assertEqual(ZC.format_speaker_tag("ermil:pitch_down"), '<speaker voice="ermil" effect="pitch_down">')
+        self.assertEqual(ZC.format_speaker_tag("zahar:fast"), '<speaker voice="zahar" speed="1.15">')
+        self.assertEqual(ZC.format_speaker_tag("dude"), '<speaker voice="ermil">')
+
+        cfg = ZC.load_config()
+        cfg["assistant"]["voice"] = "filipp"
+        ZC.save_config(cfg)
+        loaded = ZC.load_config(force_reload=True)
+        self.assertEqual(loaded["assistant"]["voice"], "ermil")
+        sa = ZC.generate_standalone_config(cfg)
+        self.assertEqual(sa["assistant"]["voice"], "ermil")
+
+        for legacy in ("alena", "oksana", "jane", "omazh", "shitova.us"):
+            cfg["assistant"]["voice"] = legacy
+            self.assertEqual(ZC.generate_standalone_config(cfg)["assistant"]["voice"], "zahar", legacy)
+
+        for voice in expected_male:
+            cfg["assistant"]["voice"] = voice
+            self.assertEqual(ZC.generate_standalone_config(cfg)["assistant"]["voice"], voice, voice)
+
+
+class ZhoraPlatformAndModulesTest(unittest.TestCase):
+    def test_open_url_rejects_non_http_scheme(self):
+        res = ZP.open_url("file:///etc/passwd")
+        self.assertIn("error", res)
+
+    def test_pc_status_returns_disk_info(self):
+        info = ZP.pc_status()
+        self.assertIn("platform", info)
+        self.assertIn("disk_free", info)
+
+    def test_short_project_name_is_generic(self):
+        self.assertEqual(MD.short_project_name("Alpha // Beta"), "📁 Alpha")
+        self.assertEqual(MD.short_project_name(""), "Без проекта")
+
+    def test_gitlab_uses_config_host_without_hardcoded_corp_projects(self):
+        with mock.patch.dict(os.environ, {"ZHORA_DATA_DIR": tempfile.mkdtemp()}):
+            ZC.invalidate_cache()
+            self.assertEqual(JG._get_host(), "")
+            self.assertEqual(JG._get_token(), "")
+
+    def test_log_buffer_redacts_secrets(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"ZHORA_DATA_DIR": td}):
+            ZC.invalidate_cache()
+            cfg = ZC.load_config()
+            cfg["telegram_bot"]["bot_token"] = "123456:VERYSECRETTOKEN"
+            ZC.save_config(cfg)
+            buf = ZD.LogBuffer()
+            buf.append("bot call 123456:VERYSECRETTOKEN failed")
+            entries = buf.get()
+            self.assertEqual(len(entries), 1)
+            self.assertNotIn("VERYSECRETTOKEN", entries[0]["text"])
+            self.assertIn("***", entries[0]["text"])
+
+    def test_geo_search_open_meteo_and_offline_fallback(self):
+        import io
+        import urllib.error
+        import urllib.parse
+
+        captured_urls = []
+
+        class _FakeResp:
+            def __init__(self, payload: dict):
+                self._buf = json.dumps(payload).encode("utf-8")
+
+            def read(self):
+                return self._buf
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_open_ekb(req, timeout=4.0):
+            captured_urls.append(req.full_url)
+            return _FakeResp({
+                "results": [
+                    {
+                        "name": "Екатеринбург",
+                        "admin1": "Свердловская область",
+                        "country": "Россия",
+                        "country_code": "ru",
+                        "timezone": "Asia/Yekaterinburg",
+                        "latitude": 56.85,
+                        "longitude": 60.61,
+                    },
+                    {
+                        # duplicate with same key should be deduped
+                        "name": "Екатеринбург",
+                        "admin1": "Свердловская область",
+                        "country": "Россия",
+                        "country_code": "RU",
+                        "timezone": "Asia/Yekaterinburg",
+                    },
+                ]
+            })
+
+        with mock.patch("zhora_daemon.urllib.request.urlopen", side_effect=_fake_open_ekb):
+            res = ZD.search_cities("Екб")
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["offline"])
+        self.assertEqual(len(res["results"]), 1)
+        self.assertEqual(res["results"][0]["name"], "Екатеринбург")
+        self.assertEqual(res["results"][0]["country_code"], "RU")
+        self.assertEqual(res["results"][0]["timezone"], "Asia/Yekaterinburg")
+        self.assertIn(urllib.parse.quote("Екатеринбург"), captured_urls[0])
+
+        with mock.patch("zhora_daemon.urllib.request.urlopen", return_value=_FakeResp({})):
+            res_bad = ZD.search_cities("Жопа")
+        self.assertTrue(res_bad["ok"])
+        self.assertFalse(res_bad["offline"])
+        self.assertEqual(res_bad["results"], [])
+
+        with mock.patch("zhora_daemon.urllib.request.urlopen", side_effect=urllib.error.URLError("offline")):
+            res_off = ZD.search_cities("Казан")
+            res_off_bad = ZD.search_cities("Жопа")
+        self.assertTrue(res_off["offline"])
+        self.assertTrue(any(c["name"] == "Казань" for c in res_off["results"]))
+        self.assertTrue(res_off_bad["offline"])
+        self.assertEqual(res_off_bad["results"], [])
+
+    def test_tracker_auto_detects_org_vs_cloud(self):
+        seen_headers = []
+
+        def _fake_http(url, headers=None, timeout=8.0):
+            seen_headers.append(dict(headers or {}))
+            if "X-Cloud-Org-ID" in (headers or {}):
+                return 200, {"display": "Егор"}
+            return 403, {"error": "forbidden"}
+
+        with mock.patch("zhora_daemon._http_json", side_effect=_fake_http):
+            res_cloud = ZD.test_tracker({"oauth_token": "y0_tok", "org_id": "bpf123abc"})
+        self.assertTrue(res_cloud["ok"])
+        self.assertEqual(res_cloud["org_type"], "cloud")
+        self.assertEqual(res_cloud["display"], "Егор")
+        self.assertIn("X-Cloud-Org-ID", seen_headers[0])
+
+        seen_headers.clear()
+        with mock.patch("zhora_daemon._http_json", side_effect=_fake_http):
+            res_fallback = ZD.test_tracker({"oauth_token": "y0_tok", "org_id": "123456"})
+        self.assertTrue(res_fallback["ok"])
+        self.assertEqual(res_fallback["org_type"], "cloud")
+        self.assertIn("X-Org-ID", seen_headers[0])
+        self.assertIn("X-Cloud-Org-ID", seen_headers[1])
+
+        def _fake_org_ok(url, headers=None, timeout=8.0):
+            if "X-Org-ID" in (headers or {}):
+                return 200, {"login": "egor"}
+            return 403, {}
+
+        with mock.patch("zhora_daemon._http_json", side_effect=_fake_org_ok):
+            res_org = ZD.test_tracker({"oauth_token": "y0_tok", "org_id": "987654"})
+        self.assertTrue(res_org["ok"])
+        self.assertEqual(res_org["org_type"], "org")
+        self.assertEqual(res_org["display"], "egor")
+
+    def test_gitlab_direct_lan_fallback_and_friendly_errors(self):
+        import urllib.error
+
+        # 1. Direct LAN succeeds on first try
+        with mock.patch("zhora_daemon._http_json_direct_lan", return_value=(200, {"username": "dev"})) as m_dir, \
+                mock.patch("zhora_daemon._http_json") as m_px:
+            res = ZD.test_gitlab({"host": "gitlab.example.com", "token": "glpat-TEST123"})
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["username"], "dev")
+        m_dir.assert_called_once()
+        m_px.assert_not_called()
+
+        # 2. Direct LAN times out -> falls back to default/proxy
+        with mock.patch("zhora_daemon._http_json_direct_lan", side_effect=TimeoutError("timed out")), \
+                mock.patch("zhora_daemon._http_json", return_value=(200, {"username": "proxyuser"})):
+            res2 = ZD.test_gitlab({"host": "gitlab.example.com", "token": "glpat-TEST123"})
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["username"], "proxyuser")
+
+        # 3. Both time out -> friendly Russian error, no URLError jargon, timeout=True
+        with mock.patch("zhora_daemon._http_json_direct_lan", side_effect=urllib.error.URLError(TimeoutError("handshake timed out"))), \
+                mock.patch("zhora_daemon._http_json", side_effect=urllib.error.URLError(TimeoutError("handshake timed out"))):
+            res3 = ZD.test_gitlab({"host": "gitlab.example.com", "token": "glpat-TEST123"})
+        self.assertFalse(res3["ok"])
+        self.assertTrue(res3.get("timeout"))
+        self.assertNotIn("URLError", res3["error"])
+
+
+class ZhoraDiscoveryTest(unittest.TestCase):
+    def test_mdns_parser_handles_compression_txt_and_a_record(self):
+        import socket, struct
+        # Build synthetic response: PTR _yandexio._tcp.local -> mini._yandexio._tcp.local, TXT platform=yandexmini_2, A 192.168.1.50
+        hdr = struct.pack(">HHHHHH", 0, 0x8400, 0, 3, 0, 0)
+        svc_name = ZDISC.encode_dns_name("_yandexio._tcp.local")
+        svc_off = len(hdr)
+        ptr_rdata = b"\x04mini" + struct.pack(">H", 0xC000 | svc_off)
+        rr_ptr = svc_name + struct.pack(">HHIH", 12, 1, 120, len(ptr_rdata)) + ptr_rdata
+        txt_item = b"platform=yandexmini_2"
+        txt_rdata = bytes([len(txt_item)]) + txt_item
+        rr_txt = struct.pack(">H", 0xC000 | svc_off) + struct.pack(">HHIH", 16, 1, 120, len(txt_rdata)) + txt_rdata
+        rr_a = struct.pack(">H", 0xC000 | svc_off) + struct.pack(">HHIH", 1, 1, 120, 4) + socket.inet_aton("192.168.1.50")
+        parsed = ZDISC.parse_mdns_packet(hdr + rr_ptr + rr_txt + rr_a)
+        self.assertIn("_yandexio._tcp.local", parsed["services"])
+        self.assertEqual(parsed["txt"].get("platform"), "yandexmini_2")
+        self.assertIn("192.168.1.50", parsed["ips"])
+
+    def test_arp_parser_filters_multicast_broadcast_incomplete_and_own_ip(self):
+        sample = "\n".join([
+            "router.local (192.168.1.1) at aa:bb:cc:dd:ee:01 on en0",
+            "? (192.168.1.2) at (incomplete) on en1 ifscope [ethernet]",
+            "? (192.168.1.50) at aa:bb:cc:dd:ee:02 on en0",
+            "? (192.168.1.100) at aa:bb:cc:dd:ee:03 on en0",
+            "? (192.168.1.255) at ff:ff:ff:ff:ff:ff on en0",
+            "? (224.0.0.251) at 01:00:5e:00:00:fb on en0",
+            "  192.168.1.77          00-11-22-33-44-55     dynamic",
+            "  192.168.1.88          00-00-00-00-00-00     invalid",
+        ])
+        res = ZDISC.parse_arp_output(sample, own_ip="192.168.1.100")
+        self.assertEqual(res["192.168.1.1"], "router")
+        self.assertEqual(res["192.168.1.50"], "")
+        self.assertEqual(res["192.168.1.77"], "")
+        self.assertNotIn("192.168.1.2", res)
+        self.assertNotIn("192.168.1.88", res)
+        self.assertNotIn("192.168.1.100", res)
+        self.assertNotIn("192.168.1.255", res)
+        self.assertNotIn("224.0.0.251", res)
+
+    def test_arp_parser_skips_windows_vpn_interface_and_blank_mac(self):
+        sample = "\n".join([
+            "Interface: 192.168.0.50 --- 0xa",
+            "  Internet Address      Physical Address      Type",
+            "  192.168.0.1           04-ba-d6-4b-e6-fe     dynamic",
+            "  192.168.0.115         3c-0b-4f-dd-51-f2     dynamic",
+            "  192.168.0.200                               dynamic",
+            "Interface: 172.19.0.1 --- 0x2d",
+            "  Internet Address      Physical Address      Type",
+            "  192.168.0.2                                 dynamic",
+            "  192.168.0.3                                 dynamic",
+            "  8.8.8.8                                     dynamic",
+        ])
+        hosts, macs = ZDISC.parse_arp_output_with_mac(sample, own_ip="192.168.0.50")
+        self.assertEqual(set(hosts.keys()), {"192.168.0.1", "192.168.0.115"})
+        self.assertEqual(macs["192.168.0.115"], "3c:0b:4f:dd:51:f2")
+        self.assertNotIn("192.168.0.2", hosts)
+        self.assertNotIn("192.168.0.200", hosts)
+
+    def test_discover_devices_filters_vpn_phantom_port_scan_flood(self):
+        from unittest import mock
+
+        phantom_scan = {f"192.168.0.{i}": [1961, 2222] for i in range(2, 202)}
+        phantom_scan["192.168.0.115"] = [1961]
+        real_mdns = {
+            "192.168.0.115": {
+                "ip": "192.168.0.115",
+                "platform": "yandexmini_2",
+                "services": {"_yandexio._tcp.local"},
+                "hosts": set(),
+                "sources": {"mdns"},
+            }
+        }
+        with (
+            mock.patch.object(ZDISC.os, "name", "nt"),
+            mock.patch.object(ZDISC.ZC, "detect_lan_ip", return_value="192.168.0.50"),
+            mock.patch.object(ZDISC, "_discover_mdns", return_value=real_mdns),
+            mock.patch.object(ZDISC, "_discover_macos_dnssd", return_value={}),
+            mock.patch.object(ZDISC, "_scan_subnet", return_value=(phantom_scan, 0, 600)),
+            mock.patch.object(
+                ZDISC,
+                "_read_arp_table_with_mac",
+                return_value=({"192.168.0.115": "", "192.168.0.1": ""}, {"192.168.0.115": "3c:0b:4f:dd:51:f2", "192.168.0.1": "04:ba:d6:4b:e6:fe"}),
+            ),
+            mock.patch.object(ZDISC, "_check_port", return_value=False),
+        ):
+            res = ZDISC.discover_devices(timeout=0.1, scan_subnet=True)
+        self.assertEqual(len(res["stations"]), 1)
+        self.assertEqual(res["stations"][0]["ip"], "192.168.0.115")
+        self.assertEqual(res["stations"][0]["platform"], "yandexmini_2")
+        self.assertEqual(len(res["others"]), 1)
+
+    def test_dnssd_lookup_parser_extracts_host_port_and_platform(self):
+        sample = "\n".join([
+            "Lookup YandexIOReceiver-TEST._yandexio._tcp.local.",
+            "18:33:13.507  YandexIOReceiver-TEST._yandexio._tcp.local. can be reached at yandexmini-2-test.local.:1961 (interface 15)",
+            " deviceId=TEST platform=yandexmini_2 cluster=yes",
+        ])
+        info = ZDISC.parse_dnssd_lookup(sample)
+        self.assertEqual(info["hostname"], "yandexmini-2-test.local")
+        self.assertEqual(info["port"], 1961)
+        self.assertEqual(info["txt"]["platform"], "yandexmini_2")
+
+    def test_friendly_service_error_explains_port_conflict(self):
+        err = OSError(48, "Address already in use")
+        msg = ZD._friendly_service_error("llm_proxy", err, 8787)
+        self.assertIn("8787", msg)
+        self.assertIn("уже занят", msg)
+
+    def test_discover_devices_sorts_stations_first_and_ssh_ready_top(self):
+        with mock.patch.object(ZDISC.ZC, "detect_lan_ip", return_value="192.168.1.100"), \
+             mock.patch.object(ZDISC, "_discover_mdns", return_value={
+                 "192.168.1.50": {"ip": "192.168.1.50", "platform": "yandexmini_2", "services": {"_yandexio._tcp.local"}, "hosts": set(), "sources": {"mdns"}},
+             }), \
+             mock.patch.object(ZDISC, "_discover_macos_dnssd", return_value={}), \
+             mock.patch.object(ZDISC, "_scan_subnet", return_value=({
+                 "192.168.1.50": [1961, 2222],
+                 "192.168.1.60": [1961],
+             }, 0, 100)), \
+             mock.patch.object(ZDISC, "_read_arp_table_with_mac", return_value=({"192.168.1.1": "router"}, {"192.168.1.50": "3c:0b:4f:dd:51:f2"})), \
+             mock.patch.object(ZDISC, "_check_port", return_value=False):
+            out = ZDISC.discover_devices(timeout=0.1, scan_subnet=True)
+        self.assertTrue(out["ok"])
+        self.assertFalse(out["permission_blocked"])
+        self.assertEqual([s["ip"] for s in out["stations"]], ["192.168.1.50", "192.168.1.60"])
+        self.assertEqual(out["stations"][0]["name"], "Яндекс Станция Мини 2")
+        self.assertTrue(out["stations"][0]["ssh_ready"])
+        self.assertFalse(out["stations"][1]["ssh_ready"])
+        self.assertEqual([o["ip"] for o in out["others"]], ["192.168.1.1"])
+
+    def test_station_name_maps_all_supported_platforms(self):
+        expected = {
+            "yandexmicro": "Яндекс Станция Лайт",
+            "plum": "Яндекс Станция Лайт 2",
+            "yandexmicro_2": "Яндекс Станция Лайт 2",
+            "yandexmini": "Яндекс Станция Мини",
+            "yandexmini_2": "Яндекс Станция Мини 2",
+            "bergamot": "Яндекс Станция Мини 3",
+            "yandexmini_3": "Яндекс Станция Мини 3",
+            "pickle": "Яндекс Станция Мини 3 Про",
+            "yandexmidi": "Яндекс Станция 2",
+            "cucumber": "Яндекс Станция Миди",
+            "orion": "Яндекс Станция 3",
+            "yandexstation": "Яндекс Станция (1-е поколение)",
+            "yandexstation_2": "Яндекс Станция Макс",
+            "chiron": "Яндекс Станция Дуо Макс",
+            "mango": "Яндекс Станция Стрит",
+        }
+        for platform, label in expected.items():
+            with self.subTest(platform=platform):
+                self.assertEqual(ZDISC._station_name(platform, ""), label)
+
+
+class StandaloneConfigTest(unittest.TestCase):
+    def test_quasar_bridge_config_uses_loopback_for_standalone(self):
+        cfg = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+        cfg["station"]["ip"] = "192.0.2.50"
+        cfg["station"]["mode"] = "standalone"
+        qb = ZC.generate_quasar_bridge_config(cfg)
+        self.assertEqual(qb["llm_base_url"], "http://127.0.0.1:8787/v1")
+
+        cfg["station"]["mode"] = "pc_bridge"
+        qb_pc = ZC.generate_quasar_bridge_config(cfg)
+        self.assertIn("/v1", qb_pc["llm_base_url"])
+        self.assertNotEqual(qb_pc["llm_base_url"], "http://127.0.0.1:8787/v1")
+
+    def test_generate_standalone_config_and_redact_vpn(self):
+        cfg = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+        vpn_uri = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality&pbk=ABC#MyNode"
+        cfg["station"]["mode"] = "standalone"
+        cfg["station"]["vpn_enabled"] = True
+        cfg["station"]["vpn_config"] = vpn_uri
+        cfg["llm"]["api_key"] = "AIzaTESTKEY123456789"
+        cfg["tracker"] = {"enabled": True, "oauth_token": "tr-secret", "org_id": "12345", "org_type": "org", "default_queue": "PROJ"}
+        cfg["gitlab"] = {"enabled": True, "host": "gitlab.example.com", "token": "gl-secret", "projects": [{"id": 7, "name": "Demo", "path": "grp/demo", "aliases": ["демо"]}]}
+        cfg["calendar"] = {"enabled": True, "ics_url": "https://cal.example.com/feed.ics", "user_email_hint": "me@example.com"}
+        cfg["llm"]["fallback_models"] = ["gemini-2.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash"]
+        sa = ZC.generate_standalone_config(cfg)
+        self.assertEqual(sa["listen"], "127.0.0.1:8787")
+        self.assertTrue(sa["vpn"]["enabled"])
+        self.assertEqual(sa["vpn"]["config"], vpn_uri)
+        self.assertEqual(sa["vpn"]["proxy_listen"], "127.0.0.1:10808")
+        self.assertTrue(sa["tracker"]["enabled"])
+        self.assertEqual(sa["tracker"]["default_queue"], "PROJ")
+        self.assertEqual(sa["tracker"]["daily_hours"], 8)
+        self.assertTrue(sa["gitlab"]["enabled"])
+        self.assertEqual(sa["gitlab"]["projects"][0]["id"], 7)
+        self.assertTrue(sa["calendar"]["enabled"])
+        fbs = sa["llm"]["fallback_models"]
+        self.assertIn("gemini-flash-lite-latest", fbs)
+        self.assertIn("gemini-3.1-flash-lite-preview", fbs)
+        self.assertNotIn("gemini-2.5-flash-lite", fbs)
+        self.assertNotIn("gemini-2.5-flash", fbs)
+        self.assertLess(fbs.index("gemini-flash-lite-latest"), fbs.index("gemini-3.5-flash-lite"))
+        self.assertLess(fbs.index("gemini-3.1-flash-lite-preview"), fbs.index("gemini-3.5-flash-lite"))
+        self.assertLess(fbs.index("gemini-3.1-flash-lite-preview"), fbs.index("gemini-3.5-flash"))
+
+        redacted = ZC.redact_secrets(f"err={vpn_uri} PrivateKey = SECRETPRIVKEY==", cfg)
+        self.assertNotIn("11111111-2222-3333-4444-555555555555", redacted)
+        self.assertNotIn("SECRETPRIVKEY==", redacted)
+
+    def test_daemon_disables_pc_tg_bot_in_standalone_mode(self):
+        import zhora_daemon as ZD
+
+        mgr = ZD.ServiceManager()
+        cfg = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+        cfg["telegram_bot"] = {"enabled": True, "bot_token": "123:abc", "chat_id": "42"}
+        cfg["station"]["mode"] = "standalone"
+        self.assertFalse(mgr.should_run("tg_voice_bot", cfg))
+        cfg["station"]["mode"] = "pc_bridge"
+        self.assertTrue(mgr.should_run("tg_voice_bot", cfg))
+
+    def test_spotify_oauth_secret_redaction_and_pkce_url(self):
+        import urllib.parse
+        import zhora_daemon as ZD
+
+        cfg = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+        cfg["spotify"]["enabled"] = True
+        cfg["spotify"]["client_id"] = "cid-123"
+        cfg["spotify"]["client_secret"] = "csec-123"
+        cfg["spotify"]["refresh_token"] = "rt-SUPERSECRET-TOKEN-999"
+        cfg["spotify"]["account_name"] = "Alex"
+
+        self.assertIn(("spotify", "refresh_token"), ZC._SECRET_PATHS)
+        redacted = ZC.redact_secrets("tok=rt-SUPERSECRET-TOKEN-999", cfg)
+        self.assertNotIn("rt-SUPERSECRET-TOKEN-999", redacted)
+
+        sa = ZC.generate_standalone_config(cfg)
+        self.assertEqual(sa["spotify"]["refresh_token"], "rt-SUPERSECRET-TOKEN-999")
+
+        auth_url = ZD.build_spotify_auth_url("cid-123", "st-abc", "chal-xyz")
+        parsed = urllib.parse.urlparse(auth_url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        self.assertEqual(parsed.netloc, "accounts.spotify.com")
+        self.assertEqual(qs["redirect_uri"], ["http://127.0.0.1:8888/callback"])
+        self.assertEqual(qs["code_challenge_method"], ["S256"])
+        self.assertEqual(qs["code_challenge"], ["chal-xyz"])
+        self.assertEqual(qs["state"], ["st-abc"])
+        self.assertIn("user-library-read", qs["scope"][0])
+        self.assertIn("user-top-read", qs["scope"][0])
+
+    def test_update_config_and_oauth_disconnect_preserve_other_sections(self):
+        import zhora_daemon as ZD
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_dir = os.environ.get("ZHORA_DATA_DIR")
+            os.environ["ZHORA_DATA_DIR"] = tmp
+            ZC.invalidate_cache()
+            try:
+                base = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+                base["station"]["ip"] = "192.0.2.77"
+                base["station"]["mode"] = "standalone"
+                base["llm"]["api_key"] = "AIzaKEEPME123456"
+                base["spotify"]["enabled"] = True
+                base["spotify"]["client_id"] = "cid-keep"
+                base["spotify"]["client_secret"] = "csec-keep"
+                base["spotify"]["soloist_key"] = "solo-keep"
+                ZC.save_config(base)
+
+                ZC.update_config({"spotify": {"refresh_token": "rt-new-123", "account_name": "Tester"}})
+                after_login = ZC.load_config(force_reload=True)
+                self.assertEqual(after_login["station"]["ip"], "192.0.2.77")
+                self.assertEqual(after_login["station"]["mode"], "standalone")
+                self.assertEqual(after_login["llm"]["api_key"], "AIzaKEEPME123456")
+                self.assertEqual(after_login["spotify"]["soloist_key"], "solo-keep")
+                self.assertEqual(after_login["spotify"]["refresh_token"], "rt-new-123")
+                self.assertEqual(after_login["spotify"]["account_name"], "Tester")
+
+                flow = ZD._SpotifyOAuthFlow()
+                flow.disconnect()
+                after_disc = ZC.load_config(force_reload=True)
+                self.assertEqual(after_disc["station"]["ip"], "192.0.2.77")
+                self.assertEqual(after_disc["station"]["mode"], "standalone")
+                self.assertEqual(after_disc["llm"]["api_key"], "AIzaKEEPME123456")
+                self.assertEqual(after_disc["spotify"]["soloist_key"], "solo-keep")
+                self.assertEqual(after_disc["spotify"]["client_id"], "cid-keep")
+                self.assertEqual(after_disc["spotify"]["refresh_token"], "")
+                self.assertEqual(after_disc["spotify"]["account_name"], "")
+            finally:
+                if old_dir is None:
+                    os.environ.pop("ZHORA_DATA_DIR", None)
+                else:
+                    os.environ["ZHORA_DATA_DIR"] = old_dir
+                ZC.invalidate_cache()
+
+    def test_yandex_music_routing_redaction_and_auth_save(self):
+        import zhora_daemon as ZD
+
+        # 1. Neither Spotify nor Smart Yandex Music -> native_yandex_music rule added
+        cfg_plain = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+        qb_plain = ZC.generate_quasar_bridge_config(cfg_plain)
+        rule_names_plain = [r["name"] for r in qb_plain["routing"]["rules"]]
+        self.assertIn("native_yandex_music", rule_names_plain)
+
+        # 2. Spotify enabled -> no native_yandex_music intercept
+        cfg_sp = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+        cfg_sp["spotify"]["enabled"] = True
+        qb_sp = ZC.generate_quasar_bridge_config(cfg_sp)
+        self.assertNotIn("native_yandex_music", [r["name"] for r in qb_sp["routing"]["rules"]])
+
+        # 3. Smart Yandex Music enabled with oauth_token -> no native_yandex_music intercept
+        cfg_ym = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+        cfg_ym["yandex_music"] = {
+            "enabled": True,
+            "oauth_token": "ym-SUPERSECRET-TOKEN-123",
+            "session_cookie": "Session_id=SECRETCOOKIE999",
+            "user_id": "77",
+            "account_name": "Tester",
+            "device_id": "dev-1",
+            "device_platform": "yandexmini_2",
+        }
+        qb_ym = ZC.generate_quasar_bridge_config(cfg_ym)
+        self.assertNotIn("native_yandex_music", [r["name"] for r in qb_ym["routing"]["rules"]])
+
+        # 4. Secrets redacted and standalone config propagated
+        clean = ZC.redact_secrets("tok=ym-SUPERSECRET-TOKEN-123 cookie=Session_id=SECRETCOOKIE999", cfg_ym)
+        self.assertNotIn("ym-SUPERSECRET-TOKEN-123", clean)
+        self.assertNotIn("SECRETCOOKIE999", clean)
+        sa = ZC.generate_standalone_config(cfg_ym)
+        self.assertTrue(sa["yandex_music"]["enabled"])
+        self.assertEqual(sa["yandex_music"]["oauth_token"], "ym-SUPERSECRET-TOKEN-123")
+        self.assertEqual(sa["yandex_music"]["device_id"], "dev-1")
+
+        # 5. verify_and_save_yandex_music_auth persists config & disables spotify
+        class _FakeResp:
+            def __init__(self, payload: dict):
+                self._buf = json.dumps(payload).encode("utf-8")
+
+            def read(self):
+                return self._buf
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=6.0):
+            if "api.music.yandex.net/account/status" in req.full_url:
+                return _FakeResp({
+                    "result": {
+                        "account": {"uid": 77, "displayName": "Иван"},
+                        "plus": {"hasPlus": True},
+                    }
+                })
+            if "quasar.yandex.net/glagol/device_list" in req.full_url:
+                return _FakeResp({
+                    "devices": [
+                        {"id": "dev-mini-2", "platform": "yandexmini_2", "name": "Станция Мини 2"},
+                    ]
+                })
+            raise AssertionError(f"unexpected URL: {req.full_url}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_dir = os.environ.get("ZHORA_DATA_DIR")
+            os.environ["ZHORA_DATA_DIR"] = tmp
+            ZC.invalidate_cache()
+            try:
+                base = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+                base["spotify"]["enabled"] = True
+                base["station"]["platform"] = "yandexmini_2"
+                base["llm"]["api_key"] = "AIzaKEEP999"
+                ZC.save_config(base)
+
+                with mock.patch("zhora_daemon.urllib.request.urlopen", side_effect=_fake_urlopen):
+                    res = ZD.verify_and_save_yandex_music_auth("ym-NEW-TOKEN-555", "Session_id=ABC123")
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["account_name"], "Иван")
+                self.assertEqual(res["device_id"], "dev-mini-2")
+                self.assertTrue(res["has_plus"])
+
+                loaded = ZC.load_config(force_reload=True)
+                self.assertFalse(loaded["spotify"]["enabled"])
+                self.assertEqual(loaded["llm"]["api_key"], "AIzaKEEP999")
+                self.assertTrue(loaded["yandex_music"]["enabled"])
+                self.assertEqual(loaded["yandex_music"]["oauth_token"], "ym-NEW-TOKEN-555")
+                self.assertEqual(loaded["yandex_music"]["user_id"], "77")
+                self.assertEqual(loaded["yandex_music"]["device_id"], "dev-mini-2")
+            finally:
+                if old_dir is None:
+                    os.environ.pop("ZHORA_DATA_DIR", None)
+                else:
+                    os.environ["ZHORA_DATA_DIR"] = old_dir
+                ZC.invalidate_cache()
+
+    def test_pc_bridge_auth_and_standalone_config(self):
+        import urllib.error
+        import urllib.request
+        import zhora_daemon as ZD
+
+        cfg = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+        cfg["pc_control"] = {
+            "enabled": True,
+            "bookmarks": [],
+            "bridge_port": 0,
+            "bridge_token": "pc-BRIDGE-SECRET-XYZ-123",
+        }
+        redacted = ZC.redact_secrets("Authorization: Bearer pc-BRIDGE-SECRET-XYZ-123", cfg)
+        self.assertNotIn("pc-BRIDGE-SECRET-XYZ-123", redacted)
+
+        with mock.patch("zhora_config.detect_lan_ip", return_value="192.0.2.10"):
+            sa = ZC.generate_standalone_config(cfg)
+        self.assertTrue(sa["pc_control"]["enabled"])
+        self.assertEqual(sa["pc_control"]["host"], "192.0.2.10")
+        self.assertEqual(sa["pc_control"]["token"], "pc-BRIDGE-SECRET-XYZ-123")
+
+        mgr = ZD.PCBridgeManager()
+        self.assertTrue(mgr.sync(cfg))
+        try:
+            port = mgr._port
+            self.assertGreater(port, 0)
+
+            # 1. Unauthorized without token -> 401
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/pc/health", timeout=3)
+            self.assertEqual(ctx.exception.code, 401)
+
+            # 2. Authorized /pc/health -> 200
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/pc/health",
+                headers={"Authorization": "Bearer pc-BRIDGE-SECRET-XYZ-123"},
+            )
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(data["ok"])
+
+            # 3. Authorized /pc/exec -> dispatches action
+            with mock.patch("zhora_daemon.dispatch_pc_bridge_action", return_value={"ok": True, "volume": 40}) as m_disp:
+                exec_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/pc/exec",
+                    data=json.dumps({"action": "volume", "args": {"action": "set", "level": 40}}).encode("utf-8"),
+                    headers={
+                        "Authorization": "Bearer pc-BRIDGE-SECRET-XYZ-123",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(exec_req, timeout=3) as resp:
+                    exec_data = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(exec_data["ok"])
+            self.assertEqual(exec_data["volume"], 40)
+            m_disp.assert_called_once_with("volume", {"action": "set", "level": 40})
+        finally:
+            mgr.stop()
+
+    def test_multi_calendar_feeds_redaction_and_merge(self):
+        import datetime
+        import io
+        import jarvis_calendar as JC
+
+        old_dir = os.environ.get("ZHORA_DATA_DIR")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                os.environ["ZHORA_DATA_DIR"] = tmpdir
+                ZC.invalidate_cache()
+
+                # 1. Legacy single URL fallback + webcal normalization + name inference
+                cfg_legacy = ZC.load_config()
+                cfg_legacy["calendar"]["ics_url"] = "webcal://p123-caldav.icloud.com/published/2/TOKENICLOUD123"
+                cfg_legacy["calendar"]["ics_urls"] = []
+                feeds_legacy = ZC.get_calendar_feeds(cfg_legacy)
+                self.assertEqual(len(feeds_legacy), 1)
+                self.assertEqual(feeds_legacy[0]["name"], "Apple iCloud")
+                self.assertTrue(feeds_legacy[0]["url"].startswith("https://"))
+
+                # 2. Multiple feeds with dedupe, normalization, redaction, and standalone config
+                url_g = "https://calendar.google.com/calendar/ical/SECRETGOOGLE999/basic.ics"
+                url_y = "https://calendar.yandex.ru/export/ics.xml?private_token=SECRETYANDEX888&tz=UTC"
+                url_i = "webcal://p123-caldav.icloud.com/published/2/SECRETICLOUD777"
+                cfg = ZC.load_config()
+                cfg["calendar"]["enabled"] = True
+                cfg["calendar"]["ics_urls"] = [
+                    {"name": "", "url": url_g},
+                    {"name": "Яндекс Работа", "url": url_y},
+                    {"name": "", "url": url_i},
+                    {"name": "Дубль", "url": url_g},
+                ]
+                ZC.save_config(cfg)
+
+                feeds = ZC.get_calendar_feeds(cfg)
+                self.assertEqual([f["name"] for f in feeds], ["Google", "Яндекс Работа", "Apple iCloud"])
+                self.assertTrue(feeds[2]["url"].startswith("https://"))
+
+                url_i_https = "https://p123-caldav.icloud.com/published/2/SECRETICLOUD777"
+                red = ZC.redact_secrets(f"{url_g} | SECRETYANDEX888 | {url_i_https}", cfg)
+                self.assertNotIn("SECRETGOOGLE999", red)
+                self.assertNotIn("SECRETYANDEX888", red)
+                self.assertNotIn("SECRETICLOUD777", red)
+
+                sa = ZC.generate_standalone_config(cfg)
+                self.assertEqual(sa["calendar"]["ics_url"], url_g)
+                self.assertEqual(len(sa["calendar"]["ics_urls"]), 3)
+
+                # 3. Merge + dedupe + resilience when 1 feed fails
+                now = datetime.datetime.now(datetime.timezone.utc).replace(second=0, microsecond=0)
+                t1 = now + datetime.timedelta(hours=1)
+                t2 = now + datetime.timedelta(hours=2)
+                t3 = now + datetime.timedelta(hours=3)
+                fmt = lambda d: d.strftime("%Y%m%dT%H%M%SZ")
+
+                ics_g = (
+                    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+                    f"BEGIN:VEVENT\r\nUID:g1\r\nSUMMARY:Синк\r\nDTSTART:{fmt(t2)}\r\nDTEND:{fmt(t2 + datetime.timedelta(minutes=30))}\r\nEND:VEVENT\r\n"
+                    f"BEGIN:VEVENT\r\nUID:g2\r\nSUMMARY:Гугл встреча\r\nDTSTART:{fmt(t3)}\r\nDTEND:{fmt(t3 + datetime.timedelta(minutes=30))}\r\nEND:VEVENT\r\n"
+                    "END:VCALENDAR\r\n"
+                ).encode("utf-8")
+                ics_y = (
+                    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+                    f"BEGIN:VEVENT\r\nUID:y1\r\nSUMMARY:Планёрка\r\nDTSTART:{fmt(t1)}\r\nDTEND:{fmt(t1 + datetime.timedelta(minutes=30))}\r\nEND:VEVENT\r\n"
+                    f"BEGIN:VEVENT\r\nUID:y2\r\nSUMMARY:Синк\r\nDTSTART:{fmt(t2)}\r\nDTEND:{fmt(t2 + datetime.timedelta(minutes=30))}\r\nDESCRIPTION:https://meet.google.com/aaa-bbbb-ccc\r\nEND:VEVENT\r\n"
+                    "END:VCALENDAR\r\n"
+                ).encode("utf-8")
+
+                class _FakeResp:
+                    def __init__(self, data):
+                        self._data = data
+
+                    def read(self):
+                        return self._data
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        return False
+
+                def _fake_open(req, timeout=8.0):
+                    u = req.full_url if hasattr(req, "full_url") else str(req)
+                    if "google.com" in u:
+                        return _FakeResp(ics_g)
+                    if "yandex.ru" in u:
+                        return _FakeResp(ics_y)
+                    raise OSError("icloud timeout")
+
+                JC._ICS_CACHE.clear()
+                with mock.patch("jarvis_calendar.urllib.request.urlopen", side_effect=_fake_open):
+                    evs = JC.fetch_events(now, now + datetime.timedelta(hours=5), max_age_sec=0)
+                self.assertEqual([e["summary"] for e in evs], ["Планёрка", "Синк", "Гугл встреча"])
+                self.assertEqual(evs[0]["calendar"], "Яндекс Работа")
+                self.assertEqual(evs[1]["link"], "https://meet.google.com/aaa-bbbb-ccc")
+                self.assertEqual(evs[2]["calendar"], "Google")
+            finally:
+                JC._ICS_CACHE.clear()
+                if old_dir is None:
+                    os.environ.pop("ZHORA_DATA_DIR", None)
+                else:
+                    os.environ["ZHORA_DATA_DIR"] = old_dir
+                ZC.invalidate_cache()
+
+    def test_quasar_bridge_volume_and_pc_routing_and_vpn_fallbacks(self):
+        cfg = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+        cfg["pc_control"]["enabled"] = True
+        cfg["station"]["vpn_enabled"] = True
+        cfg["station"]["vpn_config"] = "vless://primary-secret-111@p.example.com:443#Primary"
+        cfg["station"]["vpn_fallback_configs"] = [
+            "trojan://fb-secret-222@f1.example.com:443#F1",
+            "ss://fb-secret-333@f2.example.com:8388#F2",
+        ]
+
+        qb = ZC.generate_quasar_bridge_config(cfg)
+        rules = qb["routing"]["rules"]
+        names = [r["name"] for r in rules]
+        self.assertIn("pc_explicit", names)
+        self.assertIn("speaker_hardware", names)
+        self.assertLess(names.index("pc_explicit"), names.index("speaker_hardware"))
+        hw_terms = rules[names.index("speaker_hardware")]["match"]["contains_any"]
+        for term in ("громче", "тише", "прибавь звук", "убавь звук"):
+            self.assertIn(term, hw_terms)
+
+        sa = ZC.generate_standalone_config(cfg)
+        self.assertEqual(len(sa["vpn"]["fallback_configs"]), 2)
+        red = ZC.redact_secrets(
+            "p=vless://primary-secret-111@p.example.com:443 "
+            "f1=trojan://fb-secret-222@f1.example.com:443 "
+            "f2=ss://fb-secret-333@f2.example.com:8388",
+            cfg,
+        )
+        self.assertNotIn("primary-secret-111", red)
+        self.assertNotIn("fb-secret-222", red)
+        self.assertNotIn("fb-secret-333", red)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#0a0908" />
+  <title>Станция Жора</title>
+  <meta name="description" content="Открытый проект, который позволяет подключить свою нейросеть к умной колонке. Работает без компьютера и подписок." />
+  <link rel="canonical" href="https://zhora.pro/" />
+  <meta property="og:title" content="Станция Жора" />
+  <meta property="og:description" content="Твоя колонка. Твоя нейросеть. Без подписок и консоли." />
+  <meta property="og:url" content="https://zhora.pro/" />
+  <meta property="og:image" content="https://zhora.pro/assets/art-hero-speaker.jpg" />
+  <meta property="og:type" content="website" />
+  <link rel="icon" type="image/png" sizes="64x64" href="assets/favicon.png?v=3" />
+  <link rel="shortcut icon" href="favicon.ico?v=3" />
+  <link rel="apple-touch-icon" sizes="180x180" href="assets/apple-touch-icon.png?v=3" />
+  <link rel="stylesheet" href="fonts.css" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Перейти к содержимому</a>
+
+  <!-- Fixed Full-Viewport Three.js 3D Stage -->
+  <canvas id="stage3d" class="stage-3d" aria-hidden="true"></canvas>
+  <div class="no-webgl-backdrop" aria-hidden="true"></div>
+  <div class="stage-grain" aria-hidden="true"></div>
+
+  <!-- Floating Corner Studio HUD -->
+  <header class="hud" aria-label="Панель навигации">
+    <a class="hud-brand" href="#act-hero" aria-label="Жора, умная колонка, в начало">
+      <img class="brand-mark beaver-mark" src="assets/logo-beaver.png" alt="" width="48" height="48" />
+      <span class="brand-lockup">
+        <span class="wordmark">ЖОРА</span>
+        <span class="brand-sub">умная колонка</span>
+      </span>
+    </a>
+
+    <div class="hud-actions">
+      <button type="button" class="hud-orb" id="hudKidsBtn" aria-pressed="false" title="Переключить детский режим 0+">
+        <span class="orb-dot" aria-hidden="true"></span>
+        <span>0+</span>
+      </button>
+      <a class="hud-pill hud-pill-accent" href="https://t.me/zhora_assistant" data-tg-link target="_blank" rel="noopener noreferrer">Telegram</a>
+    </div>
+  </header>
+
+  <!-- Bottom-Left Motion Control -->
+  <button type="button" class="motion-toggle" id="motionToggle" aria-label="Пауза анимации">Пауза</button>
+
+  <main id="main" class="story">
+    <!-- Act 0: Hero -->
+    <section class="act act-hero act-left" id="act-hero" data-act="0" aria-labelledby="hero-heading">
+      <div class="act-scrim scrim-left" aria-hidden="true"></div>
+      <div class="act-inner">
+        <div class="story-copy">
+          <h1 id="hero-heading">Твоя колонка. Твоя нейросеть.</h1>
+          <p class="story-lead">
+            Подключай свою модель ИИ, слушай Яндекс Музыку или Spotify и настраивай характер под себя. Без подписок и привязки к компьютеру.
+          </p>
+          <div class="story-actions">
+            <a class="btn btn-primary" href="https://t.me/zhora_assistant" data-tg-link target="_blank" rel="noopener noreferrer">Подписаться в Telegram</a>
+            <a class="btn btn-glass" href="#act-dialogue">Как он общается</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Act 1: Natural Conversation -->
+    <section class="act act-right" id="act-dialogue" data-act="1" aria-labelledby="dialogue-heading">
+      <div class="act-scrim scrim-right" aria-hidden="true"></div>
+      <div class="act-inner">
+        <div class="story-copy story-wide">
+          <h2 id="dialogue-heading">Разговор без команд</h2>
+          <p class="story-lead">Говори как с человеком. Жора помнит контекст, слышит нюансы и отвечает по делу.</p>
+
+          <div class="convo-thread" id="convoThread" aria-live="polite">
+            <div class="convo-msg is-user">
+              <span class="convo-who">Ты</span>
+              <p>«Хочу сварить борщ без мяса. Что докупить?»</p>
+            </div>
+            <div class="convo-msg is-zhora">
+              <span class="convo-who">Жора</span>
+              <p>«Свёклу, капусту, картошку, морковь и фасоль для сытности. Скинуть список в Telegram?»</p>
+            </div>
+            <div class="convo-msg is-user">
+              <span class="convo-who">Ты</span>
+              <p>«Да, только картошка дома уже есть.»</p>
+            </div>
+            <div class="convo-msg is-zhora">
+              <span class="convo-who">Жора</span>
+              <p>«Убрал картошку и отправил список в Telegram.»</p>
+            </div>
+          </div>
+
+          <button type="button" class="convo-next-btn" id="convoNextBtn">Другой пример</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Act 2: Music & Live Acoustic Ribbons -->
+    <section class="act act-left" id="act-music" data-act="2" aria-labelledby="music-heading">
+      <div class="act-scrim scrim-left" aria-hidden="true"></div>
+      <div class="act-inner">
+        <div class="story-copy">
+          <h2 id="music-heading">Музыка под момент</h2>
+          <p class="story-lead">
+            Работает с Яндекс Музыкой и Spotify. Подбирает поток под погоду, время суток и твой вкус, и спокойно поддерживает разговор, не сбивая песню.
+          </p>
+
+          <div class="chip-row" role="tablist" aria-label="Настроение музыки">
+            <button type="button" class="chip-btn is-active" role="tab" aria-selected="true" data-mood="morning">Утро</button>
+            <button type="button" class="chip-btn" role="tab" aria-selected="false" data-mood="rain">Дождь</button>
+            <button type="button" class="chip-btn" role="tab" aria-selected="false" data-mood="evening">Вечер</button>
+          </div>
+
+          <p class="mood-note" id="musicMoodNote">Свежий темп без резких перепадов, пока варится кофе.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Act 3: Kids Mode 0+ -->
+    <section class="act act-right" id="act-kids" data-act="3" aria-labelledby="kids-heading">
+      <div class="act-scrim scrim-right" aria-hidden="true"></div>
+      <div class="act-inner">
+        <div class="story-copy">
+          <h2 id="kids-heading">Детский режим 0+</h2>
+          <p class="story-lead">
+            Один переключатель меняет тон ответов и убирает всё взрослое. Можно попросить сказку на ночь или объяснить, почему небо голубое.
+          </p>
+
+          <button type="button" class="kids-switch-row" id="storyKidsSwitch" role="switch" aria-checked="false">
+            <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+            <span class="switch-label" id="storyKidsLabel">Примерить режим 0+</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Act 4: Autonomous Hardware Core (Exploded 3D View) -->
+    <section class="act act-left" id="act-core" data-act="4" aria-labelledby="core-heading">
+      <div class="act-scrim scrim-left" aria-hidden="true"></div>
+      <div class="act-inner">
+        <div class="story-copy">
+          <h2 id="core-heading">Работает сам 24/7</h2>
+          <p class="story-lead">
+            Жора запускается прямо на колонке, без фоновых программ на компьютере и чужих серверов. На связи дома голосом и в Telegram, когда ты в дороге.
+          </p>
+
+          <dl class="spec-strip">
+            <div>
+              <dt>Автономно</dt>
+              <dd>Без включённого ПК</dd>
+            </div>
+            <div>
+              <dt>Без консоли</dt>
+              <dd>Простая установка</dd>
+            </div>
+            <div>
+              <dt>Открытый код</dt>
+              <dd>Ключи только у тебя</dd>
+            </div>
+          </dl>
+        </div>
+      </div>
+    </section>
+
+    <!-- Act 5: Release Readiness, FAQ & Legal Footer -->
+    <section class="act act-closing" id="act-release" data-act="5" aria-labelledby="release-heading">
+      <div class="act-scrim scrim-bottom" aria-hidden="true"></div>
+      <div class="closing-inner">
+        <div class="release-block">
+          <h2 id="release-heading">Первый релиз уже рядом</h2>
+          <p class="story-lead release-lead">
+            Доводим чистые установщики. Ссылки появятся здесь и в Telegram-канале.
+          </p>
+
+          <div class="platform-strip" role="list">
+            <div class="platform-item" role="listitem" data-platform="win">
+              <div class="platform-top">
+                <span class="platform-name">Windows 10 / 11</span>
+                <span class="platform-badge">Скоро</span>
+              </div>
+              <p class="platform-meta">Установщик .exe</p>
+            </div>
+
+            <div class="platform-item" role="listitem" data-platform="mac">
+              <div class="platform-top">
+                <span class="platform-name">macOS</span>
+                <span class="platform-badge">Скоро</span>
+              </div>
+              <p class="platform-meta">Образ .dmg</p>
+            </div>
+
+            <div class="platform-item" role="listitem" data-platform="linux">
+              <div class="platform-top">
+                <span class="platform-name">Linux</span>
+                <span class="platform-badge">Скоро</span>
+              </div>
+              <p class="platform-meta">AppImage и deb</p>
+            </div>
+          </div>
+
+          <div class="story-actions release-actions">
+            <a class="btn btn-primary" href="https://t.me/zhora_assistant" data-tg-link target="_blank" rel="noopener noreferrer">Подписаться в Telegram</a>
+            <a class="btn btn-glass" href="https://github.com/alexukenov/zhora_assistant" target="_blank" rel="noopener noreferrer">Открыть на GitHub</a>
+          </div>
+        </div>
+
+        <section class="faq-block" id="faq" aria-labelledby="faq-heading">
+          <h2 id="faq-heading">Частые вопросы</h2>
+
+          <div class="accordion">
+            <details>
+              <summary>Какие колонки поддерживаются?</summary>
+              <p>Сейчас основная поддержка и тесты идут на Яндекс Станции Мини 2. Полный список совместимых моделей и ревизий появится вместе с релизом.</p>
+            </details>
+
+            <details>
+              <summary>Какие нейросети можно подключить?</summary>
+              <p>Поддерживаются Gemini и любые OpenAI-совместимые модели. Выбираешь провайдера и вставляешь свой API-ключ прямо в приложении.</p>
+            </details>
+
+            <details>
+              <summary>Можно ли вернуть колонку в заводской вид?</summary>
+              <p>Да. В любой момент можно сделать стандартный сброс колонки, и она вернётся к исходной прошивке.</p>
+            </details>
+
+            <details>
+              <summary>Сколько это стоит?</summary>
+              <p>Само приложение бесплатное и открытое (MIT). Подписок нет. Для нейросети и музыки ты подключаешь собственные аккаунты и ключи.</p>
+            </details>
+
+            <details>
+              <summary>Когда можно скачать?</summary>
+              <p>Идёт финальная проверка сборок для Windows и macOS. Анонс и прямые ссылки выйдут в Telegram-канале и на этой странице.</p>
+            </details>
+          </div>
+        </section>
+
+        <footer class="footer">
+          <div class="footer-brand-col">
+            <a class="hud-brand footer-brand" href="#act-hero" aria-label="Жора, умная колонка, в начало">
+              <img class="brand-mark beaver-mark" src="assets/logo-beaver.png" alt="" width="38" height="38" loading="lazy" />
+              <span class="brand-lockup">
+                <span class="wordmark">ЖОРА</span>
+                <span class="brand-sub">умная колонка</span>
+              </span>
+            </a>
+            <div class="footer-links">
+              <a href="https://github.com/alexukenov/zhora_assistant" target="_blank" rel="noopener noreferrer">GitHub</a>
+              <a href="https://t.me/zhora_assistant" data-tg-link target="_blank" rel="noopener noreferrer">Telegram-канал</a>
+            </div>
+          </div>
+
+          <div class="footer-legal">
+            <p>Независимый некоммерческий проект с открытым кодом (MIT). ПО распространяется на условиях «как есть» (AS IS). Ответственность за настройку собственного устройства и соблюдение правил сторонних сервисов несёт пользователь.</p>
+            <p>Проект не аффилирован с ООО «Яндекс», Spotify AB или иными правообладателями. Все товарные знаки принадлежат их владельцам.</p>
+            <p>Сайт не собирает и не хранит персональные данные (нет форм, cookies и сторонней аналитики).</p>
+          </div>
+        </footer>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="scene3d.js"></script>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
