@@ -877,9 +877,20 @@ class StandaloneConfigTest(unittest.TestCase):
         qb = ZC.generate_quasar_bridge_config(cfg)
         rules = qb["routing"]["rules"]
         names = [r["name"] for r in rules]
+        self.assertNotIn("yandex_music_stop", names)
         self.assertIn("pc_explicit", names)
         self.assertIn("speaker_hardware", names)
         self.assertLess(names.index("pc_explicit"), names.index("speaker_hardware"))
+
+        cfg_sp = json.loads(json.dumps(cfg))
+        cfg_sp["spotify"]["enabled"] = True
+        qb_sp = ZC.generate_quasar_bridge_config(cfg_sp)
+        sp_rules = qb_sp["routing"]["rules"]
+        sp_names = [r["name"] for r in sp_rules]
+        self.assertIn("yandex_music_stop", sp_names)
+        ym_stop = sp_rules[sp_names.index("yandex_music_stop")]
+        self.assertEqual(ym_stop["route"], "yandex")
+        self.assertIn("выключи яндекс музык", ym_stop["match"]["contains_any"])
         hw_terms = rules[names.index("speaker_hardware")]["match"]["contains_any"]
         for term in ("громче", "тише", "прибавь звук", "убавь звук"):
             self.assertIn(term, hw_terms)
@@ -895,6 +906,35 @@ class StandaloneConfigTest(unittest.TestCase):
         self.assertNotIn("primary-secret-111", red)
         self.assertNotIn("fb-secret-222", red)
         self.assertNotIn("fb-secret-333", red)
+
+    def test_reminders_and_calendar_leads_in_standalone_config_and_daemon(self):
+        cfg = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+        cfg["reminders"]["default_lead_minutes"] = 45
+        cfg["reminders"]["speak_reminders"] = False
+        cfg["calendar"]["remind_leads"] = [30, 10, 2]
+        cfg["calendar"]["quiet_start"] = "23:00"
+        cfg["calendar"]["quiet_end"] = "07:30"
+        cfg["calendar"]["speak_reminders"] = True
+
+        sa = ZC.generate_standalone_config(cfg)
+        self.assertEqual(sa["reminders"]["default_lead_minutes"], 45)
+        self.assertFalse(sa["reminders"]["speak_reminders"])
+        self.assertEqual(sa["calendar"]["remind_leads"], [30, 10, 2])
+        self.assertEqual(sa["calendar"]["quiet_start"], "23:00")
+        self.assertEqual(sa["calendar"]["quiet_end"], "07:30")
+        self.assertTrue(sa["calendar"]["speak_reminders"])
+
+        import datetime
+        import zhora_daemon as ZD
+        tomorrow = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
+        times = ZD._compute_reminder_times(f"{tomorrow}T16:00", 30, "Europe/Moscow")
+        self.assertTrue(times["ok"])
+        self.assertEqual(times["lead_minutes"], 30)
+        self.assertIn("13:00:00Z", times["event_at"])
+        self.assertIn("12:30:00Z", times["remind_at"])
+
+        past = ZD._compute_reminder_times("2020-01-01T10:00", 30, "Europe/Moscow")
+        self.assertFalse(past["ok"])
 
 
 if __name__ == "__main__":

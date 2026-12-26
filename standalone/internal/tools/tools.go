@@ -77,9 +77,11 @@ type Registry struct {
 	spUserExpiry time.Time
 	glagolToken  string
 	glagolExpiry time.Time
-	glagolDevID  string
-	glagolPlat   string
-	fileMu       sync.Mutex
+	glagolDevID       string
+	glagolPlat        string
+	pendingSpoken     []pendingSpokenReminder
+	firedCalReminders map[string]time.Time
+	fileMu            sync.Mutex
 }
 
 func NewRegistry(
@@ -161,6 +163,14 @@ var (
 	gitlabShortWordRe = regexp.MustCompile(`(?i)\b(pr|mr|ci)\b`)
 )
 
+func (r *Registry) CalendarEnabled() bool {
+	return r.calendarEnabled()
+}
+
+func (r *Registry) TrackerEnabled() bool {
+	return r.trackerEnabled()
+}
+
 func (r *Registry) UseYandexMusic() bool {
 	return r.cfg.YandexMusic.Enabled && strings.TrimSpace(r.cfg.YandexMusic.OAuthToken) != "" && !r.cfg.Spotify.Enabled
 }
@@ -211,23 +221,29 @@ func (r *Registry) SelectForQuery(query string) []ToolDef {
 	if containsAny(q, "курс", "доллар", "евро", "юан", "валют", "рубл", "usd", "eur", "cny") {
 		out = append(out, currencyTool())
 	}
-	if containsAny(q, "заметк", "запиши", "список", "покуп") {
+	hasScheduleAsk := containsAny(q, "план на", "планы на", "мои дела", "дела на", "что я завтра", "что я сегодня", "что завтра", "что сегодня", "на завтра", "на сегодня", "расписан")
+	if hasScheduleAsk || containsAny(q, "заметк", "запиши", "список", "покуп") {
 		out = append(out, notesTool())
 	}
-	if containsAny(q, "напомн", "напоминан") {
+	if hasScheduleAsk || r.HasActiveReminders() || containsAny(q, "напомн", "напоминан", "сохран", "запомн", "не забыт", "не забуд", "перенес", "перестав", "поменяй время", "удали", "отмени", "убери", "запиши", "заметк") {
 		out = append(out, remindersTool())
 	}
-	if r.MusicEnabled() && containsAny(q,
-		"spotify", "спотиф", "яндекс музык", "музык", "трек", "песн", "альбом", "плейлист",
-		"поставь", "включи", "пауз", "стоп", "продолж", "дальше", "следующ", "предыдущ", "что играет", "кто поёт", "кто поет", "танцев",
-		"стил", "вкус", "слуша", "любим", "топ", "пробужден", "утренн", "бодр", "потанц", "весел", "спокойн", "расслаб",
-		"фон", "работ", "спорт", "трениров", "вечер", "романт", "новинк", "новеньк", "свеж",
-		"другое", "другую", "повтор", "подбор", "микс", "скип", "назад", "выруби", "выключи",
-		"поётся", "поется", "поют", "поёт", "поет", "слова", "строчк", "припев", "напев", "за песня", "за трек", "как называется", "вспомн",
-	) {
-		out = append(out, spotifyControlTool(), spotifyNowPlayingTool(), spotifyPlayMixTool())
-		if r.UseYandexMusic() || (r.cfg.Spotify.ClientID != "" && r.cfg.Spotify.ClientSecret != "") {
-			out = append(out, spotifySearchPlayTool(), spotifyFindByLyricsTool())
+	if r.MusicEnabled() {
+		fullMusic := containsAny(q,
+			"spotify", "спотиф", "яндекс музык", "музык", "трек", "песн", "альбом", "плейлист",
+			"поставь", "включи", "что играет", "кто поёт", "кто поет", "танцев",
+			"стил", "вкус", "слуша", "любим", "топ", "пробужден", "утренн", "бодр", "потанц", "весел", "спокойн", "расслаб",
+			"фон", "работ", "спорт", "трениров", "вечер", "романт", "новинк", "новеньк", "свеж",
+			"другое", "другую", "повтор", "подбор", "микс", "выруби", "выключи",
+			"поётся", "поется", "поют", "поёт", "поет", "слова", "строчк", "припев", "напев", "за песня", "за трек", "как называется", "вспомн",
+		)
+		if fullMusic {
+			out = append(out, spotifyControlTool(), spotifyNowPlayingTool(), spotifyPlayMixTool())
+			if r.UseYandexMusic() || (r.cfg.Spotify.ClientID != "" && r.cfg.Spotify.ClientSecret != "") {
+				out = append(out, spotifySearchPlayTool(), spotifyFindByLyricsTool())
+			}
+		} else if containsAny(q, "пауз", "скип", "следующ", "предыдущ") {
+			out = append(out, spotifyControlTool())
 		}
 	}
 	hasNews := containsAny(q, "новост", "свежи", "происшеств", "случил", "последни")
@@ -302,7 +318,22 @@ func (r *Registry) Execute(ctx context.Context, name string, rawArgs string) str
 	case "notes_manage":
 		res = r.notesManage(strArg(args, "action"), strArg(args, "text"), intArg(args, "index", -1))
 	case "reminders_manage":
-		res = r.remindersManage(strArg(args, "action"), strArg(args, "text"), intArg(args, "in_minutes", 10), strArg(args, "id"))
+		var leadPtr *int
+		if v, ok := args["lead_minutes"].(float64); ok {
+			n := int(v)
+			leadPtr = &n
+		}
+		isExact, _ := args["is_exact_time"].(bool)
+		res = r.remindersManage(
+			strArg(args, "action"),
+			strArg(args, "text"),
+			strArg(args, "at"),
+			intArg(args, "in_minutes", 0),
+			leadPtr,
+			isExact,
+			strArg(args, "id"),
+			strArg(args, "match"),
+		)
 	case "spotify_control":
 		res = r.spotifyControl(ctx, strArg(args, "action"))
 	case "spotify_now_playing":
@@ -902,57 +933,6 @@ func (r *Registry) notesManage(action, text string, idx int) map[string]any {
 	}
 }
 
-type reminderItem struct {
-	ID       string `json:"id"`
-	Text     string `json:"text"`
-	RemindAt string `json:"remind_at"`
-	Fired    bool   `json:"fired"`
-}
-
-func (r *Registry) remindersPath() string {
-	return filepath.Join(r.cfg.DataDir, "reminders.json")
-}
-
-func (r *Registry) remindersManage(action, text string, inMinutes int, id string) map[string]any {
-	r.fileMu.Lock()
-	defer r.fileMu.Unlock()
-
-	var items []reminderItem
-	if raw, err := os.ReadFile(r.remindersPath()); err == nil {
-		_ = json.Unmarshal(raw, &items)
-	}
-	switch strings.ToLower(strings.TrimSpace(action)) {
-	case "add":
-		t := strings.TrimSpace(text)
-		if t == "" {
-			return map[string]any{"ok": false, "error": "пустое напоминание"}
-		}
-		if inMinutes <= 0 {
-			inMinutes = 10
-		}
-		due := time.Now().Add(time.Duration(inMinutes) * time.Minute)
-		it := reminderItem{
-			ID:       fmt.Sprintf("%d", time.Now().UnixNano()),
-			Text:     t,
-			RemindAt: due.Format(time.RFC3339),
-		}
-		items = append(items, it)
-		r.saveJSON(r.remindersPath(), items)
-		return map[string]any{"ok": true, "reminder": it}
-	case "delete":
-		var kept []reminderItem
-		for _, it := range items {
-			if it.ID != id {
-				kept = append(kept, it)
-			}
-		}
-		r.saveJSON(r.remindersPath(), kept)
-		return map[string]any{"ok": true, "count": len(kept)}
-	default:
-		return map[string]any{"ok": true, "reminders": items}
-	}
-}
-
 func (r *Registry) saveJSON(path string, v any) {
 	_ = os.MkdirAll(filepath.Dir(path), 0o700)
 	b, _ := json.MarshalIndent(v, "", "  ")
@@ -1350,14 +1330,18 @@ func remindersTool() ToolDef {
 		Type: "function",
 		Function: ToolFunction{
 			Name:        "reminders_manage",
-			Description: "Создать, посмотреть или удалить напоминание.",
+			Description: "Создать, посмотреть, изменить/перенести или удалить напоминание (хранится на колонке 24/7, приходит в Telegram и озвучивается голосом). НЕ выдумывай время, если пользователь его не назвал — уточни день и время.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":     map[string]any{"type": "string", "enum": []string{"add", "list", "delete"}},
-					"text":       map[string]any{"type": "string"},
-					"in_minutes": map[string]any{"type": "integer"},
-					"id":         map[string]any{"type": "string"},
+					"action":        map[string]any{"type": "string", "enum": []string{"add", "list", "update", "delete", "clear"}},
+					"text":          map[string]any{"type": "string", "description": "Текст напоминания"},
+					"at":            map[string]any{"type": "string", "description": "Точная дата и время события/напоминания в часовом поясе пользователя: YYYY-MM-DD HH:MM (или HH:MM)"},
+					"in_minutes":    map[string]any{"type": "integer", "description": "Для относительных таймеров вроде «через 15 минут» (без отступа заранее)"},
+					"lead_minutes":  map[string]any{"type": "integer", "description": "За сколько минут до начала события напомнить (например 60 для «за час», 0 для «ровно вовремя»). По умолчанию применяется системный отступ (обычно 30 мин)."},
+					"is_exact_time": map[string]any{"type": "boolean", "description": "true — если пользователь просил напомнить ровно в указанное время («напомни ровно в 16:00»), false — если это событие с началом («завтра в 16:00 ехать на каток»)."},
+					"id":            map[string]any{"type": "string", "description": "ID напоминания для update/delete"},
+					"match":         map[string]any{"type": "string", "description": "Ключевое слово из текста напоминания для поиска при update/delete (например «каток»)"},
 				},
 				"required": []string{"action"},
 			},

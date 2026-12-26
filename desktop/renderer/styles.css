@@ -5288,3 +5288,56 @@ body.platform-darwin .cp-topbar {
     display: none;
   }
 }
+
+/* Reminders card */
+.rem-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.rem-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 240, 222, 0.08);
+}
+.rem-copy { min-width: 0; flex: 1; }
+.rem-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #f3ede4;
+  word-break: break-word;
+}
+.rem-meta {
+  font-size: 12px;
+  color: rgba(243, 237, 228, 0.62);
+  margin-top: 2px;
+}
+.rem-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.rem-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(245, 166, 35, 0.25);
+}
+.rem-form-row {
+  display: grid;
+  grid-template-columns: 1fr 140px;
+  gap: 8px;
+}
+@media (max-width: 640px) {
+  .rem-form-row { grid-template-columns: 1fr; }
+}

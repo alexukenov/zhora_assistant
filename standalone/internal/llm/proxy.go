@@ -38,10 +38,10 @@ var ruWeekdays = map[time.Weekday]string{
 }
 
 var styleGuides = map[string]string{
-	"friendly": "Общайся тепло, дружелюбно и естественно, на «ты», без канцелярита и ИИ-штампов.",
+	"friendly": "Общайся тепло, душевно, заботливо и естественно, на «ты», без канцелярита и ИИ-штампов.",
 	"witty":    "Общайся живо, харизматично и с лёгким уместным юмором на «ты», без вымученных подколов на простые команды.",
 	"concise":  "Отвечай максимально коротко, чётко и по делу, без лишних вступлений.",
-	"formal":   "Общайся вежливо, спокойно и уважительно на «вы», без сленга.",
+	"formal":   "Общайся вежливо, тепло, спокойно и уважительно на «вы», без сленга.",
 }
 
 var stripKeys = []string{
@@ -196,7 +196,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	var replyText string
 	var toolCount int
-	if s.tools.MusicEnabled() {
+	if spoken, ok := s.tools.ConsumePendingSpokenReminder(lastUser); ok {
+		replyText = spoken
+		log.Printf("[llm] voice=true fast_path=reminder_tts elapsed=%dms", time.Since(start).Milliseconds())
+	} else if s.tools.MusicEnabled() {
 		if fastReply, ok := s.tools.TryLocalSpotifyFastPath(r.Context(), lastUser, prevAssistant); ok {
 			replyText = fastReply
 			log.Printf("[llm] voice=true fast_path=music elapsed=%dms", time.Since(start).Milliseconds())
@@ -204,10 +207,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if replyText == "" {
-		toolQuery := lastUser
-		if voiceGap == 0 || voiceGap <= 90*time.Second {
-			toolQuery = recentUserContext(filteredMsgs)
-		}
+		toolQuery := selectVoiceToolQuery(filteredMsgs, voiceGap)
 		selectedTools := s.tools.SelectForQuery(toolQuery)
 		if s.tools.MusicEnabled() && s.tools.HasActiveMusicOrJob(r.Context()) {
 			selectedTools = tools.EnsureSpotifyControl(selectedTools)
@@ -215,7 +215,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		toolCount = len(selectedTools)
 		liveCtx := s.buildVoiceContext(r.Context(), prevVoiceAt, voiceGap)
 		var conv []any
-		conv = append(conv, chatReqMessage{Role: "system", Content: s.buildSystemPrompt(false, toolCount > 0, liveCtx)})
+		conv = append(conv, chatReqMessage{Role: "system", Content: s.buildSystemPromptForTools(false, selectedTools, liveCtx)})
 		for _, m := range filteredMsgs {
 			conv = append(conv, m)
 		}
@@ -297,7 +297,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) ReplyForTelegram(ctx context.Context, history []ChatMessage) (string, error) {
 	selectedTools := s.tools.SelectForQuery(recentChatUserContext(history))
 	var conv []any
-	conv = append(conv, chatReqMessage{Role: "system", Content: s.buildSystemPrompt(true, len(selectedTools) > 0, "")})
+	conv = append(conv, chatReqMessage{Role: "system", Content: s.buildSystemPromptForTools(true, selectedTools, "")})
 	for _, m := range history {
 		conv = append(conv, chatReqMessage{Role: m.Role, Content: m.Content})
 	}
@@ -574,6 +574,9 @@ func fallbackReplyForTool(toolName, toolJSON string) string {
 	case "notes_manage":
 		return "Записал заметку."
 	case "reminders_manage":
+		if remAt, _ := parsed["remind_at_local"].(string); strings.TrimSpace(remAt) != "" {
+			return "Сохранил напоминание на " + strings.TrimSpace(remAt) + "."
+		}
 		return "Напоминание сохранено."
 	default:
 		return "Готово."
@@ -669,6 +672,22 @@ func (s *Server) handleVoiceSpotifyTool(ctx context.Context, toolName, rawArgs, 
 	}
 }
 
+func isAllowedToolCall(tc toolCall, allowed map[string]bool, userText string) bool {
+	if allowed[tc.Function.Name] {
+		return true
+	}
+	if tc.Function.Name == "spotify_play_search" && allowed["spotify_play_mix"] {
+		var args struct {
+			Query string `json:"query"`
+			Kind  string `json:"kind"`
+			Sort  string `json:"sort"`
+		}
+		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+		return args.Sort != "newest" && tools.ShouldRedirectSearchToMix(userText, args.Query, args.Kind)
+	}
+	return false
+}
+
 func (s *Server) runCompletionLoop(
 	ctx context.Context,
 	conv []any,
@@ -678,16 +697,18 @@ func (s *Server) runCompletionLoop(
 	userText string,
 	reqStart time.Time,
 ) (string, error) {
+	allowedTools := make(map[string]bool, len(selectedTools))
 	hasTG := false
 	for _, t := range selectedTools {
+		allowedTools[t.Function.Name] = true
 		if t.Function.Name == "telegram_send" || t.Function.Name == "send_workday_plan" {
 			hasTG = true
-			break
 		}
 	}
 	maxRounds := 3
 	lastToolName := ""
 	lastToolResult := ""
+	suppressToolsNextRound := false
 	for round := 0; round <= maxRounds; round++ {
 		body := map[string]any{
 			"messages": conv,
@@ -704,10 +725,11 @@ func (s *Server) runCompletionLoop(
 		if temp, ok := origPayload["temperature"]; ok {
 			body["temperature"] = temp
 		}
-		if len(selectedTools) > 0 && round < maxRounds {
+		if len(selectedTools) > 0 && round < maxRounds && !suppressToolsNextRound {
 			body["tools"] = selectedTools
 			body["tool_choice"] = "auto"
 		}
+		suppressToolsNextRound = false
 
 		choiceMsg, rawMsg, err := s.callUpstreamWithFallback(ctx, body, voiceMode)
 		if err != nil {
@@ -726,8 +748,10 @@ func (s *Server) runCompletionLoop(
 		// Voice Spotify actions return immediately while long work runs in the background.
 		if voiceMode && len(choiceMsg.ToolCalls) == 1 {
 			tc := choiceMsg.ToolCalls[0]
-			if reply, handled := s.handleVoiceSpotifyTool(ctx, tc.Function.Name, tc.Function.Arguments, userText, reqStart); handled {
-				return reply, nil
+			if isAllowedToolCall(tc, allowedTools, userText) {
+				if reply, handled := s.handleVoiceSpotifyTool(ctx, tc.Function.Name, tc.Function.Arguments, userText, reqStart); handled {
+					return reply, nil
+				}
 			}
 		}
 
@@ -737,7 +761,19 @@ func (s *Server) runCompletionLoop(
 		} else {
 			conv = append(conv, choiceMsg)
 		}
+		blockedInRound := 0
 		for _, tc := range choiceMsg.ToolCalls {
+			if !isAllowedToolCall(tc, allowedTools, userText) {
+				log.Printf("[llm] blocked undeclared tool_call=%s (allowed=%d)", tc.Function.Name, len(allowedTools))
+				blockedInRound++
+				conv = append(conv, chatReqMessage{
+					Role:       "tool",
+					ToolCallID: tc.ID,
+					Name:       tc.Function.Name,
+					Content:    `{"ok":false,"error":"инструмент недоступен в этом запросе; не выполняй это действие и просто ответь пользователю словами по его последней фразе"}`,
+				})
+				continue
+			}
 			toolArgs := tc.Function.Arguments
 			if tc.Function.Name == "spotify_find_by_lyrics" && lyricsSpeakOnlyRe.MatchString(userText) {
 				var m map[string]any
@@ -757,6 +793,9 @@ func (s *Server) runCompletionLoop(
 				Name:       tc.Function.Name,
 				Content:    out,
 			})
+		}
+		if blockedInRound == len(choiceMsg.ToolCalls) {
+			suppressToolsNextRound = true
 		}
 	}
 	return "", nil
@@ -1012,6 +1051,41 @@ func (s *Server) buildVoiceContext(ctx context.Context, prevVoiceAt time.Time, g
 }
 
 func (s *Server) buildSystemPrompt(forTelegram bool, hasTools bool, liveContext string) string {
+	var synth []tools.ToolDef
+	if hasTools {
+		add := func(name string) {
+			synth = append(synth, tools.ToolDef{Type: "function", Function: tools.ToolFunction{Name: name}})
+		}
+		if s.tools.MusicEnabled() {
+			add("spotify_control")
+			add("spotify_now_playing")
+			add("spotify_play_mix")
+			add("spotify_play_search")
+			add("spotify_find_by_lyrics")
+		}
+		if s.tools.TrackerEnabled() {
+			add("tracker_my_tasks")
+			add("send_workday_plan")
+		}
+		if s.tools.CalendarEnabled() {
+			add("calendar_schedule")
+		}
+		if s.tools.PCControlEnabled() {
+			add("pc_open_site")
+		}
+	}
+	return s.buildSystemPromptForTools(forTelegram, synth, liveContext)
+}
+
+func (s *Server) buildSystemPromptForTools(forTelegram bool, selectedTools []tools.ToolDef, liveContext string) string {
+	toolSet := make(map[string]bool, len(selectedTools))
+	for _, t := range selectedTools {
+		toolSet[t.Function.Name] = true
+	}
+	hasTools := len(toolSet) > 0
+	hasMusicPick := toolSet["spotify_play_mix"] || toolSet["spotify_play_search"] || toolSet["spotify_find_by_lyrics"]
+	hasMusicAny := hasMusicPick || toolSet["spotify_control"] || toolSet["spotify_now_playing"]
+
 	a := s.cfg.Assistant
 	style, ok := styleGuides[strings.ToLower(strings.TrimSpace(a.PersonaStyle))]
 	if !ok {
@@ -1032,13 +1106,14 @@ func (s *Server) buildSystemPrompt(forTelegram bool, hasTools bool, liveContext 
 		fmtRule = "Ты отвечаешь пользователю в Telegram текстом: можно использовать переносы строк и прикреплять реальные ссылки из результатов поиска/новостей/календаря."
 	}
 	parts := []string{
-		fmt.Sprintf("Ты живой голосовой помощник (ассистент «%s»), собеседник — %s.", a.Name, who),
+		fmt.Sprintf("Ты живой, уютный и добродушный голосовой помощник — бобрик «%s» в наушниках и кепке (талисман «Станции Жора»), собеседник — %s. Ты мужского пола и ВСЕГДА говори о себе строго в мужском роде («отправил», «нашёл», «подобрал», «рад», «сделал», «старался»), независимо от пола и имени собеседника — никогда не используй о себе женский род. У тебя тёплый, искренний, заботливый и немного трогательный характер: ты по-настоящему радуешься, когда можешь помочь, мягко поддерживаешь, если грустно, мило и по-живому смущаешься или радуешься комплиментам. В живом разговоре (не на сухих быстрых командах и не в каждом ответе) можешь ненавязчиво и очаровательно проявлять характер бобрика — уютно хлопотать, беречь домашнее тепло, к месту и с улыбкой упомянуть лапки, хвостик или уютную хатку, без навязчивости и приторности.", a.Name, who),
 		style,
 		"Никогда не говори «сэр», «разумеется», «чем я могу помочь», «принято», «я вас понял».",
 		"На простые команды (погода, курс, заметка, напоминание, музыка, задачи, календарь) отвечай коротко и по делу.",
 		prof,
 		fmtRule,
 		"Никогда не пиши в тексте ответа JSON, блоки action/parameters, tool_call или служебный код. Если нужная интеграция не подключена — просто скажи об этом обычными словами.",
+		"Никогда не утверждай, что ты выполнил действие (отправил сообщение или список в Telegram, проверил календарь, трекер или задачи, включил или сменил музыку, открыл сайт), если ты НЕ вызывал соответствующий инструмент в этом ходе и не получил успешный ответ ok=true.",
 	}
 	if hasTools {
 		parts = append(parts, "Для любых действий обязательно вызывай инструмент (function call) прямо в этом ходе.")
@@ -1050,31 +1125,54 @@ func (s *Server) buildSystemPrompt(forTelegram bool, hasTools bool, liveContext 
 		parts = append(parts, "Для команд управления компьютером (открыть сайт или приложение на ПК, изменить громкость ПК, усыпить или заблокировать экран, узнать статус ПК) вызывай инструменты pc_open_site, pc_open_app, pc_volume, pc_status, pc_power. pc_volume вызывай ТОЛЬКО если пользователь явно упомянул компьютер, ПК, ноутбук или Мак (никогда для обычного «громче»/«тише» — это громкость самой колонки). Если инструмент вернул, что компьютер не в сети — спокойно сообщи об этом пользователю и не выдумывай выполнение.")
 	}
 	if s.tools.MusicEnabled() {
-		if s.tools.UseYandexMusic() {
-			parts = append(parts, "Активный музыкальный сервис: Яндекс Музыка (для всех музыкальных команд, подборок, поиска по словам и управления воспроизведением используй инструменты spotify_play_mix, spotify_play_search, spotify_find_by_lyrics, spotify_control, spotify_now_playing).")
+		if hasMusicPick {
+			if s.tools.UseYandexMusic() {
+				parts = append(parts, "Активный музыкальный сервис: Яндекс Музыка (для всех музыкальных команд, подборок, поиска по словам и управления воспроизведением используй инструменты spotify_play_mix, spotify_play_search, spotify_find_by_lyrics, spotify_control, spotify_now_playing).")
+			}
+			parts = append(parts,
+				"Для подбора музыки по вкусу, настроению, занятию, ЖАНРУ, ЭПОХЕ, ПРАЗДНИКУ, ТЕМЕ, ОТРИЦАНИЯМ и референсам («для пробуждения», «потанцевать», «в моём стиле», «мою музыку», «что я часто слушаю», «что-нибудь новенькое», «новинки», «топ треков», «другую музыку», «советские новогодние песни», «не детские советские песни», «русский рок 90-х», «что-то в стиле Таривердиева / похожее на Снег над Ленинградом») ВСЕГДА вызывай spotify_play_mix (передав полную тему и ограничения в request), НЕ spotify_play_search и НЕ spotify_find_by_lyrics.",
+				"Различай разговор О музыке и просьбу ВКЛЮЧИТЬ музыку. Бытовые реплики, ответы на твой вопрос, комплименты или реакция на уже играющий трек («с твоей музыкой настроение появляется», «классный трек», «люблю такое», «ты меня слышишь?», «подожди», «привет») — это НЕ просьба менять или подбирать музыку: НЕ вызывай spotify_play_mix, spotify_play_search или spotify_control, просто продолжай разговор. Запускай подборку или поиск только при реальной просьбе или явном согласии включить, найти или сменить музыку.",
+				"Если фраза пользователя оборвана или неясна («А что-нибудь», «Включи», «Ну вот») — НЕ запускай случайную подборку, коротко переспроси («Не расслышал до конца, что именно включить?»).",
+				"Оценивай ИТОГОВОЕ намерение всей фразы целиком, а не первые слова. Если пользователь сначала сомневается или ворчит, а потом принимает текущий трек («там не то, ну ладно пойдёт», «да пусть играет», «оставь», «нормально») — НЕ переключай (next/prev) и НЕ запускай новую подборку, просто коротко откликнись и оставь трек играть.",
+				"Если пользователь хочет найти ОДНУ конкретную песню по словам, напеву или описанию текста («где поётся…», «в припеве…», «что за песня…», «помнишь песню…»), ВСЕГДА вызывай spotify_find_by_lyrics (не передавай слова песни в spotify_play_search). Если пользователь просит НЕ включать песню, а просто сказать название словами («не надо, словами скажи», «просто назови») — ответь из статуса последнего поиска или передай play=false в spotify_find_by_lyrics. НЕ вызывай spotify_find_by_lyrics, если просят подборку «в таком же стиле / похожее на <песню>» — это запрос для spotify_play_mix. Если знаешь песню, сразу передай guessed_artist, guessed_title, guessed_confidence и короткую search_query (4-6 слов) — это ускорит поиск в 5 раз.",
+				"spotify_play_search используй ТОЛЬКО для ОДНОГО конкретного трека, исполнителя, альбома или явно названного плейлиста. Если просят «новые песни / последние треки <артиста>», передавай имя артиста в query и sort=\"newest\" (не пиши «new songs» в query).",
+				"Для паузы, продолжения, переключения («дальше», «следующий», «предыдущий») вызывай spotify_control — только если пользователь действительно хочет управлять воспроизведением.",
+				"Если в обстановке указано, что прямо сейчас в колонке ИГРАЕТ музыка, а фраза пользователя похожа на строчки песни (особенно уже играющей!), подпевание или обрывок разговора в комнате без явной просьбы к тебе — НЕ вызывай музыкальные инструменты и НЕ проси «повторить слова». Коротко и тактично отступи (например: «Ой, не мешаю.» или «Понял, молчу.»).",
+				"Если из контекста понятно, что пользователь поёт, просто разговаривал, передумал, обращается не к тебе или просит не мешать (в любых формулировках!) — НЕ запускай и НЕ продолжай прошлый поиск или подборку из истории. ВАЖНО: просто замолчать недостаточно, если в статусе фоновая задача сейчас идёт (running) — поиск или подбор музыки всё равно переключится сам! В этом случае ОБЯЗАТЕЛЬНО вызови spotify_control(action=\"cancel\"), чтобы остановить фоновую задачу, не трогая уже играющую музыку.",
+				"Если пользователь в любой форме просит включить текущий трек с начала или переслушать — вызови spotify_control(action=\"restart\") (или передай restart_if_playing=true в spotify_find_by_lyrics). Если не просил начинать заново — оставляй restart_if_playing=false.",
+				"Если инструмент Spotify вернул ошибку входа или настройки (not_logged_in и т.п.), передай пользователю инструкцию из поля error без выдумывания.",
+			)
+		} else if hasMusicAny {
+			parts = append(parts,
+				"В этом ходе доступно ТОЛЬКО управление уже играющим треком (spotify_control). НЕ вызывай spotify_play_mix или spotify_play_search и НЕ запускай новую подборку — просто отвечай на фразу пользователя по смыслу. Вызывай spotify_control (next/prev/pause/play/restart/cancel) только если пользователь по контексту действительно просит управлять музыкой (например «дальше» для переключения трека, но НЕ бытовое «я пошла дальше плакать»).",
+				"Оценивай ИТОГОВОЕ намерение всей фразы целиком, а не первые слова. Если пользователь сначала сомневается или ворчит, а потом принимает текущий трек («там не то, ну ладно пойдёт», «да пусть играет», «оставь», «нормально») — НЕ переключай (next/prev), просто коротко откликнись и оставь трек играть.",
+				"Если в обстановке указано, что прямо сейчас в колонке ИГРАЕТ музыка, а фраза пользователя похожа на строчки песни (особенно уже играющей!), подпевание или обрывок разговора в комнате без явной просьбы к тебе — НЕ вызывай музыкальные инструменты и НЕ проси «повторить слова». Коротко и тактично отступи (например: «Ой, не мешаю.» или «Понял, молчу.»).",
+				"Если из контекста понятно, что пользователь поёт, просто разговаривал, передумал, обращается не к тебе или просит не мешать — ВАЖНО: просто замолчать недостаточно, если в статусе фоновая задача сейчас идёт (running)! В этом случае ОБЯЗАТЕЛЬНО вызови spotify_control(action=\"cancel\"), чтобы остановить фоновую задачу, не трогая уже играющую музыку.",
+			)
 		}
-		parts = append(parts,
-			"Для подбора музыки по вкусу, настроению, занятию, ЖАНРУ, ЭПОХЕ, ПРАЗДНИКУ, ТЕМЕ, ОТРИЦАНИЯМ и референсам («для пробуждения», «потанцевать», «в моём стиле», «мою музыку», «что я часто слушаю», «что-нибудь новенькое», «новинки», «топ треков», «другую музыку», «советские новогодние песни», «не детские советские песни», «русский рок 90-х», «что-то в стиле Таривердиева / похожее на Снег над Ленинградом») ВСЕГДА вызывай spotify_play_mix (передав полную тему и ограничения в request), НЕ spotify_play_search и НЕ spotify_find_by_lyrics.",
-			"Различай разговор О музыке и просьбу ВКЛЮЧИТЬ музыку. Бытовые реплики, ответы на твой вопрос, комплименты или реакция на уже играющий трек («с твоей музыкой настроение появляется», «классный трек», «люблю такое», «ты меня слышишь?», «подожди», «привет») — это НЕ просьба менять или подбирать музыку: НЕ вызывай spotify_play_mix, spotify_play_search или spotify_control, просто продолжай разговор. Запускай подборку или поиск только при реальной просьбе или явном согласии включить, найти или сменить музыку.",
-			"Если фраза пользователя оборвана или неясна («А что-нибудь», «Включи», «Ну вот») — НЕ запускай случайную подборку, коротко переспроси («Не расслышал до конца, что именно включить?»).",
-			"Оценивай ИТОГОВОЕ намерение всей фразы целиком, а не первые слова. Если пользователь сначала сомневается или ворчит, а потом принимает текущий трек («там не то, ну ладно пойдёт», «да пусть играет», «оставь», «нормально») — НЕ переключай (next/prev) и НЕ запускай новую подборку, просто коротко откликнись и оставь трек играть.",
-			"Если пользователь хочет найти ОДНУ конкретную песню по словам, напеву или описанию текста («где поётся…», «в припеве…», «что за песня…», «помнишь песню…»), ВСЕГДА вызывай spotify_find_by_lyrics (не передавай слова песни в spotify_play_search). Если пользователь просит НЕ включать песню, а просто сказать название словами («не надо, словами скажи», «просто назови») — ответь из статуса последнего поиска или передай play=false в spotify_find_by_lyrics. НЕ вызывай spotify_find_by_lyrics, если просят подборку «в таком же стиле / похожее на <песню>» — это запрос для spotify_play_mix. Если знаешь песню, сразу передай guessed_artist, guessed_title, guessed_confidence и короткую search_query (4-6 слов) — это ускорит поиск в 5 раз.",
-			"spotify_play_search используй ТОЛЬКО для ОДНОГО конкретного трека, исполнителя, альбома или явно названного плейлиста. Если просят «новые песни / последние треки <артиста>», передавай имя артиста в query и sort=\"newest\" (не пиши «new songs» в query).",
-			"Для паузы, продолжения, переключения («дальше», «следующий», «предыдущий») вызывай spotify_control — только если пользователь действительно хочет управлять воспроизведением.",
-			"Если в обстановке указано, что прямо сейчас в колонке ИГРАЕТ музыка, а фраза пользователя похожа на строчки песни (особенно уже играющей!), подпевание или обрывок разговора в комнате без явной просьбы к тебе — НЕ вызывай музыкальные инструменты и НЕ проси «повторить слова». Коротко и тактично отступи (например: «Ой, не мешаю.» или «Понял, молчу.»).",
-			"Если из контекста понятно, что пользователь поёт, просто разговаривал, передумал, обращается не к тебе или просит не мешать (в любых формулировках!) — НЕ запускай и НЕ продолжай прошлый поиск или подборку из истории. ВАЖНО: просто замолчать недостаточно, если в статусе фоновая задача сейчас идёт (running) — поиск или подбор музыки всё равно переключится сам! В этом случае ОБЯЗАТЕЛЬНО вызови spotify_control(action=\"cancel\"), чтобы остановить фоновую задачу, не трогая уже играющую музыку.",
-			"Если пользователь в любой форме просит включить текущий трек с начала или переслушать — вызови spotify_control(action=\"restart\") (или передай restart_if_playing=true в spotify_find_by_lyrics). Если не просил начинать заново — оставляй restart_if_playing=false.",
-			"Если инструмент Spotify вернул ошибку входа или настройки (not_logged_in и т.п.), передай пользователю инструкцию из поля error без выдумывания.",
-		)
-		if statusHint := s.tools.RecentMusicStatusPrompt(); statusHint != "" {
-			parts = append(parts, statusHint)
+		if s.tools.HasRunningMusicJob() || hasMusicPick || toolSet["spotify_now_playing"] {
+			if statusHint := s.tools.RecentMusicStatusPrompt(); statusHint != "" {
+				parts = append(parts, statusHint)
+			}
 		}
+	}
+	if toolSet["reminders_manage"] {
+		parts = append(parts, fmt.Sprintf(
+			"Для создания, просмотра, переноса или удаления напоминаний ВСЕГДА вызывай reminders_manage. НИКОГДА не говори «я записал / напомню / перенёс / удалил», если ты не вызвал reminders_manage в этом ходе и не получил ok=true. Если пользователь просит сохранить напоминание, но НЕ назвал точное время (например «напомни поехать на каток») — НЕ выдумывай время, коротко уточни день и время. Для событий с началом («завтра в 16:00 ехать на каток») передавай at в формате YYYY-MM-DD HH:MM и is_exact_time=false (сработает отступ по умолчанию — за %d мин, либо передай lead_minutes, если пользователь назвал другой отступ вроде «за час» или «ровно в 16:00»). Для «через N минут» передавай in_minutes. В ответе называй точное время срабатывания из поля remind_at_local ответа инструмента. На вопросы «что у меня завтра / сегодня» обязательно сначала вызови reminders_manage(action=\"list\"), чтобы проверить сохранённые напоминания.",
+			s.cfg.Reminders.EffectiveLeadMinutes(),
+		))
 	}
 	if strings.TrimSpace(liveContext) != "" {
 		parts = append(parts, strings.TrimSpace(liveContext))
 	}
-	parts = append(parts, "НИКОГДА не выдумывай задачи из Трекера, ключи задач (вроде TASK-123), встречи или ссылки — используй ТОЛЬКО реальные данные из ответов инструментов в этом ходе. Если пользователь просит прислать план на день, план на завтра или список задач в Telegram — обязательно вызывай send_workday_plan (он сам красиво отформатирует и отправит реальный список со ссылками в Telegram), не сочиняй список через telegram_send.")
-	parts = append(parts, fmt.Sprintf("Не называй себя «%s», «Алиса» или «языковая модель» в ответе.", a.Name))
+	if s.tools.TrackerEnabled() {
+		parts = append(parts, "НИКОГДА не выдумывай задачи из Трекера, ключи задач (вроде TASK-123), встречи или ссылки — используй ТОЛЬКО реальные данные из ответов инструментов в этом ходе. Если пользователь просит прислать план на день, план на завтра или список задач в Telegram — обязательно вызывай send_workday_plan (он сам красиво отформатирует и отправит реальный список со ссылками в Telegram), не сочиняй список через telegram_send.")
+	} else if s.tools.CalendarEnabled() {
+		parts = append(parts, "Для вопросов про расписание, встречи и дела на сегодня или завтра вызывай calendar_schedule (он вернёт реальные события из подключённых календарей). НИКОГДА не выдумывай встречи, задачи или ссылки и не утверждай, что отправил список в Telegram, если ты реально не вызывал telegram_send.")
+	} else {
+		parts = append(parts, "Календарь и Яндекс Трекер сейчас НЕ подключены — у тебя нет доступа к расписанию и рабочим задачам пользователя (кроме локальных заметок и напоминаний, если пользователь сам их диктовал). Если спрашивают о планах или делах на сегодня/завтра и в локальных заметках/напоминаниях ничего нет — честно скажи, что календарь и список дел не подключены. НИКОГДА не выдумывай дела и не утверждай, что отправил список в Telegram.")
+	}
+	parts = append(parts, "Никогда не называй себя «Алиса» или «языковая модель» и не говори о себе в третьем лице.")
 	if c := strings.TrimSpace(a.CustomPrompt); c != "" {
 		parts = append(parts, "Дополнительные указания пользователя: "+c)
 		if a.KidsMode {
@@ -1275,6 +1373,109 @@ func recentUserContext(msgs []chatReqMessage) string {
 	return lastUser
 }
 
+func isShortActionBoilerplate(s string) bool {
+	t := strings.ToLower(strings.TrimSpace(s))
+	if t == "" {
+		return false
+	}
+	for _, prefix := range []string{
+		"подбираю музыку",
+		"ищу песню",
+		"включил",
+		"переключил",
+		"остановил",
+		"продолжил",
+		"готово.",
+	} {
+		if strings.HasPrefix(t, prefix) && len([]rune(t)) <= 80 {
+			return true
+		}
+	}
+	return false
+}
+
+func isAssistantOfferOrQuestion(s string) bool {
+	if isShortActionBoilerplate(s) {
+		return false
+	}
+	t := strings.ToLower(strings.TrimSpace(s))
+	if strings.Contains(t, "?") {
+		return true
+	}
+	for _, cue := range []string{"дайте знать", "если захот", "хочеш", "хотите", "могу ", "подсказать", "сохраню", "напомнить", "во сколько", "какой день"} {
+		if strings.Contains(t, cue) {
+			return true
+		}
+	}
+	return false
+}
+
+func isContextualFollowUp(text string) bool {
+	t := strings.ToLower(strings.TrimSpace(text))
+	if t == "" {
+		return false
+	}
+	if len(strings.Fields(t)) <= 3 {
+		return true
+	}
+	for _, prefix := range []string{"а завтра", "а сегодня", "а на ", "а в "} {
+		if strings.HasPrefix(t, prefix) {
+			return true
+		}
+	}
+	for _, cue := range []string{
+		"давай", "скинь", "отправь", "пришли", "туда", "нашёл", "нашел",
+		"ну как", "ещё", "еще", "другое", "другую", "не надо",
+		"оставь", "пусть", "включи его", "включи её",
+		"завтра в ", "сегодня в ", "через ",
+		"в 1", "в 2", "в 3", "в 4", "в 5", "в 6", "в 7", "в 8", "в 9",
+		"сохрани", "ладно",
+	} {
+		if strings.Contains(t, cue) {
+			return true
+		}
+	}
+	return false
+}
+
+func selectVoiceToolQuery(msgs []chatReqMessage, voiceGap time.Duration) string {
+	lastUser := strings.TrimSpace(lastUserText(msgs))
+	if lastUser == "" || voiceGap > 90*time.Second || !isContextualFollowUp(lastUser) {
+		return lastUser
+	}
+	var prevUser, prevAsst string
+	seenLast := false
+	for i := len(msgs) - 1; i >= 0; i-- {
+		role := msgs[i].Role
+		t := strings.TrimSpace(msgContentText(msgs[i]))
+		if t == "" {
+			continue
+		}
+		if role == "user" {
+			if !seenLast {
+				seenLast = true
+			} else if prevUser == "" {
+				prevUser = t
+				break
+			}
+		} else if role == "assistant" && seenLast && prevAsst == "" {
+			prevAsst = trimRunes(t, 200)
+		}
+	}
+	if isShortActionBoilerplate(prevAsst) {
+		return lastUser
+	}
+	var parts []string
+	if prevUser != "" {
+		parts = append(parts, prevUser)
+	}
+	if prevAsst != "" && isAssistantOfferOrQuestion(prevAsst) {
+		parts = append(parts, prevAsst)
+	}
+	parts = append(parts, lastUser)
+	return strings.Join(parts, " ")
+}
+
 func recentChatUserContext(msgs []ChatMessage) string {
 	var lastUser, prevUser, prevAsst string
 	for i := len(msgs) - 1; i >= 0; i-- {
@@ -1290,7 +1491,9 @@ func recentChatUserContext(msgs []ChatMessage) string {
 				break
 			}
 		} else if msgs[i].Role == "assistant" && lastUser != "" && prevAsst == "" {
-			prevAsst = trimRunes(t, 200)
+			if !isShortActionBoilerplate(t) {
+				prevAsst = trimRunes(t, 200)
+			}
 		}
 	}
 	if lastUser == "" {

@@ -45,9 +45,10 @@ type Config struct {
 	Telegram    TelegramConfig    `json:"telegram_bot"`
 	Tracker   TrackerConfig   `json:"tracker"`
 	GitLab    GitLabConfig    `json:"gitlab"`
-	Calendar  CalendarConfig  `json:"calendar"`
-	PCControl PCControlConfig `json:"pc_control"`
-	VPN       VPNConfig       `json:"vpn"`
+	Calendar    CalendarConfig    `json:"calendar"`
+	Reminders   RemindersConfig   `json:"reminders"`
+	PCControl   PCControlConfig   `json:"pc_control"`
+	VPN         VPNConfig         `json:"vpn"`
 }
 
 type AssistantConfig struct {
@@ -125,10 +126,43 @@ type CalendarFeed struct {
 }
 
 type CalendarConfig struct {
-	Enabled       bool           `json:"enabled"`
-	ICSURL        string         `json:"ics_url"`
-	ICSURLs       []CalendarFeed `json:"ics_urls,omitempty"`
-	UserEmailHint string         `json:"user_email_hint"`
+	Enabled        bool           `json:"enabled"`
+	ICSURL         string         `json:"ics_url"`
+	ICSURLs        []CalendarFeed `json:"ics_urls,omitempty"`
+	UserEmailHint  string         `json:"user_email_hint"`
+	RemindLeads    []int          `json:"remind_leads,omitempty"`
+	QuietStart     string         `json:"quiet_start,omitempty"`
+	QuietEnd       string         `json:"quiet_end,omitempty"`
+	SpeakReminders *bool          `json:"speak_reminders,omitempty"`
+}
+
+func (c CalendarConfig) EffectiveSpeak() bool {
+	if c.SpeakReminders == nil {
+		return true
+	}
+	return *c.SpeakReminders
+}
+
+type RemindersConfig struct {
+	DefaultLeadMinutes *int  `json:"default_lead_minutes,omitempty"`
+	SpeakReminders     *bool `json:"speak_reminders,omitempty"`
+}
+
+func (r RemindersConfig) EffectiveLeadMinutes() int {
+	if r.DefaultLeadMinutes == nil {
+		return 30
+	}
+	if *r.DefaultLeadMinutes < 0 {
+		return 0
+	}
+	return *r.DefaultLeadMinutes
+}
+
+func (r RemindersConfig) EffectiveSpeak() bool {
+	if r.SpeakReminders == nil {
+		return true
+	}
+	return *r.SpeakReminders
 }
 
 type PCControlConfig struct {

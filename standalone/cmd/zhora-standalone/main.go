@@ -191,7 +191,8 @@ func main() {
 	srv.SetDiag(tracker)
 	reg.SetCurator(srv.CompleteJSON)
 	reg.StartSpotifyHistorySync(ctx)
-	tgBot := telegram.NewBot(cfg, vpnMgr, srv)
+	reg.StartReminderScheduler(ctx)
+	tgBot := telegram.NewBot(cfg, vpnMgr, srv, reg)
 
 	httpSrv := &http.Server{
 		Addr:              cfg.Listen,

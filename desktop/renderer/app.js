@@ -96,6 +96,7 @@
     brain: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5a2.5 2.5 0 0 0-4.96-.46 2.5 2.5 0 0 0-1.98 3 2.5 2.5 0 0 0 1.32 4.24 3 3 0 0 0 .34 5.58 2.5 2.5 0 0 0 2.96 3.08A2.5 2.5 0 0 0 12 19.5"/><path d="M12 4.5a2.5 2.5 0 0 1 4.96-.46 2.5 2.5 0 0 1 1.98 3 2.5 2.5 0 0 1-1.32 4.24 3 3 0 0 1-.34 5.58 2.5 2.5 0 0 1-2.96 3.08A2.5 2.5 0 0 1 12 19.5"/><path d="M12 4.5v15"/></svg>`,
     shield: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>`,
     music: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`,
+    bell: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>`,
     send: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>`,
     calendar: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="3"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>`,
     tracker: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 10h8M8 14h5"/></svg>`,
@@ -111,7 +112,7 @@
   const POSE_BASE = "../assets/mascot";
   const POSES = ["welcome", "map", "brain", "shield", "music", "telegram", "engineer", "party", "troubleshoot"];
 
-  const CORE_CARDS = ["assistant", "llm", "vpn", "music"];
+  const CORE_CARDS = ["assistant", "llm", "vpn", "music", "reminders"];
   const INT_CARDS = ["telegram", "calendar", "tracker", "gitlab", "pc"];
   const ALL_CARDS = [...CORE_CARDS, ...INT_CARDS];
 
@@ -153,6 +154,12 @@
 
   let activeCardId = null; // null | "speaker" | cardId
   let musicTab = "yandex"; // "yandex" | "spotify"
+  let remindersCache = null;
+  let remindersOffline = false;
+  let remindersError = "";
+  let remindersLoading = false;
+  let remAddOpen = false;
+  let remEditingId = null;
   let calAddOpen = false;
   let calProvider = "google";
   let trkEditing = false;
@@ -482,6 +489,25 @@
       updateAllCardHeaders();
       renderQuickStrip();
       updateSpeakerPill();
+      if (activeCardId === "music") {
+        const s1 = $("#cpSpStep1");
+        if (s1) {
+          const spSoloistOk = Boolean((config?.spotify?.soloist_key || "").trim() || lastInspectInfo?.soloist_has_key);
+          const soloistOnSpeaker = Boolean(lastInspectInfo?.soloist_installed);
+          s1.classList.toggle("is-done", spSoloistOk);
+          const num = $("#cpSpStep1Num");
+          if (num) num.textContent = spSoloistOk ? "✓" : "1";
+          const badge = $("#cpSpStep1Badge");
+          if (badge) {
+            badge.className = `wiz-pill ${spSoloistOk ? "ok" : "amber"}`;
+            badge.textContent = soloistOnSpeaker && spSoloistOk ? "✓ Установлен" : spSoloistOk ? "✓ Ключ указан" : "Нужен для колонки";
+          }
+          const note = $("#cpSpStep1Note");
+          if (note) {
+            note.textContent = `Нужен, чтобы колонка появилась в Spotify Connect.${!soloistOnSpeaker ? " При нажатии «Загрузить в колонку» плеер Soloist установится на колонку автоматически (займёт 1–2 минуты)." : ""}`;
+          }
+        }
+      }
       updateMascotForContext();
       if (!silent) toast("Сохранено", "ok");
       return true;
@@ -499,21 +525,36 @@
       window.ZHORA_WIZARD?.open("discover_speaker", { fromControlPanel: true });
       return { ok: false, error: "no_station" };
     }
+    const willInstallSoloist = Boolean(config?.spotify?.enabled && lastInspectInfo && !lastInspectInfo.soloist_installed);
     const prev = button ? button.textContent : "";
     if (button) {
       button.disabled = true;
-      button.textContent = "Загружаю…";
+      button.textContent = willInstallSoloist ? "Устанавливаю Spotify…" : "Загружаю…";
     }
-    setCpMascot("engineer", "Заливаю свежие настройки прямо в колонку — пару секунд!", "warm");
+    setCpMascot(
+      "engineer",
+      willInstallSoloist
+        ? "Устанавливаю Spotify-плеер на колонку — это займёт 1–2 минуты, не выключай колонку!"
+        : "Заливаю свежие настройки прямо в колонку — пару секунд!",
+      "warm"
+    );
     try {
       await saveConfig(false, true, false);
       const res = await api("POST", "/api/station/sync-standalone-config", { ip });
       if (res?.ok) {
         standaloneNeedsSync = false;
         updateSyncUI();
-        const mods = Array.isArray(res.modules) && res.modules.length ? ` (${res.modules.join(", ")})` : "";
-        toast(`Настройки загружены в колонку${mods}`, "ok");
-        setCpMascot("party", "Готово! Всё уже на колонке и работает.", "ok");
+        if (res.soloist_installed) {
+          toast("Spotify-плеер установлен! Выбери колонку один раз в приложении Spotify.", "ok");
+          setCpMascot("party", "Готово! Плеер Spotify уже на колонке — выбери меня один раз в Spotify Connect.", "ok");
+        } else if (res.soloist_removed) {
+          toast("Настройки загружены, плеер Spotify удалён с колонки", "ok");
+          setCpMascot("party", "Готово! Настройки на колонке, лишний плеер Spotify убрал.", "ok");
+        } else {
+          const mods = Array.isArray(res.modules) && res.modules.length ? ` (${res.modules.join(", ")})` : "";
+          toast(`Настройки загружены в колонку${mods}`, "ok");
+          setCpMascot("party", "Готово! Всё уже на колонке и работает.", "ok");
+        }
         refreshSpeakerInspect();
       } else {
         standaloneNeedsSync = true;
@@ -649,6 +690,10 @@
     }
     if (activeCardId === "music") {
       setCpMascot("music", "Выбирай Яндекс Музыку из коробки или Spotify. Умная волна и поиск по словам работают с обоими!", "cyan");
+      return;
+    }
+    if (activeCardId === "reminders") {
+      setCpMascot("welcome", "Все твои напоминания живут прямо на колонке 24/7 — присылаю в Telegram и озвучиваю голосом.", "warm");
       return;
     }
     if (activeCardId === "telegram") {
@@ -909,6 +954,25 @@
           badge.textContent = online ? "В сети" : "Нет связи";
         }
       }
+      if (activeCardId === "music") {
+        const s1 = $("#cpSpStep1");
+        if (s1) {
+          const spSoloistOk = Boolean((config?.spotify?.soloist_key || "").trim() || lastInspectInfo?.soloist_has_key);
+          const soloistOnSpeaker = Boolean(lastInspectInfo?.soloist_installed);
+          s1.classList.toggle("is-done", spSoloistOk);
+          const num = $("#cpSpStep1Num");
+          if (num) num.textContent = spSoloistOk ? "✓" : "1";
+          const badge = $("#cpSpStep1Badge");
+          if (badge) {
+            badge.className = `wiz-pill ${spSoloistOk ? "ok" : "amber"}`;
+            badge.textContent = soloistOnSpeaker && spSoloistOk ? "✓ Установлен" : spSoloistOk ? "✓ Ключ указан" : "Нужен для колонки";
+          }
+          const note = $("#cpSpStep1Note");
+          if (note) {
+            note.textContent = `Нужен, чтобы колонка появилась в Spotify Connect.${!soloistOnSpeaker ? " При нажатии «Загрузить в колонку» плеер Soloist установится на колонку автоматически (займёт 1–2 минуты)." : ""}`;
+          }
+        }
+      }
       updateMascotForContext();
     }
   }
@@ -1060,6 +1124,18 @@
           badgeCls: (ymOn || spOn) ? "ok" : "warn",
           isOn: ymOn || spOn,
         };
+      case "reminders": {
+        const remLead = Number.isFinite(Number(config?.reminders?.default_lead_minutes)) ? Number(config.reminders.default_lead_minutes) : 30;
+        const remCount = Array.isArray(remindersCache) ? remindersCache.length : null;
+        return {
+          title: "Напоминания",
+          sub: remLead > 0 ? `События заранее за ${remLead} мин · хранятся на колонке 24/7.` : "Напоминаю ровно вовремя · хранятся на колонке 24/7.",
+          icon: ICONS.bell,
+          badge: remCount !== null ? (remCount > 0 ? `${remCount} активн.` : "Пусто") : (remLead > 0 ? `за ${remLead} мин` : "Вовремя"),
+          badgeCls: remCount > 0 ? "ok" : "",
+          isOn: true,
+        };
+      }
       case "telegram":
         return {
           title: "Telegram-бот",
@@ -1236,6 +1312,7 @@
       case "llm": renderLlmBody(body); break;
       case "vpn": renderVpnBody(body); break;
       case "music": renderMusicBody(body); break;
+      case "reminders": renderRemindersBody(body); break;
       case "telegram": renderTelegramBody(body); break;
       case "calendar": renderCalendarBody(body); break;
       case "tracker": renderTrackerBody(body); break;
@@ -1757,25 +1834,52 @@
         }
       });
 
-      $("#cpYmDisconnect", pane)?.addEventListener("click", async () => {
-        await api("POST", "/api/yandex-music/disconnect", {});
-        const cfgRes = await api("GET", "/api/config");
-        if (cfgRes?.ok && cfgRes.config) config = cfgRes.config;
-        standaloneNeedsSync = isStandaloneMode() && Boolean((config?.station?.ip || "").trim());
-        updateSyncUI();
-        updateAllCardHeaders();
-        renderSpeakerCard();
-        renderMusicBody(body);
-        toast("Яндекс Музыка отключена", "info");
+      $("#cpYmDisconnect", pane)?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          const res = await api("POST", "/api/yandex-music/disconnect", {});
+          if (res?.config) {
+            config = res.config;
+          } else {
+            const cfgRes = await api("GET", "/api/config");
+            if (cfgRes?.ok && cfgRes.config) config = cfgRes.config;
+          }
+          standaloneNeedsSync = isStandaloneMode() && Boolean((config?.station?.ip || "").trim());
+          updateSyncUI();
+          updateAllCardHeaders();
+          renderSpeakerCard();
+          renderMusicBody(body);
+          toast("Яндекс Музыка отключена", "info");
+        } catch (err) {
+          toast(err?.message || "Не удалось отключить Яндекс Музыку", "warn");
+        } finally {
+          btn.disabled = false;
+        }
       });
     } else {
       const redirectUri = "http://127.0.0.1:8888/callback";
+      const spSoloistOk = Boolean((sp.soloist_key || "").trim() || lastInspectInfo?.soloist_has_key);
+      const soloistOnSpeaker = Boolean(lastInspectInfo?.soloist_installed);
       pane.innerHTML = `
         <div class="wiz-step-stack">
+          <div class="wiz-mini-step ${spSoloistOk ? "is-done" : ""}" id="cpSpStep1">
+            <div class="wiz-mini-head">
+              <div class="wiz-mini-title-row">
+                <span class="wiz-mini-num" id="cpSpStep1Num">${spSoloistOk ? "✓" : "1"}</span>
+                <strong>Плеер на колонке (Soloist)</strong>
+              </div>
+              <span class="wiz-pill ${spSoloistOk ? "ok" : "amber"}" id="cpSpStep1Badge">${soloistOnSpeaker && spSoloistOk ? "✓ Установлен" : spSoloistOk ? "✓ Ключ указан" : "Нужен для колонки"}</span>
+              <button type="button" class="btn-link" id="cpSpSoloistLink">Получить ключ ↗</button>
+            </div>
+            <div class="wiz-mini-desc" id="cpSpStep1Note">Нужен, чтобы колонка появилась в Spotify Connect.${!soloistOnSpeaker ? " При нажатии «Загрузить в колонку» плеер Soloist установится на колонку автоматически (займёт 1–2 минуты)." : ""}</div>
+            ${secretInputHtml({ id: "cpSpSoloist", cfgPath: "spotify.soloist_key", value: sp.soloist_key || "", placeholder: "Вставь Soloist API Key" })}
+          </div>
+
           <div class="wiz-mini-step ${spKeysOk ? "is-done" : ""}">
             <div class="wiz-mini-head">
               <div class="wiz-mini-title-row">
-                <span class="wiz-mini-num">${spKeysOk ? "✓" : "1"}</span>
+                <span class="wiz-mini-num">${spKeysOk ? "✓" : "2"}</span>
                 <strong>Ключи приложения Spotify</strong>
               </div>
               <button type="button" class="btn secondary sm" id="cpSpDash">Spotify Dashboard ↗</button>
@@ -1803,7 +1907,7 @@
           <div class="wiz-mini-step ${spOAuthOk ? "is-done" : ""}">
             <div class="wiz-mini-head">
               <div class="wiz-mini-title-row">
-                <span class="wiz-mini-num">${spOAuthOk ? "✓" : "2"}</span>
+                <span class="wiz-mini-num">${spOAuthOk ? "✓" : "3"}</span>
                 <strong>${spOAuthOk ? `Аккаунт Spotify подключён (${esc(sp.account_name || "OK")})` : "Вход в аккаунт для умного подбора"}</strong>
               </div>
               ${spOAuthOk ? `<button type="button" class="btn secondary sm" id="cpSpDisc">Отключить</button>` : ""}
@@ -1819,6 +1923,19 @@
 
       bindAutoInputs(pane);
       bindEyeToggles(pane);
+      $("#cpSpSoloist", pane)?.addEventListener("input", (e) => {
+        const ok = Boolean((e.target.value || "").trim() || lastInspectInfo?.soloist_has_key);
+        const onSpeaker = Boolean(lastInspectInfo?.soloist_installed);
+        $("#cpSpStep1", pane)?.classList.toggle("is-done", ok);
+        const num = $("#cpSpStep1Num", pane);
+        if (num) num.textContent = ok ? "✓" : "1";
+        const badge = $("#cpSpStep1Badge", pane);
+        if (badge) {
+          badge.className = `wiz-pill ${ok ? "ok" : "amber"}`;
+          badge.textContent = onSpeaker && ok ? "✓ Установлен" : ok ? "✓ Ключ указан" : "Нужен для колонки";
+        }
+      });
+      $("#cpSpSoloistLink", pane)?.addEventListener("click", () => openExternal("https://developer.spotify.com/dashboard/soloist"));
       $("#cpSpDash", pane)?.addEventListener("click", () => openExternal("https://developer.spotify.com/dashboard"));
       $("#cpCopySpUri", pane)?.addEventListener("click", () => copyText(redirectUri, "Redirect URI скопирован"));
       $("#cpTestSp", pane)?.addEventListener("click", async (e) => {
@@ -1841,8 +1958,14 @@
             setPath(config, "spotify.enabled", true);
             setPath(config, "yandex_music.enabled", false);
             await saveConfig(true, true, true);
+            const hasSol = Boolean((config?.spotify?.soloist_key || "").trim() || lastInspectInfo?.soloist_has_key);
             renderMusicBody(body);
-            toast("Spotify включён!", "ok");
+            toast(
+              hasSol
+                ? "Spotify включён! Нажми «Загрузить в колонку»."
+                : "Spotify включён! Укажи ключ Soloist в шаге 1 и нажми «Загрузить в колонку».",
+              "ok"
+            );
           } else {
             resEl.className = "notice err";
             resEl.textContent = res?.error || "Не удалось подключиться к Spotify.";
@@ -2027,6 +2150,269 @@
         btn.disabled = false;
       }
     });
+  }
+
+  function formatRemHuman(isoStr, tz) {
+    if (!isoStr) return "";
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return isoStr;
+    try {
+      const optsDate = { day: "numeric", month: "short", timeZone: tz || undefined };
+      const optsTime = { hour: "2-digit", minute: "2-digit", timeZone: tz || undefined };
+      const now = new Date();
+      const dayKey = (dt) => new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", day: "2-digit", timeZone: tz || undefined }).format(dt);
+      const tKey = dayKey(d);
+      const todayKey = dayKey(now);
+      const tomorrowKey = dayKey(new Date(now.getTime() + 86400000));
+      const hm = new Intl.DateTimeFormat("ru-RU", optsTime).format(d);
+      if (tKey === todayKey) return `сегодня в ${hm}`;
+      if (tKey === tomorrowKey) return `завтра в ${hm}`;
+      return `${new Intl.DateTimeFormat("ru-RU", optsDate).format(d)} в ${hm}`;
+    } catch {
+      return d.toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+    }
+  }
+
+  function defaultFutureInput(tz) {
+    const d = new Date(Date.now() + 2 * 3600000);
+    d.setMinutes(0, 0, 0);
+    try {
+      const parts = new Intl.DateTimeFormat("en-CA", {
+        year: "numeric", month: "2-digit", day: "2-digit",
+        hour: "2-digit", minute: "2-digit", hour12: false,
+        timeZone: tz || undefined,
+      }).formatToParts(d);
+      const get = (t) => (parts.find((p) => p.type === t) || {}).value || "00";
+      const hh = get("hour") === "24" ? "00" : get("hour");
+      return `${get("year")}-${get("month")}-${get("day")}T${hh}:${get("minute")}`;
+    } catch {
+      return "";
+    }
+  }
+
+  async function loadRemindersFromApi(body) {
+    remindersLoading = true;
+    renderRemindersBody(body, true);
+    try {
+      const res = await api("GET", "/api/reminders");
+      if (res?.ok) {
+        remindersCache = Array.isArray(res.reminders) ? res.reminders : [];
+        remindersOffline = false;
+        remindersError = "";
+      } else {
+        remindersOffline = Boolean(res?.offline);
+        remindersError = res?.error || "Не удалось загрузить напоминания.";
+        if (!Array.isArray(remindersCache)) remindersCache = null;
+      }
+    } catch {
+      remindersOffline = true;
+      remindersError = "Не удалось связаться с приложением.";
+    } finally {
+      remindersLoading = false;
+      updateAllCardHeaders();
+      if (activeCardId === "reminders") {
+        const curBody = $("#cpBody-reminders");
+        if (curBody) renderRemindersBody(curBody, true);
+      }
+    }
+  }
+
+  function renderRemindersBody(body, skipAutoFetch = false) {
+    const remCfg = config.reminders || {};
+    const defLead = Number.isFinite(Number(remCfg.default_lead_minutes)) ? Number(remCfg.default_lead_minutes) : 30;
+    const speakOn = remCfg.speak_reminders !== false;
+    const tz = config?.assistant?.timezone || "Europe/Moscow";
+    const leadPresets = [
+      [0, "Вовремя"],
+      [10, "за 10 мин"],
+      [15, "за 15 мин"],
+      [30, "за 30 мин"],
+      [60, "за 1 час"],
+    ];
+
+    const listHtml = (() => {
+      if (remindersLoading && !Array.isArray(remindersCache)) {
+        return `<p class="muted small">Загружаю напоминания с колонки…</p>`;
+      }
+      if (remindersOffline && !Array.isArray(remindersCache)) {
+        return `<div class="notice warn">${esc(remindersError || "Колонка сейчас не в сети.")}</div>`;
+      }
+      if (!Array.isArray(remindersCache) || remindersCache.length === 0) {
+        return `<p class="muted small">Активных напоминаний пока нет. Можно добавить здесь, голосом на колонке или в Telegram-боте (<code>/reminders</code>).</p>`;
+      }
+      return `
+        <div class="rem-list">
+          ${remindersCache.map((it) => {
+            if (remEditingId === it.id) {
+              return `
+                <div class="rem-form">
+                  <input type="text" id="cpRemEditText" value="${esc(it.text || "")}" placeholder="Что напомнить?" />
+                  <div class="rem-form-row">
+                    <input type="datetime-local" id="cpRemEditAt" value="${esc(it.event_at_input || "")}" />
+                    <select id="cpRemEditLead">
+                      ${leadPresets.map(([v, lbl]) => `<option value="${v}" ${Number(it.lead_minutes || 0) === v ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
+                    </select>
+                  </div>
+                  <div class="action-row compact">
+                    <button type="button" class="btn primary sm" id="cpRemEditSave">Сохранить</button>
+                    <button type="button" class="btn secondary sm" id="cpRemEditCancel">Отмена</button>
+                  </div>
+                </div>`;
+            }
+            const evTxt = it.event_at ? formatRemHuman(it.event_at, tz) : "";
+            const remTxt = formatRemHuman(it.remind_at, tz);
+            const meta = it.lead_minutes > 0 && evTxt
+              ? `Начало: ${evTxt} · напомню ${remTxt} (за ${it.lead_minutes} мин)`
+              : `Напомню: ${remTxt}`;
+            return `
+              <div class="rem-row">
+                <div class="rem-copy">
+                  <div class="rem-title">${esc(it.text || "")}</div>
+                  <div class="rem-meta">${esc(meta)}</div>
+                </div>
+                <div class="rem-actions">
+                  <button type="button" class="btn secondary sm" data-rem-edit="${esc(it.id)}">Изменить</button>
+                  <button type="button" class="btn-link" data-rem-del="${esc(it.id)}" aria-label="Удалить">×</button>
+                </div>
+              </div>`;
+          }).join("")}
+        </div>`;
+    })();
+
+    body.innerHTML = `
+      ${remindersOffline && Array.isArray(remindersCache) ? `<div class="notice warn" style="margin-bottom:10px">${esc(remindersError || "Колонка сейчас не в сети.")}</div>` : ""}
+
+      <div class="field">
+        <label>Для событий с началом напоминать по умолчанию</label>
+        <div class="cal-leads-wrap">
+          ${leadPresets.map(([m, lbl]) => `<button type="button" class="wiz-chip ${defLead === m ? "active" : ""}" data-rem-def-lead="${m}">${esc(lbl)}</button>`).join("")}
+        </div>
+        <p class="muted small" style="margin-top:6px">Для «через 15 минут» и «ровно в 16:00» напоминание сработает точно в указанное время.</p>
+      </div>
+
+      <label class="switch-row">
+        <div>
+          <div class="switch-title">Озвучивать голосом на колонке</div>
+          <div class="switch-desc">Уведомление также придёт в Telegram-бот, если он подключён.</div>
+        </div>
+        <input type="checkbox" class="toggle" data-cfg="reminders.speak_reminders" ${speakOn ? "checked" : ""} />
+      </label>
+
+      <div class="action-row compact" style="margin:10px 0">
+        <button type="button" class="btn primary sm" id="cpRemToggleAdd">${remAddOpen ? "Скрыть форму" : "+ Новое напоминание"}</button>
+        <button type="button" class="btn secondary sm" id="cpRemRefresh" ${remindersLoading ? "disabled" : ""}>${ICONS.refresh} Обновить</button>
+      </div>
+
+      ${remAddOpen ? `
+        <div class="rem-form" style="margin-bottom:12px">
+          <input type="text" id="cpRemNewText" placeholder="Например: ехать на каток" autocomplete="off" />
+          <div class="rem-form-row">
+            <input type="datetime-local" id="cpRemNewAt" value="${esc(defaultFutureInput(tz))}" />
+            <select id="cpRemNewLead">
+              ${leadPresets.map(([v, lbl]) => `<option value="${v}" ${defLead === v ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
+            </select>
+          </div>
+          <div class="action-row compact">
+            <button type="button" class="btn primary sm" id="cpRemNewSave">Добавить</button>
+            <button type="button" class="btn secondary sm" id="cpRemNewCancel">Отмена</button>
+          </div>
+        </div>
+      ` : ""}
+
+      ${listHtml}
+    `;
+
+    bindAutoInputs(body);
+
+    $$("[data-rem-def-lead]", body).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        setPath(config, "reminders.default_lead_minutes", Number(btn.dataset.remDefLead));
+        await saveConfig(true, true, true);
+        renderRemindersBody(body, true);
+        toast("Отступ по умолчанию сохранён", "ok");
+      });
+    });
+
+    $("#cpRemRefresh", body)?.addEventListener("click", () => loadRemindersFromApi(body));
+    $("#cpRemToggleAdd", body)?.addEventListener("click", () => {
+      remAddOpen = !remAddOpen;
+      remEditingId = null;
+      renderRemindersBody(body, true);
+    });
+    $("#cpRemNewCancel", body)?.addEventListener("click", () => {
+      remAddOpen = false;
+      renderRemindersBody(body, true);
+    });
+    $("#cpRemNewSave", body)?.addEventListener("click", async () => {
+      const text = ($("#cpRemNewText", body)?.value || "").trim();
+      const event_at = ($("#cpRemNewAt", body)?.value || "").trim();
+      const lead_minutes = Number($("#cpRemNewLead", body)?.value ?? defLead);
+      if (!text || !event_at) {
+        toast("Укажи текст, дату и время", "warn");
+        return;
+      }
+      const res = await api("POST", "/api/reminders", { text, event_at, lead_minutes });
+      if (!res?.ok) {
+        toast(res?.error || "Не удалось сохранить напоминание", "warn");
+        return;
+      }
+      remindersCache = Array.isArray(res.reminders) ? res.reminders : [];
+      remindersOffline = false;
+      remAddOpen = false;
+      updateAllCardHeaders();
+      renderRemindersBody(body, true);
+      toast("Напоминание сохранено", "ok");
+    });
+
+    $$("[data-rem-edit]", body).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        remEditingId = btn.dataset.remEdit;
+        remAddOpen = false;
+        renderRemindersBody(body, true);
+      });
+    });
+    $("#cpRemEditCancel", body)?.addEventListener("click", () => {
+      remEditingId = null;
+      renderRemindersBody(body, true);
+    });
+    $("#cpRemEditSave", body)?.addEventListener("click", async () => {
+      const id = remEditingId;
+      const text = ($("#cpRemEditText", body)?.value || "").trim();
+      const event_at = ($("#cpRemEditAt", body)?.value || "").trim();
+      const lead_minutes = Number($("#cpRemEditLead", body)?.value ?? defLead);
+      if (!text || !event_at) {
+        toast("Укажи текст, дату и время", "warn");
+        return;
+      }
+      const res = await api("PUT", "/api/reminders", { id, text, event_at, lead_minutes });
+      if (!res?.ok) {
+        toast(res?.error || "Не удалось обновить напоминание", "warn");
+        return;
+      }
+      remindersCache = Array.isArray(res.reminders) ? res.reminders : [];
+      remEditingId = null;
+      updateAllCardHeaders();
+      renderRemindersBody(body, true);
+      toast("Напоминание обновлено", "ok");
+    });
+    $$("[data-rem-del]", body).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.remDel;
+        const res = await api("DELETE", "/api/reminders", { id });
+        if (!res?.ok) {
+          toast(res?.error || "Не удалось удалить напоминание", "warn");
+          return;
+        }
+        remindersCache = Array.isArray(res.reminders) ? res.reminders : [];
+        updateAllCardHeaders();
+        renderRemindersBody(body, true);
+        toast("Напоминание удалено", "info");
+      });
+    });
+
+    if (!skipAutoFetch && !remindersLoading) {
+      loadRemindersFromApi(body);
+    }
   }
 
   function renderCalendarBody(body) {
@@ -2782,7 +3168,26 @@
         updateSyncUI();
         refreshStatus();
         refreshSpeakerInspect();
-        updateMascotForContext();
+        if (activeCardId === "music") {
+        const s1 = $("#cpSpStep1");
+        if (s1) {
+          const spSoloistOk = Boolean((config?.spotify?.soloist_key || "").trim() || lastInspectInfo?.soloist_has_key);
+          const soloistOnSpeaker = Boolean(lastInspectInfo?.soloist_installed);
+          s1.classList.toggle("is-done", spSoloistOk);
+          const num = $("#cpSpStep1Num");
+          if (num) num.textContent = spSoloistOk ? "✓" : "1";
+          const badge = $("#cpSpStep1Badge");
+          if (badge) {
+            badge.className = `wiz-pill ${spSoloistOk ? "ok" : "amber"}`;
+            badge.textContent = soloistOnSpeaker && spSoloistOk ? "✓ Установлен" : spSoloistOk ? "✓ Ключ указан" : "Нужен для колонки";
+          }
+          const note = $("#cpSpStep1Note");
+          if (note) {
+            note.textContent = `Нужен, чтобы колонка появилась в Spotify Connect.${!soloistOnSpeaker ? " При нажатии «Загрузить в колонку» плеер Soloist установится на колонку автоматически (займёт 1–2 минуты)." : ""}`;
+          }
+        }
+      }
+      updateMascotForContext();
       },
       copyDiag: () => copyDiagnostics(),
       openReport: (trigger) => openDiagnosticReport(trigger),

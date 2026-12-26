@@ -613,11 +613,16 @@ func (r *Registry) LivePlaybackPrompt(ctx context.Context) string {
 	}
 }
 
+func (r *Registry) HasRunningMusicJob() bool {
+	j := r.getRecentMusicJobStatus(2 * time.Minute)
+	return j != nil && j.State == "running"
+}
+
 func (r *Registry) HasActiveMusicOrJob(ctx context.Context) bool {
 	if !r.MusicEnabled() {
 		return false
 	}
-	if j := r.getRecentMusicJobStatus(2 * time.Minute); j != nil && j.State == "running" {
+	if r.HasRunningMusicJob() || r.hasActiveMusicSession() {
 		return true
 	}
 	if st := r.cachedSoloistNow(ctx); st != nil && (st.Status == "playing" || st.Status == "paused") {
@@ -1374,7 +1379,7 @@ func (r *Registry) RecentMusicStatusPrompt() string {
 		)
 	}
 	return fmt.Sprintf(
-		"Статус последнего поиска музыки (%s, запрос %q): %s. Если пользователь спрашивает «нашёл?», «что нашёл?» или хвалит «молодец, нашёл» — НЕ вызывай повторно spotify_find_by_lyrics или spotify_play_search, а просто ответь по этому статусу.",
+		"Статус последнего поиска музыки (%s, запрос %q): %s. Если пользователь спрашивает «нашёл?», «что нашёл?» или хвалит «молодец, нашёл» — НЕ вызывай повторно spotify_find_by_lyrics или spotify_play_search, а просто ответь по этому статусу. НЕ перезапускай этот прошлый запрос автоматически на посторонние фразы.",
 		st.State, truncRunes(st.Request, 80), desc,
 	)
 }

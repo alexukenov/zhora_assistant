@@ -94,6 +94,10 @@ DEFAULT_CONFIG: dict = {
         "quiet_end": "08:30",
         "speak_reminders": True,
     },
+    "reminders": {
+        "default_lead_minutes": 30,
+        "speak_reminders": True,
+    },
     "telegram_bot": {
         "enabled": False,
         "bot_token": "",
@@ -916,6 +920,23 @@ def generate_quasar_bridge_config(cfg: dict | None = None) -> dict:
     qb.setdefault("routing", {})
     qb["routing"]["default_route"] = "llm"
     rules: list[dict] = []
+    if bool((data.get("spotify") or {}).get("enabled", False)):
+        rules.append(
+            {
+                "name": "yandex_music_stop",
+                "route": "yandex",
+                "match": {
+                    "contains_any": [
+                        "выключи яндекс музык",
+                        "останови яндекс музык",
+                        "отключи яндекс музык",
+                        "яндекс музыку на паузу",
+                        "поставь яндекс музыку на паузу",
+                        "хватит яндекс музык",
+                    ]
+                },
+            }
+        )
     if bool((data.get("pc_control") or {}).get("enabled", False)):
         rules.append(
             {
@@ -1076,6 +1097,22 @@ def generate_standalone_config(cfg: dict | None = None) -> dict:
         gl_projects.append({"id": int(pid), "name": name, "path": path, "aliases": aliases})
 
     cal_feeds = get_calendar_feeds(data)
+    rem = data.get("reminders") or {}
+    rem_lead_raw = rem.get("default_lead_minutes", 30)
+    try:
+        rem_lead = int(rem_lead_raw) if rem_lead_raw is not None else 30
+    except (TypeError, ValueError):
+        rem_lead = 30
+    if rem_lead < 0:
+        rem_lead = 0
+    cal_leads_out = []
+    for x in (cal.get("remind_leads") or [10, 2]):
+        try:
+            n = int(x)
+            if n >= 0 and n not in cal_leads_out:
+                cal_leads_out.append(n)
+        except (TypeError, ValueError):
+            pass
     kids_mode = bool(asst.get("kids_mode", False))
     return {
         "listen": "127.0.0.1:8787",
@@ -1139,6 +1176,14 @@ def generate_standalone_config(cfg: dict | None = None) -> dict:
             "ics_url": cal_feeds[0]["url"] if cal_feeds else "",
             "ics_urls": cal_feeds,
             "user_email_hint": str(cal.get("user_email_hint") or "").strip(),
+            "remind_leads": cal_leads_out,
+            "quiet_start": str(cal.get("quiet_start") or "22:00").strip(),
+            "quiet_end": str(cal.get("quiet_end") or "08:30").strip(),
+            "speak_reminders": bool(cal.get("speak_reminders", True)),
+        },
+        "reminders": {
+            "default_lead_minutes": rem_lead,
+            "speak_reminders": bool(rem.get("speak_reminders", True)),
         },
         "pc_control": {
             "enabled": bool(pc_enabled and pc_tok and pc_host),

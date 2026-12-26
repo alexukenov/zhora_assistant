@@ -4109,6 +4109,158 @@ def rollback_station(
             t.close()
 
 
+def _install_soloist_via_transport(
+    t: StationTransport,
+    live: str,
+    soloist_key: str,
+    conf_bytes: bytes,
+    log_fn: Callable[[str], None] | None = None,
+) -> None:
+    """Build/reuse Soloist kit and atomically install it onto the station via transport."""
+    log = log_fn or (lambda _msg: None)
+    kit_dir = _build_or_reuse_soloist_kit(log)
+    stage = f"{live}.new"
+    live_parent = str(Path(live).parent).replace("\\", "/")
+    live_fallback = "/bkupgrade" if live.startswith("/bkupgrade/") else "/data"
+    keep_dir = "/tmp/zhora-soloist-keep"
+
+    def _push_retry(data: bytes, remote_path: str, mode: int) -> None:
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                t.push_bytes(data, remote_path, mode=mode)
+                return
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(1.0 + attempt)
+        assert last_exc is not None
+        raise last_exc
+
+    t.run(f"rm -rf {stage} {live}.old {live}.failed {live}.lock", timeout=20.0)
+
+    manifest_map = _parse_soloist_manifest(kit_dir)
+    if not manifest_map:
+        manifest_map = {
+            p.relative_to(kit_dir).as_posix(): _sha256_bytes(p.read_bytes())
+            for p in kit_dir.rglob("*")
+            if p.is_file() and p.name != "MANIFEST.sha256"
+        }
+
+    have: dict[str, str] = {}
+    rc_l, l_out = t.run(
+        f"if [ -d {live} ]; then cd {live} && "
+        "for f in bin/* lib/* modules/* etc/* *.sh S97soloist BUILD-INFO MANIFEST.sha256; do "
+        "[ -f \"$f\" ] && sha256sum \"$f\"; done; fi",
+        timeout=30.0,
+    )
+    if rc_l == 0 and l_out:
+        for line in l_out.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2 and len(parts[0]) == 64:
+                rel_h = parts[1][2:] if parts[1].startswith("./") else parts[1]
+                have[rel_h] = parts[0].lower()
+
+    to_link = sorted(p for p, h in manifest_map.items() if have.get(p) == h)
+    to_push = sorted(p for p in manifest_map if p not in to_link)
+    manifest_bytes = (kit_dir / "MANIFEST.sha256").read_bytes() if (kit_dir / "MANIFEST.sha256").is_file() else b""
+    push_bytes_total = sum((kit_dir / p).stat().st_size for p in to_push) + len(manifest_bytes)
+    push_kb = (push_bytes_total + 4095) // 1024 + 64
+
+    t.run(
+        f"mkdir -p {stage}/bin {stage}/lib {stage}/modules {stage}/etc && chmod 700 {stage}/etc",
+        timeout=15.0,
+    )
+    if to_link:
+        batch: list[str] = []
+        for rel in to_link:
+            cmd_ln = f"ln -f {shlex.quote(live + '/' + rel)} {shlex.quote(stage + '/' + rel)}"
+            if batch and len(" && ".join(batch + [cmd_ln])) > 900:
+                t.run(" && ".join(batch), timeout=20.0)
+                batch = []
+            batch.append(cmd_ln)
+        if batch:
+            t.run(" && ".join(batch), timeout=20.0)
+
+    _rc_df, free_out = t.run(
+        f"df -k {shlex.quote(live_parent)} 2>/dev/null || df -k {shlex.quote(live_fallback)} 2>/dev/null | tail -n1",
+        timeout=10.0,
+    )
+    free_kb = 0
+    for ln in reversed((free_out or "").splitlines()):
+        cols = ln.split()
+        if len(cols) >= 4 and cols[3].isdigit():
+            free_kb = int(cols[3])
+            break
+
+    saved_in_tmp = False
+    if free_kb and (push_kb + 1024 > free_kb):
+        t.run(
+            "for p in $(ps w 2>/dev/null | awk '/--updatesd/ && !/awk/{print $1}'); do kill -STOP \"$p\" 2>/dev/null || true; done ; "
+            "for f in /bkupgrade/update* /bkupgrade/*.img /bkupgrade/*.zip /bkupgrade/*.bin /bkupgrade/*.tmp /bkupgrade/*.part; do [ -f \"$f\" ] && (: > \"$f\" 2>/dev/null || true) && rm -f \"$f\" 2>/dev/null || true; done ; "
+            f"rm -rf {keep_dir} && mkdir -p {keep_dir} && "
+            f"([ -f {live}/etc/api.key ] && cp -p {live}/etc/api.key {keep_dir}/api.key || true) && "
+            f"([ -f {live}/etc/soloist.conf ] && cp -p {live}/etc/soloist.conf {keep_dir}/soloist.conf || true) && "
+            f"([ -d {live}/data ] && cp -a {live}/data {keep_dir}/data || true) && "
+            "(/etc/init.d/S97soloist stop 2>/dev/null || true; killall -9 soloist pulseaudio 2>/dev/null || true; sleep 1)",
+            timeout=30.0,
+        )
+        saved_in_tmp = True
+        rm_batch: list[str] = []
+        for rel in to_push:
+            rm_cmd = f"rm -f {shlex.quote(live + '/' + rel)}"
+            if rm_batch and len(" ; ".join(rm_batch + [rm_cmd])) > 900:
+                t.run(" ; ".join(rm_batch), timeout=20.0)
+                rm_batch = []
+            rm_batch.append(rm_cmd)
+        if rm_batch:
+            t.run(" ; ".join(rm_batch), timeout=20.0)
+        _rc_df2, free_out2 = t.run(
+            f"df -k {shlex.quote(live_parent)} 2>/dev/null || df -k {shlex.quote(live_fallback)} 2>/dev/null | tail -n1",
+            timeout=10.0,
+        )
+        free_kb2 = 0
+        for ln in reversed((free_out2 or "").splitlines()):
+            cols = ln.split()
+            if len(cols) >= 4 and cols[3].isdigit():
+                free_kb2 = int(cols[3])
+                break
+        if free_kb2 and (push_kb + 1024 > free_kb2):
+            raise RuntimeError(
+                f"Недостаточно места на {live_fallback} для Spotify Soloist: "
+                f"нужно ~{(push_kb + 1024) / 1024:.1f} МБ, свободно {free_kb2 / 1024:.1f} МБ."
+            )
+
+    for rel in to_push:
+        fpath = kit_dir / rel
+        fdata = fpath.read_bytes()
+        mode = 0o755 if fpath.suffix == ".sh" or rel.startswith("bin/") or rel == "S97soloist" else 0o644
+        _push_retry(fdata, f"{stage}/{rel}", mode=mode)
+
+    if manifest_bytes:
+        _push_retry(manifest_bytes, f"{stage}/MANIFEST.sha256", mode=0o644)
+
+    if soloist_key:
+        _push_retry((soloist_key + "\n").encode("utf-8"), f"{stage}/etc/api.key", mode=0o600)
+    elif saved_in_tmp:
+        t.run(
+            f"[ -s {keep_dir}/api.key ] && cp -p {keep_dir}/api.key {stage}/etc/api.key && chmod 600 {stage}/etc/api.key || true",
+            timeout=10.0,
+        )
+
+    _push_retry(conf_bytes, f"{stage}/etc/soloist.conf", mode=0o644)
+    if saved_in_tmp:
+        t.run(
+            f"[ -d {keep_dir}/data ] && cp -a {keep_dir}/data {stage}/data || true",
+            timeout=20.0,
+        )
+
+    rc, out = t.run(f"TARGET={shlex.quote(live)} sh {shlex.quote(stage)}/install.sh", timeout=260.0)
+    t.run(f"rm -rf {keep_dir}", timeout=10.0)
+    if rc != 0:
+        raise RuntimeError(f"Ошибка установки Soloist: {(out or '').strip()[:250]}")
+
+
 def sync_standalone_config_to_station(
     ip: str = "",
     cfg: dict | None = None,
@@ -4206,90 +4358,175 @@ def sync_standalone_config_to_station(
                 t.push_bytes(local_bin, rem_bin, mode=0o755)
                 binary_updated = True
 
+        # Manage Spotify Soloist lifecycle BEFORE restarting zhora-standalone so detectSoloistDir() finds it.
+        spotify_enabled = bool((sa_cfg.get("spotify") or {}).get("enabled"))
+        sa_vpn_on = bool((sa_cfg.get("vpn") or {}).get("enabled"))
+        soloist_installed = False
+        soloist_removed = False
+
+        if spotify_enabled:
+            soloist_key = str((data.get("spotify") or {}).get("soloist_key") or "").strip()
+            if soloist_key and soloist_key not in extra_secrets:
+                extra_secrets.append(soloist_key)
+
+            _rc_p, probe_out = t.run(
+                'LIVE=/bkupgrade/data/local/opt/soloist\n'
+                '[ -d /bkupgrade/data ] || LIVE=/data/local/opt/soloist\n'
+                'echo "LIVE=$LIVE"\n'
+                'if [ -x "$LIVE/bin/soloist" ] && [ -x /etc/init.d/S97soloist ]; then echo "INST=1"; else echo "INST=0"; fi\n'
+                'if [ -s "$LIVE/etc/api.key" ]; then echo "KEY=1"; else echo "KEY=0"; fi\n',
+                timeout=10.0,
+            )
+            kv: dict[str, str] = {}
+            for ln in (probe_out or "").splitlines():
+                if "=" in ln:
+                    k, v = ln.split("=", 1)
+                    kv[k.strip()] = v.strip()
+            live_dir = kv.get("LIVE") or "/bkupgrade/data/local/opt/soloist"
+            is_inst = kv.get("INST") == "1"
+            has_key = kv.get("KEY") == "1"
+
+            if not is_inst:
+                if not soloist_key and not has_key:
+                    return {
+                        "ok": False,
+                        "error": "Для запуска Spotify на колонке нужен ключ плеера Soloist (api.key). Вставь его в карточке «Музыка → Spotify» и снова нажми «Загрузить в колонку».",
+                    }
+                conf_bytes = render_soloist_conf(
+                    "127.0.0.1",
+                    10808,
+                    10808,
+                    vpn_enabled=sa_vpn_on,
+                ).encode("utf-8")
+                _install_soloist_via_transport(t, live_dir, soloist_key, conf_bytes)
+                soloist_installed = True
+            else:
+                key_updated = False
+                if soloist_key:
+                    local_key_bytes = (soloist_key + "\n").encode("utf-8")
+                    local_key_sha = _sha256_bytes(local_key_bytes).lower()
+                    _rc_kh, rem_kh_out = t.run(
+                        f"[ -s {shlex.quote(live_dir + '/etc/api.key')} ] && sha256sum {shlex.quote(live_dir + '/etc/api.key')} 2>/dev/null | awk '{{print $1}}' || true",
+                        timeout=10.0,
+                    )
+                    rem_kh = (rem_kh_out or "").strip().lower().splitlines()[-1] if (rem_kh_out or "").strip() else ""
+                    if rem_kh != local_key_sha:
+                        t.run(f"mkdir -p {shlex.quote(live_dir + '/etc')} && chmod 700 {shlex.quote(live_dir + '/etc')}", timeout=8.0)
+                        t.push_bytes(local_key_bytes, f"{live_dir}/etc/api.key", mode=0o600)
+                        key_updated = True
+
+                force_need = "NEED=1\n" if key_updated else "NEED=0\n"
+                if sa_vpn_on:
+                    no_proxy = "localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12"
+                    solo_script = (
+                        'LIVE=/bkupgrade/data/local/opt/soloist\n'
+                        '[ -x "$LIVE/bin/soloist" ] || LIVE=/data/local/opt/soloist\n'
+                        'CONF="$LIVE/etc/soloist.conf"\n'
+                        '[ -x "$LIVE/bin/soloist" ] || exit 0\n'
+                        + force_need +
+                        'for line in \'export HTTPS_PROXY="http://127.0.0.1:10808"\' '
+                        '\'export ALL_PROXY="socks5h://127.0.0.1:10808"\' '
+                        f'\'export NO_PROXY="{no_proxy}"\' '
+                        '\'VOLUME_SYNC=0\' '
+                        '\'SOLOIST_ARGS="-i 100"\'; do\n'
+                        '  grep -qxF "$line" "$CONF" 2>/dev/null || NEED=1\n'
+                        'done\n'
+                        'ps w 2>/dev/null | grep -q \'[v]olume-sync.sh\' && NEED=1\n'
+                        'PID=$(cat "$LIVE/data/soloist.pid" 2>/dev/null || true)\n'
+                        'if [ "$NEED" = "0" ] && [ -n "$PID" ] && [ -r "/proc/$PID/environ" ]; then\n'
+                        '  tr \'\\0\' \'\\n\' < "/proc/$PID/environ" 2>/dev/null | grep -qxF "HTTPS_PROXY=http://127.0.0.1:10808" || NEED=1\n'
+                        'fi\n'
+                        'if [ "$NEED" = "0" ]; then\n'
+                        '  pidof soloist >/dev/null 2>&1 || /etc/init.d/S97soloist start </dev/null >/dev/null 2>&1 || true\n'
+                        '  exit 0\n'
+                        'fi\n'
+                        'mkdir -p "$LIVE/etc"\n'
+                        'TMP="$CONF.tmp.$$"\n'
+                        '{\n'
+                        '  echo \'# Generated by Station Zhora\'\n'
+                        '  echo \'export HTTP_PROXY="http://127.0.0.1:10808"\'\n'
+                        '  echo \'export HTTPS_PROXY="http://127.0.0.1:10808"\'\n'
+                        '  echo \'export ALL_PROXY="socks5h://127.0.0.1:10808"\'\n'
+                        '  echo \'export http_proxy="http://127.0.0.1:10808"\'\n'
+                        '  echo \'export https_proxy="http://127.0.0.1:10808"\'\n'
+                        '  echo \'export all_proxy="socks5h://127.0.0.1:10808"\'\n'
+                        f'  echo \'export NO_PROXY="{no_proxy}"\'\n'
+                        f'  echo \'export no_proxy="{no_proxy}"\'\n'
+                        '  if [ -f "$CONF" ]; then\n'
+                        '    awk \'$0 == "# Generated by Station Zhora" { next } '
+                        '$0 ~ /^[[:space:]]*(#[[:space:]]*)?(export[[:space:]]+)?(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy|VOLUME_SYNC|SOLOIST_ARGS)=/ { next } '
+                        '{ print }\' "$CONF"\n'
+                        '  fi\n'
+                        '  echo \'VOLUME_SYNC=0\'\n'
+                        '  echo \'SOLOIST_ARGS="-i 100"\'\n'
+                        '} > "$TMP"\n'
+                        'chmod 644 "$TMP" 2>/dev/null || true\n'
+                        'mv -f "$TMP" "$CONF"\n'
+                        '/etc/init.d/S97soloist restart </dev/null >/dev/null 2>&1 || true\n'
+                        '(i=0; while [ $i -lt 10 ]; do sleep 1; '
+                        '"$LIVE/lib/ld-linux-armhf.so.3" --library-path "$LIVE/lib" "$LIVE/bin/soloist" ctl volume 100 -D "$LIVE/data" >/dev/null 2>&1 && break; '
+                        'i=$((i+1)); done) </dev/null >/dev/null 2>&1 &\n'
+                    )
+                else:
+                    solo_script = (
+                        'LIVE=/bkupgrade/data/local/opt/soloist\n'
+                        '[ -x "$LIVE/bin/soloist" ] || LIVE=/data/local/opt/soloist\n'
+                        'CONF="$LIVE/etc/soloist.conf"\n'
+                        '[ -x "$LIVE/bin/soloist" ] || exit 0\n'
+                        + force_need +
+                        'grep -qE \'^[[:space:]]*(export[[:space:]]+)?(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy)=\' "$CONF" 2>/dev/null && NEED=1\n'
+                        'for line in \'VOLUME_SYNC=0\' \'SOLOIST_ARGS="-i 100"\'; do\n'
+                        '  grep -qxF "$line" "$CONF" 2>/dev/null || NEED=1\n'
+                        'done\n'
+                        'ps w 2>/dev/null | grep -q \'[v]olume-sync.sh\' && NEED=1\n'
+                        'if [ "$NEED" = "0" ]; then\n'
+                        '  pidof soloist >/dev/null 2>&1 || /etc/init.d/S97soloist start </dev/null >/dev/null 2>&1 || true\n'
+                        '  exit 0\n'
+                        'fi\n'
+                        'mkdir -p "$LIVE/etc"\n'
+                        'TMP="$CONF.tmp.$$"\n'
+                        '{\n'
+                        '  if [ -f "$CONF" ]; then\n'
+                        '    awk \'$0 ~ /^[[:space:]]*(export[[:space:]]+)?(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy|VOLUME_SYNC|SOLOIST_ARGS)=/ { next } { print }\' "$CONF"\n'
+                        '  fi\n'
+                        '  echo \'VOLUME_SYNC=0\'\n'
+                        '  echo \'SOLOIST_ARGS="-i 100"\'\n'
+                        '} > "$TMP"\n'
+                        'chmod 644 "$TMP" 2>/dev/null || true\n'
+                        'mv -f "$TMP" "$CONF"\n'
+                        '/etc/init.d/S97soloist restart </dev/null >/dev/null 2>&1 || true\n'
+                        '(i=0; while [ $i -lt 10 ]; do sleep 1; '
+                        '"$LIVE/lib/ld-linux-armhf.so.3" --library-path "$LIVE/lib" "$LIVE/bin/soloist" ctl volume 100 -D "$LIVE/data" >/dev/null 2>&1 && break; '
+                        'i=$((i+1)); done) </dev/null >/dev/null 2>&1 &\n'
+                    )
+                t.run(solo_script, timeout=20.0)
+        else:
+            _rc_rm, rm_out = t.run(
+                'NEED_RM=0\n'
+                'for p in /etc/init.d/S97soloist /bkupgrade/data/local/opt/soloist /data/local/opt/soloist /tmp/soloist-run; do\n'
+                '  [ -e "$p" ] && NEED_RM=1\n'
+                'done\n'
+                'if [ "$NEED_RM" = "0" ]; then echo "REMOVED=0"; exit 0; fi\n'
+                '[ -x /etc/init.d/S97soloist ] && /etc/init.d/S97soloist stop </dev/null >/dev/null 2>&1 || true\n'
+                'killall -9 soloist pulseaudio 2>/dev/null || true\n'
+                'if [ -e /etc/init.d/S97soloist ]; then\n'
+                '  ROOT_OPTS=$(awk \'$2 == "/" { o = $4 } END { print o }\' /proc/mounts)\n'
+                '  WAS_RO=0\n'
+                '  case "$ROOT_OPTS" in ro|ro,*) WAS_RO=1 ;; esac\n'
+                '  [ "$WAS_RO" = "1" ] && mount -o remount,rw / 2>/dev/null || true\n'
+                '  rm -f /etc/init.d/S97soloist\n'
+                '  sync\n'
+                '  [ "$WAS_RO" = "1" ] && mount -o remount,ro / 2>/dev/null || true\n'
+                'fi\n'
+                'rm -rf /bkupgrade/data/local/opt/soloist /bkupgrade/data/local/opt/soloist.new /bkupgrade/data/local/opt/soloist.old /bkupgrade/data/local/opt/soloist.failed /bkupgrade/data/local/opt/soloist.lock /bkupgrade/data/local/opt/soloist.S97soloist.prev /data/local/opt/soloist /data/local/opt/soloist.new /data/local/opt/soloist.old /data/local/opt/soloist.failed /data/local/opt/soloist.lock /data/local/opt/soloist.S97soloist.prev /tmp/soloist-run /tmp/zhora-soloist-keep\n'
+                'echo "REMOVED=1"\n',
+                timeout=30.0,
+            )
+            soloist_removed = "REMOVED=1" in (rm_out or "")
+
         t.run("/etc/init.d/S98zhora-standalone restart </dev/null >/dev/null 2>&1", timeout=20.0)
         time.sleep(1.0)
         rc_run, _ = t.run("pidof zhora-standalone >/dev/null 2>&1", timeout=8.0)
-
-        # Ensure Soloist never stays pointed at the PC LAN proxy in standalone mode.
-        sa_vpn_on = bool((sa_cfg.get("vpn") or {}).get("enabled"))
-        if sa_vpn_on:
-            no_proxy = "localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12"
-            solo_script = (
-                'LIVE=/bkupgrade/data/local/opt/soloist\n'
-                '[ -x "$LIVE/bin/soloist" ] || LIVE=/data/local/opt/soloist\n'
-                'CONF="$LIVE/etc/soloist.conf"\n'
-                '[ -x "$LIVE/bin/soloist" ] || exit 0\n'
-                'NEED=0\n'
-                'for line in \'export HTTPS_PROXY="http://127.0.0.1:10808"\' '
-                '\'export ALL_PROXY="socks5h://127.0.0.1:10808"\' '
-                f'\'export NO_PROXY="{no_proxy}"\' '
-                '\'VOLUME_SYNC=0\' '
-                '\'SOLOIST_ARGS="-i 100"\'; do\n'
-                '  grep -qxF "$line" "$CONF" 2>/dev/null || NEED=1\n'
-                'done\n'
-                'ps w 2>/dev/null | grep -q \'[v]olume-sync.sh\' && NEED=1\n'
-                'PID=$(cat "$LIVE/data/soloist.pid" 2>/dev/null || true)\n'
-                'if [ "$NEED" = "0" ] && [ -n "$PID" ] && [ -r "/proc/$PID/environ" ]; then\n'
-                '  tr \'\\0\' \'\\n\' < "/proc/$PID/environ" 2>/dev/null | grep -qxF "HTTPS_PROXY=http://127.0.0.1:10808" || NEED=1\n'
-                'fi\n'
-                '[ "$NEED" = "0" ] && exit 0\n'
-                'mkdir -p "$LIVE/etc"\n'
-                'TMP="$CONF.tmp.$$"\n'
-                '{\n'
-                '  echo \'# Generated by Station Zhora\'\n'
-                '  echo \'export HTTP_PROXY="http://127.0.0.1:10808"\'\n'
-                '  echo \'export HTTPS_PROXY="http://127.0.0.1:10808"\'\n'
-                '  echo \'export ALL_PROXY="socks5h://127.0.0.1:10808"\'\n'
-                '  echo \'export http_proxy="http://127.0.0.1:10808"\'\n'
-                '  echo \'export https_proxy="http://127.0.0.1:10808"\'\n'
-                '  echo \'export all_proxy="socks5h://127.0.0.1:10808"\'\n'
-                f'  echo \'export NO_PROXY="{no_proxy}"\'\n'
-                f'  echo \'export no_proxy="{no_proxy}"\'\n'
-                '  if [ -f "$CONF" ]; then\n'
-                '    awk \'$0 == "# Generated by Station Zhora" { next } '
-                '$0 ~ /^[[:space:]]*(#[[:space:]]*)?(export[[:space:]]+)?(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy|VOLUME_SYNC|SOLOIST_ARGS)=/ { next } '
-                '{ print }\' "$CONF"\n'
-                '  fi\n'
-                '  echo \'VOLUME_SYNC=0\'\n'
-                '  echo \'SOLOIST_ARGS="-i 100"\'\n'
-                '} > "$TMP"\n'
-                'chmod 644 "$TMP" 2>/dev/null || true\n'
-                'mv -f "$TMP" "$CONF"\n'
-                '/etc/init.d/S97soloist restart </dev/null >/dev/null 2>&1 || true\n'
-                '(i=0; while [ $i -lt 10 ]; do sleep 1; '
-                '"$LIVE/lib/ld-linux-armhf.so.3" --library-path "$LIVE/lib" "$LIVE/bin/soloist" ctl volume 100 -D "$LIVE/data" >/dev/null 2>&1 && break; '
-                'i=$((i+1)); done) </dev/null >/dev/null 2>&1 &\n'
-            )
-        else:
-            solo_script = (
-                'LIVE=/bkupgrade/data/local/opt/soloist\n'
-                '[ -x "$LIVE/bin/soloist" ] || LIVE=/data/local/opt/soloist\n'
-                'CONF="$LIVE/etc/soloist.conf"\n'
-                '[ -x "$LIVE/bin/soloist" ] || exit 0\n'
-                'NEED=0\n'
-                'grep -qE \'^[[:space:]]*(export[[:space:]]+)?(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy)=\' "$CONF" 2>/dev/null && NEED=1\n'
-                'for line in \'VOLUME_SYNC=0\' \'SOLOIST_ARGS="-i 100"\'; do\n'
-                '  grep -qxF "$line" "$CONF" 2>/dev/null || NEED=1\n'
-                'done\n'
-                'ps w 2>/dev/null | grep -q \'[v]olume-sync.sh\' && NEED=1\n'
-                '[ "$NEED" = "0" ] && exit 0\n'
-                'mkdir -p "$LIVE/etc"\n'
-                'TMP="$CONF.tmp.$$"\n'
-                '{\n'
-                '  if [ -f "$CONF" ]; then\n'
-                '    awk \'$0 ~ /^[[:space:]]*(export[[:space:]]+)?(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy|VOLUME_SYNC|SOLOIST_ARGS)=/ { next } { print }\' "$CONF"\n'
-                '  fi\n'
-                '  echo \'VOLUME_SYNC=0\'\n'
-                '  echo \'SOLOIST_ARGS="-i 100"\'\n'
-                '} > "$TMP"\n'
-                'chmod 644 "$TMP" 2>/dev/null || true\n'
-                'mv -f "$TMP" "$CONF"\n'
-                '/etc/init.d/S97soloist restart </dev/null >/dev/null 2>&1 || true\n'
-                '(i=0; while [ $i -lt 10 ]; do sleep 1; '
-                '"$LIVE/lib/ld-linux-armhf.so.3" --library-path "$LIVE/lib" "$LIVE/bin/soloist" ctl volume 100 -D "$LIVE/data" >/dev/null 2>&1 && break; '
-                'i=$((i+1)); done) </dev/null >/dev/null 2>&1 &\n'
-            )
-        t.run(solo_script, timeout=20.0)
 
         modules: list[str] = []
         if (sa_cfg.get("calendar") or {}).get("enabled"):
@@ -4315,12 +4552,121 @@ def sync_standalone_config_to_station(
             "ip": target_ip,
             "modules": modules,
             "binary_updated": binary_updated,
-            "message": "Настройки загружены в колонку.",
+            "soloist_installed": soloist_installed,
+            "soloist_removed": soloist_removed,
+            "message": (
+                "Настройки и Spotify-плеер загружены в колонку. Выбери колонку один раз в приложении Spotify Connect."
+                if soloist_installed
+                else "Настройки загружены в колонку, плеер Spotify удалён."
+                if soloist_removed
+                else "Настройки загружены в колонку."
+            ),
         }
     except Exception as exc:
         return {
             "ok": False,
             "error": _redact(f"Не удалось загрузить настройки в колонку: {exc}", cfg=data, extra_secrets=extra_secrets),
+        }
+    finally:
+        if owns and t is not None:
+            t.close()
+
+
+def read_station_reminders(
+    ip: str = "",
+    cfg: dict | None = None,
+    transport: StationTransport | None = None,
+) -> dict[str, Any]:
+    """Read /data/opt/zhora-standalone/reminders.json from an autonomous station."""
+    data = json.loads(json.dumps(cfg if isinstance(cfg, dict) else ZC.load_config()))
+    st = data.setdefault("station", {})
+    target_ip = str(ip or st.get("ip") or "").strip()
+    if not target_ip:
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка пока не подключена. Укажи её в мастере настройки.",
+        }
+    ssh_port = int(st.get("ssh_port") or 2222)
+    owns = transport is None
+    if owns and not _tcp_open(target_ip, ssh_port, timeout=1.2):
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка сейчас не в сети — включи её в Wi-Fi, чтобы увидеть напоминания.",
+        }
+    t = transport
+    try:
+        if owns:
+            t = SshTransport(target_ip, cfg=data, port=ssh_port, timeout=6)
+        assert t is not None
+        rc, out = t.run(
+            "if [ -f /data/opt/zhora-standalone/reminders.json ]; then cat /data/opt/zhora-standalone/reminders.json; else echo '[]'; fi",
+            timeout=8.0,
+        )
+        if rc != 0:
+            return {
+                "ok": False,
+                "offline": True,
+                "error": "Не получилось прочитать напоминания с колонки. Проверь, что она включена.",
+            }
+        raw = (out or "").strip() or "[]"
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = []
+        if not isinstance(parsed, list):
+            parsed = []
+        return {"ok": True, "source": "station", "reminders": parsed}
+    except Exception:
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка сейчас не отвечает — попробуй обновить чуть позже.",
+        }
+    finally:
+        if owns and t is not None:
+            t.close()
+
+
+def write_station_reminders(
+    items: list[dict[str, Any]],
+    ip: str = "",
+    cfg: dict | None = None,
+    transport: StationTransport | None = None,
+) -> dict[str, Any]:
+    """Atomically write /data/opt/zhora-standalone/reminders.json to an autonomous station."""
+    data = json.loads(json.dumps(cfg if isinstance(cfg, dict) else ZC.load_config()))
+    st = data.setdefault("station", {})
+    target_ip = str(ip or st.get("ip") or "").strip()
+    if not target_ip:
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка пока не подключена. Укажи её в мастере настройки.",
+        }
+    ssh_port = int(st.get("ssh_port") or 2222)
+    owns = transport is None
+    if owns and not _tcp_open(target_ip, ssh_port, timeout=1.2):
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка сейчас не в сети — не получилось сохранить напоминание.",
+        }
+    t = transport
+    try:
+        if owns:
+            t = SshTransport(target_ip, cfg=data, port=ssh_port, timeout=6)
+        assert t is not None
+        payload = json.dumps(items, ensure_ascii=False, indent=2).encode("utf-8")
+        t.run("mkdir -p /data/opt/zhora-standalone && chmod 700 /data/opt/zhora-standalone", timeout=6.0)
+        t.push_bytes(payload, "/data/opt/zhora-standalone/reminders.json", mode="0600")
+        return {"ok": True, "source": "station"}
+    except Exception:
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка сейчас не отвечает — не получилось сохранить напоминание.",
         }
     finally:
         if owns and t is not None:

@@ -3326,6 +3326,103 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
         self.assertTrue(fbs[2].startswith("vmess://"))
         self.assertNotIn(best, fbs)
 
+    def test_sync_standalone_manages_soloist_lifecycle(self):
+        import json
+        from unittest import mock
+        import zhora_config as ZC
+        class _FakeTransport:
+            def __init__(self, probe_out: str):
+                self.probe_out = probe_out
+                self.cmds: list[str] = []
+                self.pushed: list[str] = []
+
+            def run(self, cmd: str, timeout: float = 10.0):
+                self.cmds.append(cmd)
+                if 'echo "LIVE=$LIVE"' in cmd:
+                    return 0, self.probe_out
+                if "uname -m" in cmd:
+                    return 0, "aarch64\n"
+                if "S98zhora-standalone" in cmd or "pidof zhora-standalone" in cmd:
+                    return 0, ""
+                return 0, ""
+
+            def push_bytes(self, data: bytes, remote_path: str, mode: int = 0o644):
+                self.pushed.append(remote_path)
+
+            def close(self):
+                pass
+
+        # 1. Spotify enabled, Soloist missing, no api.key -> friendly error
+        cfg_no_key = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+        cfg_no_key["station"]["ip"] = "192.0.2.10"
+        cfg_no_key["spotify"]["enabled"] = True
+        cfg_no_key["spotify"]["soloist_key"] = ""
+        tr1 = _FakeTransport("LIVE=/bkupgrade/data/local/opt/soloist\nINST=0\nKEY=0\n")
+        with mock.patch.object(ZPROV, "_locate_standalone_bin", return_value=None):
+            res1 = ZPROV.sync_standalone_config_to_station(ip="192.0.2.10", cfg=cfg_no_key, transport=tr1)
+        self.assertFalse(res1["ok"])
+        self.assertIn("Soloist", res1["error"])
+
+        # 2. Spotify enabled, Soloist missing, api.key provided -> installs Soloist BEFORE S98 restart
+        cfg_with_key = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+        cfg_with_key["station"]["ip"] = "192.0.2.10"
+        cfg_with_key["spotify"]["enabled"] = True
+        cfg_with_key["spotify"]["soloist_key"] = "solo-key-secret"
+        tr2 = _FakeTransport("LIVE=/bkupgrade/data/local/opt/soloist\nINST=0\nKEY=0\n")
+        events: list[str] = []
+
+        orig_run = tr2.run
+        def _tracked_run(cmd: str, timeout: float = 10.0):
+            if "S98zhora-standalone restart" in cmd:
+                events.append("restart_sa")
+            return orig_run(cmd, timeout=timeout)
+        tr2.run = _tracked_run
+
+        def _fake_install(t, live, key, conf_bytes, log_fn=None):
+            events.append("install_soloist")
+            self.assertEqual(key, "solo-key-secret")
+            self.assertEqual(live, "/bkupgrade/data/local/opt/soloist")
+
+        with mock.patch.object(ZPROV, "_locate_standalone_bin", return_value=None), \
+             mock.patch.object(ZPROV, "_install_soloist_via_transport", side_effect=_fake_install):
+            res2 = ZPROV.sync_standalone_config_to_station(ip="192.0.2.10", cfg=cfg_with_key, transport=tr2)
+        self.assertTrue(res2["ok"], res2)
+        self.assertTrue(res2["soloist_installed"])
+        self.assertEqual(events, ["install_soloist", "restart_sa"])
+
+        # 3. Spotify disabled -> uninstalls Soloist completely (stops S97soloist, remounts rootfs rw/ro, removes files)
+        cfg_off = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+        cfg_off["station"]["ip"] = "192.0.2.10"
+        cfg_off["spotify"]["enabled"] = False
+        tr3 = _FakeTransport("")
+        orig_run3 = tr3.run
+        def _uninstall_run(cmd: str, timeout: float = 10.0):
+            tr3.cmds.append(cmd)
+            if "NEED_RM=0" in cmd:
+                return 0, "REMOVED=1\n"
+            if "S98zhora-standalone" in cmd or "pidof zhora-standalone" in cmd:
+                return 0, ""
+            return orig_run3(cmd, timeout=timeout)
+        tr3.run = _uninstall_run
+        with mock.patch.object(ZPROV, "_locate_standalone_bin", return_value=None), \
+             mock.patch.object(ZPROV, "_install_soloist_via_transport") as mock_inst:
+            res3 = ZPROV.sync_standalone_config_to_station(ip="192.0.2.10", cfg=cfg_off, transport=tr3)
+        self.assertTrue(res3["ok"], res3)
+        self.assertFalse(res3["soloist_installed"])
+        self.assertTrue(res3["soloist_removed"])
+        mock_inst.assert_not_called()
+        rm_cmd = next(c for c in tr3.cmds if "NEED_RM=0" in c)
+        for token in (
+            "/etc/init.d/S97soloist stop",
+            "remount,rw /",
+            "rm -f /etc/init.d/S97soloist",
+            "remount,ro /",
+            "/bkupgrade/data/local/opt/soloist",
+            "/data/local/opt/soloist",
+            "/tmp/soloist-run",
+        ):
+            self.assertIn(token, rm_cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

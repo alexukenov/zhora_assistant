@@ -17,6 +17,7 @@ import (
 
 	"github.com/alexukenov/zhora_assistant/standalone/internal/config"
 	"github.com/alexukenov/zhora_assistant/standalone/internal/llm"
+	"github.com/alexukenov/zhora_assistant/standalone/internal/tools"
 	"github.com/alexukenov/zhora_assistant/standalone/internal/vpn"
 )
 
@@ -31,6 +32,7 @@ type Bot struct {
 	cfg    config.Config
 	vpnMgr *vpn.Manager
 	llmSrv *llm.Server
+	tools  *tools.Registry
 	chatID int64
 
 	offsetPath string
@@ -39,12 +41,13 @@ type Bot struct {
 	lastTurn   time.Time
 }
 
-func NewBot(cfg config.Config, vpnMgr *vpn.Manager, llmSrv *llm.Server) *Bot {
+func NewBot(cfg config.Config, vpnMgr *vpn.Manager, llmSrv *llm.Server, reg *tools.Registry) *Bot {
 	cid, _ := strconv.ParseInt(strings.TrimSpace(cfg.Telegram.ChatID), 10, 64)
 	return &Bot{
 		cfg:        cfg,
 		vpnMgr:     vpnMgr,
 		llmSrv:     llmSrv,
+		tools:      reg,
 		chatID:     cid,
 		offsetPath: filepath.Join(cfg.DataDir, ".tg_offset"),
 	}
@@ -270,7 +273,44 @@ func (b *Bot) Run(ctx context.Context) {
 	}
 }
 
+func (b *Bot) sendHTML(ctx context.Context, htmlText string) {
+	msg := strings.TrimSpace(htmlText)
+	if msg == "" {
+		return
+	}
+	_, _, err := b.apiCall(ctx, "sendMessage", map[string]any{
+		"chat_id":                  b.chatID,
+		"text":                     msg,
+		"parse_mode":               "HTML",
+		"disable_web_page_preview": true,
+	}, 12*time.Second)
+	if err != nil {
+		log.Printf("[tg-bot] sendMessage(HTML) failed: %s", b.cfg.RedactSecrets(err.Error()))
+	}
+}
+
+func isRemindersCommand(text string) bool {
+	cmd := strings.Fields(strings.ToLower(strings.TrimSpace(text)))
+	if len(cmd) == 0 {
+		return false
+	}
+	word := cmd[0]
+	if i := strings.IndexByte(word, '@'); i > 0 {
+		word = word[:i]
+	}
+	switch word {
+	case "/reminders", "/remind", "/напоминания":
+		return true
+	default:
+		return false
+	}
+}
+
 func (b *Bot) handleText(ctx context.Context, text string) {
+	if b.tools != nil && isRemindersCommand(text) {
+		b.sendHTML(ctx, b.tools.FormatRemindersForTelegram())
+		return
+	}
 	b.sendTyping(ctx)
 	hist := b.appendAndSnapshot(text)
 	reply, err := b.llmSrv.ReplyForTelegram(ctx, hist)

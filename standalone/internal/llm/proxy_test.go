@@ -876,3 +876,335 @@ func TestVoiceHedgedCompletionFailsOverFastFromHungPrimary(t *testing.T) {
 		t.Fatalf("expected fast failover (<2s), took %v", elapsed)
 	}
 }
+
+func TestUndeclaredSpotifyMixToolCallBlockedAndRecovered(t *testing.T) {
+	var round atomic.Int32
+	var round2Body []byte
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := round.Add(1)
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"id":   "hallucinated_mix",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "spotify_play_mix",
+								"arguments": `{"request":"спокойная музыка для отдыха"}`,
+							},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		buf := new(bytes.Buffer)
+		_, _ = buf.ReadFrom(r.Body)
+		round2Body = buf.Bytes()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": "Да, на Пхукете отлично, особенно когда рядом море.",
+				},
+			}},
+		})
+	}))
+	defer mockLLM.Close()
+
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	cfg.LLM.BaseURL = mockLLM.URL
+	cfg.LLM.APIKey = "test-key"
+	cfg.Spotify = config.SpotifyConfig{Enabled: true, ClientID: "id", ClientSecret: "sec"}
+
+	vpnMgr := vpn.NewManager()
+	reg := tools.NewRegistry(cfg, vpnMgr.HTTPClient, vpn.DirectHTTPClient)
+	reg.SetSoloistExec(func(ctx context.Context, args ...string) (string, error) {
+		return `{"status":"playing","is_active":true,"item":{"uri":"spotify:track:6Q0XxeglijhhQFhugdOhJb","decorations":{"identity":{"name":"Мой дом"},"playback":{"duration_ms":200000},"creators":[{"entity":{"decorations":{"identity":{"name":"Лирида"}}}}]}},"position":{"position_ms":45000}}`, nil
+	})
+	srv := NewServer(cfg, vpnMgr, reg, "test")
+
+	body, _ := json.Marshal(map[string]any{
+		"messages": []map[string]any{{"role": "user", "content": "Как прекрасно жить на пхукете"}},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if round.Load() != 2 {
+		t.Fatalf("expected 2 LLM rounds (block + text recovery), got %d", round.Load())
+	}
+	if strings.Contains(rec.Body.String(), "Подбираю музыку") {
+		t.Fatalf("hallucinated spotify_play_mix was executed: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "на Пхукете отлично") {
+		t.Fatalf("expected natural round-2 reply, got: %s", rec.Body.String())
+	}
+	var round2 map[string]any
+	if err := json.Unmarshal(round2Body, &round2); err != nil {
+		t.Fatalf("decode round2 payload: %v", err)
+	}
+	if _, hasTools := round2["tools"]; hasTools {
+		t.Fatalf("expected tools suppressed in round 2 after all tool calls blocked, got: %s", string(round2Body))
+	}
+	if !strings.Contains(string(round2Body), "инструмент недоступен") {
+		t.Fatalf("expected tool-unavailable message in round 2, got: %s", string(round2Body))
+	}
+}
+
+func TestSystemPromptHonestyForCalendarAndTrackerStates(t *testing.T) {
+	vpnMgr := vpn.NewManager()
+
+	// 1. Neither Calendar nor Tracker connected
+	cfgNone := config.Default()
+	cfgNone.DataDir = t.TempDir()
+	srvNone := NewServer(cfgNone, vpnMgr, tools.NewRegistry(cfgNone, vpn.DirectHTTPClient, vpn.DirectHTTPClient), "test")
+	pNone := srvNone.buildSystemPromptForTools(false, nil, "")
+	if !strings.Contains(pNone, "Календарь и Яндекс Трекер сейчас НЕ подключены") {
+		t.Fatalf("expected honest disconnected message, got:\n%s", pNone)
+	}
+	if strings.Contains(pNone, "send_workday_plan") {
+		t.Fatalf("did not expect send_workday_plan when Tracker disabled, got:\n%s", pNone)
+	}
+	if !strings.Contains(pNone, "Никогда не утверждай, что ты выполнил действие") {
+		t.Fatalf("expected action honesty rule, got:\n%s", pNone)
+	}
+
+	// 2. Calendar enabled, Tracker disabled
+	cfgCal := config.Default()
+	cfgCal.DataDir = t.TempDir()
+	cfgCal.Calendar = config.CalendarConfig{Enabled: true, ICSURL: "https://example.com/cal.ics"}
+	srvCal := NewServer(cfgCal, vpnMgr, tools.NewRegistry(cfgCal, vpn.DirectHTTPClient, vpn.DirectHTTPClient), "test")
+	pCal := srvCal.buildSystemPromptForTools(false, nil, "")
+	if !strings.Contains(pCal, "calendar_schedule") {
+		t.Fatalf("expected calendar_schedule guidance when Calendar enabled, got:\n%s", pCal)
+	}
+	if strings.Contains(pCal, "send_workday_plan") {
+		t.Fatalf("did not expect send_workday_plan when only Calendar enabled, got:\n%s", pCal)
+	}
+
+	// 3. Tracker enabled
+	cfgTr := config.Default()
+	cfgTr.DataDir = t.TempDir()
+	cfgTr.Tracker = config.TrackerConfig{Enabled: true, OAuthToken: "tok", OrgID: "1"}
+	srvTr := NewServer(cfgTr, vpnMgr, tools.NewRegistry(cfgTr, vpn.DirectHTTPClient, vpn.DirectHTTPClient), "test")
+	pTr := srvTr.buildSystemPromptForTools(false, nil, "")
+	if !strings.Contains(pTr, "send_workday_plan") {
+		t.Fatalf("expected send_workday_plan guidance when Tracker enabled, got:\n%s", pTr)
+	}
+}
+
+func TestSelectVoiceToolQueryDoesNotLeakAssistantMusicChatter(t *testing.T) {
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	cfg.Spotify = config.SpotifyConfig{Enabled: true, ClientID: "id", ClientSecret: "sec"}
+	reg := tools.NewRegistry(cfg, vpn.DirectHTTPClient, vpn.DirectHTTPClient)
+
+	hasTool := func(defs []tools.ToolDef, name string) bool {
+		for _, d := range defs {
+			if d.Function.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Case 1: assistant hallucinated music/telegram chatter, user complains
+	msgs1 := []chatReqMessage{
+		{Role: "user", Content: "А что завтра делать буду"},
+		{Role: "assistant", Content: "Олеся, я отправил вам список дел на завтра в Telegram. Музыку для отдыха уже подбираю, сейчас включу."},
+		{Role: "user", Content: "Ты не можешь отправить список дел потому что не подключила ни х** просто"},
+	}
+	q1 := selectVoiceToolQuery(msgs1, 15*time.Second)
+	if hasTool(reg.SelectForQuery(q1), "spotify_play_mix") {
+		t.Fatalf("assistant chatter leaked spotify_play_mix into query=%q", q1)
+	}
+
+	// Case 2: assistant offered relaxing music, user accepts with short "Давай"
+	msgs2 := []chatReqMessage{
+		{Role: "user", Content: "Мне грустно"},
+		{Role: "assistant", Content: "Если захотите отвлечься или послушать что-то спокойное, просто дайте знать."},
+		{Role: "user", Content: "Давай"},
+	}
+	q2 := selectVoiceToolQuery(msgs2, 15*time.Second)
+	if !hasTool(reg.SelectForQuery(q2), "spotify_play_mix") {
+		t.Fatalf("expected spotify_play_mix for affirmative follow-up to offer, query=%q", q2)
+	}
+
+	// Case 3: assistant said boilerplate "Подбираю музыку.", user asks about weather
+	msgs3 := []chatReqMessage{
+		{Role: "user", Content: "Включи спокойную музыку"},
+		{Role: "assistant", Content: "Подбираю музыку."},
+		{Role: "user", Content: "Какая погода у меня на завтра"},
+	}
+	q3 := selectVoiceToolQuery(msgs3, 15*time.Second)
+	defs3 := reg.SelectForQuery(q3)
+	if !hasTool(defs3, "get_weather") {
+		t.Fatalf("expected get_weather, query=%q", q3)
+	}
+	if hasTool(defs3, "spotify_play_mix") {
+		t.Fatalf("did not expect spotify_play_mix leaked from boilerplate, query=%q", q3)
+	}
+}
+
+func TestFinishedMixStatusNotLeakedToUnrelatedTurn(t *testing.T) {
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	cfg.Spotify = config.SpotifyConfig{Enabled: true, ClientID: "id", ClientSecret: "sec"}
+
+	vpnMgr := vpn.NewManager()
+	reg := tools.NewRegistry(cfg, vpnMgr.HTTPClient, vpn.DirectHTTPClient)
+	reg.SetSoloistExec(func(ctx context.Context, args ...string) (string, error) {
+		return `{"status":"playing","is_active":true}`, nil
+	})
+
+	gate := make(chan struct{})
+	reg.SetCurator(func(ctx context.Context, sys, usr string) (string, error) {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		return `{"tracks":[]}`, nil
+	})
+
+	srv := NewServer(cfg, vpnMgr, reg, "test")
+	ok, _, _ := reg.StartSpotifyMixAsync(context.Background(), tools.MixIntent{Request: "спокойная музыка для отдыха"})
+	if !ok {
+		t.Fatal("expected StartSpotifyMixAsync to start")
+	}
+
+	ctrlOnly := []tools.ToolDef{{Type: "function", Function: tools.ToolFunction{Name: "spotify_control"}}}
+
+	// While running: urgent cancel hint MUST be present even when only spotify_control is passed.
+	pRunning := srv.buildSystemPromptForTools(false, ctrlOnly, "")
+	if !strings.Contains(pRunning, "АКТИВНАЯ ФОНОВАЯ ЗАДАЧА") {
+		t.Fatalf("expected running job cancel hint in prompt, got:\n%s", pRunning)
+	}
+
+	// Finish the job so it is no longer running.
+	close(gate)
+	deadline := time.Now().Add(3 * time.Second)
+	for reg.HasRunningMusicJob() && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if reg.HasRunningMusicJob() {
+		t.Fatal("expected mix job to finish")
+	}
+
+	// Once finished: past mix request must NOT leak into unrelated spotify_control-only prompt.
+	pDone := srv.buildSystemPromptForTools(false, ctrlOnly, "")
+	if strings.Contains(pDone, "спокойная музыка для отдыха") {
+		t.Fatalf("did not expect finished mix query leaked into unrelated prompt, got:\n%s", pDone)
+	}
+	if !strings.Contains(pDone, "В этом ходе доступно ТОЛЬКО управление уже играющим треком") {
+		t.Fatalf("expected control-only music guidance, got:\n%s", pDone)
+	}
+}
+
+func TestSystemPromptMasculineBeaverPersona(t *testing.T) {
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	cfg.Assistant.Name = "Жора"
+	cfg.Assistant.UserName = "Олеся"
+
+	vpnMgr := vpn.NewManager()
+	srv := NewServer(cfg, vpnMgr, tools.NewRegistry(cfg, vpn.DirectHTTPClient, vpn.DirectHTTPClient), "test")
+
+	p := srv.buildSystemPromptForTools(false, nil, "")
+	for _, want := range []string{
+		"бобрик",
+		"добродушный",
+		"заботливый",
+		"строго в мужском роде",
+		"никогда не используй о себе женский род",
+	} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("system prompt missing %q:\n%s", want, p)
+		}
+	}
+	if strings.Contains(p, "Не называй себя «Жора»") {
+		t.Fatalf("system prompt should not forbid saying own name Жора:\n%s", p)
+	}
+}
+
+func TestRemindersSelectPromptAndSpokenFastPath(t *testing.T) {
+	var hits atomic.Int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{"role": "assistant", "content": "LLM"},
+			}},
+		})
+	}))
+	defer mockLLM.Close()
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer wsSrv.Close()
+
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	cfg.LLM.BaseURL = mockLLM.URL
+	cfg.LLM.APIKey = "k"
+	cfg.YandexMusic = config.YandexMusicConfig{OAuthToken: "tok"}
+
+	vpnMgr := vpn.NewManager()
+	reg := tools.NewRegistry(cfg, vpnMgr.HTTPClient, vpn.DirectHTTPClient)
+	srv := NewServer(cfg, vpnMgr, reg, "test")
+
+	hasTool := func(defs []tools.ToolDef, name string) bool {
+		for _, d := range defs {
+			if d.Function.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Real phrase from logs ("сохрани ... завтра в 4 часа дня ... каток") MUST include reminders_manage
+	if !hasTool(reg.SelectForQuery("Ладно сохрани что мне завтра в 4 часа дня надо ехать на каток"), "reminders_manage") {
+		t.Fatal("expected reminders_manage for 'сохрани ... завтра ...'")
+	}
+
+	// Prompt contains strict anti-hallucination & missing-time clarification rule when reminders_manage selected
+	remTools := []tools.ToolDef{{Type: "function", Function: tools.ToolFunction{Name: "reminders_manage"}}}
+	p := srv.buildSystemPromptForTools(false, remTools, "")
+	for _, want := range []string{
+		"reminders_manage",
+		"НИКОГДА не говори «я записал / напомню / перенёс / удалил»",
+		"коротко уточни день и время",
+		"за 30 мин",
+	} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("reminders prompt missing %q:\n%s", want, p)
+		}
+	}
+
+	// SpeakReminderOnStation registers pending fast-path even if Glagol mock returns non-WS;
+	// ConsumePendingSpokenReminder intercepts the echoed prompt in 0 LLM rounds.
+	_ = reg.SpeakReminderOnStation(context.Background(), "Олеся, напоминаю: ехать на каток.")
+	body, _ := json.Marshal(map[string]any{
+		"messages": []map[string]any{{"role": "user", "content": "Повтори за мной: Олеся, напоминаю: ехать на каток."}},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 LLM calls for pending spoken reminder fast-path, got %d", hits.Load())
+	}
+	if !strings.Contains(rec.Body.String(), "Олеся, напоминаю: ехать на каток.") {
+		t.Fatalf("unexpected spoken reminder reply: %s", rec.Body.String())
+	}
+}

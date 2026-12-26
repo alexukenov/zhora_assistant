@@ -198,3 +198,57 @@ func TestSelectForQueryIncludesCalendarForDaily(t *testing.T) {
 		t.Fatalf("expected no enabled integrations, got %+v", regOff.EnabledIntegrations())
 	}
 }
+
+func TestSelectForQueryMusicContextAndSchedulePhrasing(t *testing.T) {
+	hasTool := func(defs []ToolDef, name string) bool {
+		for _, d := range defs {
+			if d.Function.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	cfg := config.Default()
+	cfg.Spotify = config.SpotifyConfig{Enabled: true, ClientID: "id", ClientSecret: "sec"}
+	reg := NewRegistry(cfg, func(time.Duration) *http.Client { return http.DefaultClient }, func(time.Duration) *http.Client { return http.DefaultClient })
+
+	// Ambiguous conversational "дальше" must not pull in music tools
+	if defs := reg.SelectForQuery("Ладно ты меня успокоила, я пошла дальше плакать"); hasTool(defs, "spotify_play_mix") || hasTool(defs, "spotify_control") {
+		t.Fatalf("did not expect music tools for conversational 'дальше', got %+v", defs)
+	}
+
+	// Generic "что делать" must return 0 tools even with music enabled
+	if defs := reg.SelectForQuery("У меня месячные начались что делать"); len(defs) != 0 {
+		t.Fatalf("expected 0 tools for generic 'что делать', got %+v", defs)
+	}
+
+	// Explicit personal schedule phrasing includes notes & reminders, not spotify_play_mix
+	defsSched := reg.SelectForQuery("А что завтра делать буду")
+	if !hasTool(defsSched, "notes_manage") || !hasTool(defsSched, "reminders_manage") {
+		t.Fatalf("expected notes_manage and reminders_manage for schedule ask, got %+v", defsSched)
+	}
+	if hasTool(defsSched, "spotify_play_mix") {
+		t.Fatalf("did not expect spotify_play_mix for schedule ask, got %+v", defsSched)
+	}
+
+	// Same with Calendar enabled -> includes calendar_schedule too
+	cfgCal := cfg
+	cfgCal.Calendar = config.CalendarConfig{Enabled: true, ICSURL: "https://example.com/cal.ics"}
+	regCal := NewRegistry(cfgCal, func(time.Duration) *http.Client { return http.DefaultClient }, func(time.Duration) *http.Client { return http.DefaultClient })
+	defsCal := regCal.SelectForQuery("А что завтра делать буду")
+	if !hasTool(defsCal, "calendar_schedule") || !hasTool(defsCal, "notes_manage") || !hasTool(defsCal, "reminders_manage") {
+		t.Fatalf("expected calendar_schedule, notes_manage, reminders_manage, got %+v", defsCal)
+	}
+
+	// Pure playback controls only pull in spotify_control, not spotify_play_mix
+	for _, q := range []string{"пауза", "следующий"} {
+		defs := reg.SelectForQuery(q)
+		if !hasTool(defs, "spotify_control") {
+			t.Fatalf("expected spotify_control for %q, got %+v", q, defs)
+		}
+		if hasTool(defs, "spotify_play_mix") {
+			t.Fatalf("did not expect spotify_play_mix for %q, got %+v", q, defs)
+		}
+	}
+}

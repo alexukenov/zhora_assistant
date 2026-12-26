@@ -30,6 +30,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zoneinfo
 
 BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
@@ -1577,6 +1578,14 @@ def make_handler(manager: ServiceManager, control_token: str):
             pass
 
         def _send(self, status: int, payload: dict):
+            if not getattr(self, "_body_consumed", False):
+                self._body_consumed = True
+                try:
+                    rem = int(self.headers.get("Content-Length", "0") or "0")
+                    if 0 < rem <= 1024 * 1024:
+                        self.rfile.read(rem)
+                except Exception:
+                    pass
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1591,6 +1600,7 @@ def make_handler(manager: ServiceManager, control_token: str):
             return self.headers.get("X-Zhora-Token", "") == control_token
 
         def _read_json(self) -> dict:
+            self._body_consumed = True
             length = int(self.headers.get("Content-Length", "0") or "0")
             if length <= 0:
                 return {}
@@ -1851,6 +1861,134 @@ def make_handler(manager: ServiceManager, control_token: str):
                     self._send(200, ZPROV.sync_standalone_config_to_station(ip=ip, cfg=cfg))
                     return
 
+                if path == "/api/reminders":
+                    cfg = ZC.load_config()
+                    rem_cfg = cfg.get("reminders") or {}
+                    def_lead = int(rem_cfg.get("default_lead_minutes", 30)) if rem_cfg.get("default_lead_minutes") is not None else 30
+                    tz_name = str((cfg.get("assistant") or {}).get("timezone") or "Europe/Moscow").strip()
+                    if method == "GET":
+                        loaded = _reminders_load(cfg)
+                        if not loaded.get("ok"):
+                            self._send(200, loaded)
+                            return
+                        self._send(200, {
+                            "ok": True,
+                            "source": loaded.get("source", "local"),
+                            "default_lead_minutes": def_lead,
+                            "reminders": _format_active_reminders(loaded.get("reminders") or [], tz_name),
+                        })
+                        return
+
+                    if method == "POST":
+                        body = self._read_json()
+                        text = str(body.get("text") or "").strip()
+                        raw_at = str(body.get("event_at") or body.get("at") or "").strip()
+                        if not text:
+                            self._send(400, {"ok": False, "error": "Напиши текст напоминания."})
+                            return
+                        if not raw_at:
+                            self._send(400, {"ok": False, "error": "Выбери дату и время."})
+                            return
+                        lead_raw = body.get("lead_minutes")
+                        lead_val = def_lead if lead_raw is None or lead_raw == "" else max(0, int(lead_raw))
+                        times = _compute_reminder_times(raw_at, lead_val, tz_name)
+                        if not times.get("ok"):
+                            self._send(400, times)
+                            return
+                        loaded = _reminders_load(cfg)
+                        if not loaded.get("ok"):
+                            self._send(200, loaded)
+                            return
+                        items = list(loaded.get("reminders") or [])
+                        now_utc = datetime.datetime.now(datetime.timezone.utc)
+                        items.append({
+                            "id": str(time.time_ns()),
+                            "text": text,
+                            "event_at": times["event_at"],
+                            "remind_at": times["remind_at"],
+                            "lead_minutes": times["lead_minutes"],
+                            "fired": False,
+                            "created_at": now_utc.isoformat().replace("+00:00", "Z"),
+                        })
+                        saved = _reminders_save(cfg, items)
+                        if not saved.get("ok"):
+                            self._send(200, saved)
+                            return
+                        self._send(200, {
+                            "ok": True,
+                            "source": saved.get("source", "local"),
+                            "default_lead_minutes": def_lead,
+                            "reminders": _format_active_reminders(items, tz_name),
+                        })
+                        return
+
+                    if method == "PUT":
+                        body = self._read_json()
+                        rid = str(body.get("id") or "").strip()
+                        if not rid:
+                            self._send(400, {"ok": False, "error": "Не указан ID напоминания."})
+                            return
+                        loaded = _reminders_load(cfg)
+                        if not loaded.get("ok"):
+                            self._send(200, loaded)
+                            return
+                        items = list(loaded.get("reminders") or [])
+                        idx = next((i for i, it in enumerate(items) if str(it.get("id") or "") == rid), -1)
+                        if idx < 0:
+                            self._send(404, {"ok": False, "error": "Напоминание не найдено."})
+                            return
+                        it = dict(items[idx])
+                        if "text" in body and str(body.get("text") or "").strip():
+                            it["text"] = str(body.get("text")).strip()
+                        if "event_at" in body or "at" in body or "lead_minutes" in body:
+                            raw_at = str(body.get("event_at") or body.get("at") or it.get("event_at") or it.get("remind_at") or "").strip()
+                            lead_raw = body.get("lead_minutes")
+                            lead_val = int(it.get("lead_minutes") or 0) if lead_raw is None or lead_raw == "" else max(0, int(lead_raw))
+                            times = _compute_reminder_times(raw_at, lead_val, tz_name)
+                            if not times.get("ok"):
+                                self._send(400, times)
+                                return
+                            it["event_at"] = times["event_at"]
+                            it["remind_at"] = times["remind_at"]
+                            it["lead_minutes"] = times["lead_minutes"]
+                            it["fired"] = False
+                            it.pop("fired_at", None)
+                        items[idx] = it
+                        saved = _reminders_save(cfg, items)
+                        if not saved.get("ok"):
+                            self._send(200, saved)
+                            return
+                        self._send(200, {
+                            "ok": True,
+                            "source": saved.get("source", "local"),
+                            "default_lead_minutes": def_lead,
+                            "reminders": _format_active_reminders(items, tz_name),
+                        })
+                        return
+
+                    if method == "DELETE":
+                        body = self._read_json()
+                        rid = str(body.get("id") or "").strip()
+                        if not rid:
+                            self._send(400, {"ok": False, "error": "Не указан ID напоминания."})
+                            return
+                        loaded = _reminders_load(cfg)
+                        if not loaded.get("ok"):
+                            self._send(200, loaded)
+                            return
+                        items = [it for it in (loaded.get("reminders") or []) if str(it.get("id") or "") != rid]
+                        saved = _reminders_save(cfg, items)
+                        if not saved.get("ok"):
+                            self._send(200, saved)
+                            return
+                        self._send(200, {
+                            "ok": True,
+                            "source": saved.get("source", "local"),
+                            "default_lead_minutes": def_lead,
+                            "reminders": _format_active_reminders(items, tz_name),
+                        })
+                        return
+
                 if path == "/api/spotify/check-station" and method == "POST":
                     res = JT.check_station_spotify_auth(timeout=5.0, auto_repair_proxy=True)
                     self._send(200, {"ok": True, **res})
@@ -1883,7 +2021,7 @@ def make_handler(manager: ServiceManager, control_token: str):
                     return
 
                 if path == "/api/yandex-music/disconnect" and method == "POST":
-                    ZC.update_config({
+                    saved = ZC.update_config({
                         "yandex_music": {
                             "enabled": False,
                             "oauth_token": "",
@@ -1894,7 +2032,7 @@ def make_handler(manager: ServiceManager, control_token: str):
                             "device_platform": "",
                         }
                     })
-                    self._send(200, {"ok": True})
+                    self._send(200, {"ok": True, "config": saved})
                     return
 
                 if path == "/api/provision/inspect" and method == "POST":
@@ -2154,10 +2292,110 @@ def make_handler(manager: ServiceManager, control_token: str):
         def do_POST(self):
             self._route("POST")
 
+        def do_PUT(self):
+            self._route("PUT")
+
         def do_DELETE(self):
             self._route("DELETE")
 
     return ControlHandler
+
+
+def _reminder_tz(tz_name: str) -> datetime.tzinfo:
+    try:
+        return zoneinfo.ZoneInfo(str(tz_name or "Europe/Moscow").strip())
+    except Exception:
+        return datetime.timezone.utc
+
+
+def _parse_reminder_dt(raw: str, tz: datetime.tzinfo) -> datetime.datetime | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=tz)
+        return dt.astimezone(tz)
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.datetime.strptime(s, fmt).replace(tzinfo=tz)
+        except ValueError:
+            pass
+    return None
+
+
+def _compute_reminder_times(raw_at: str, lead_minutes: int, tz_name: str) -> dict[str, Any]:
+    tz = _reminder_tz(tz_name)
+    now = datetime.datetime.now(tz)
+    ev = _parse_reminder_dt(raw_at, tz)
+    if ev is None:
+        return {"ok": False, "error": "Не получилось распознать дату и время."}
+    if ev <= now - datetime.timedelta(seconds=30):
+        return {"ok": False, "error": "Это время уже прошло. Выбери будущую дату."}
+    lead = max(0, int(lead_minutes or 0))
+    rem = ev - datetime.timedelta(minutes=lead)
+    if lead > 0 and rem <= now:
+        rem = min(now + datetime.timedelta(minutes=1), ev)
+        lead = max(0, round((ev - rem).total_seconds() / 60))
+    return {
+        "ok": True,
+        "event_at": ev.astimezone(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "remind_at": rem.astimezone(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "lead_minutes": lead,
+    }
+
+
+def _format_active_reminders(items: list[dict[str, Any]], tz_name: str) -> list[dict[str, Any]]:
+    tz = _reminder_tz(tz_name)
+    out = []
+    for it in items:
+        if not isinstance(it, dict) or it.get("fired"):
+            continue
+        row = dict(it)
+        ev_dt = _parse_reminder_dt(str(it.get("event_at") or ""), tz)
+        rem_dt = _parse_reminder_dt(str(it.get("remind_at") or ""), tz)
+        if ev_dt is not None:
+            row["event_at_input"] = ev_dt.strftime("%Y-%m-%dT%H:%M")
+        elif rem_dt is not None:
+            row["event_at_input"] = rem_dt.strftime("%Y-%m-%dT%H:%M")
+        out.append(row)
+    out.sort(key=lambda r: str(r.get("remind_at") or ""))
+    return out
+
+
+def _local_reminders_path() -> Path:
+    return ZC.APP_DIR / "reminders.json"
+
+
+def _reminders_load(cfg: dict[str, Any]) -> dict[str, Any]:
+    st = cfg.get("station") or {}
+    if str(st.get("mode") or "").strip().lower() == "standalone":
+        return ZPROV.read_station_reminders(ip=str(st.get("ip") or ""), cfg=cfg)
+    path = _local_reminders_path()
+    if not path.exists():
+        return {"ok": True, "source": "local", "reminders": []}
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return {"ok": True, "source": "local", "reminders": parsed if isinstance(parsed, list) else []}
+    except Exception:
+        return {"ok": True, "source": "local", "reminders": []}
+
+
+def _reminders_save(cfg: dict[str, Any], items: list[dict[str, Any]]) -> dict[str, Any]:
+    st = cfg.get("station") or {}
+    if str(st.get("mode") or "").strip().lower() == "standalone":
+        return ZPROV.write_station_reminders(items, ip=str(st.get("ip") or ""), cfg=cfg)
+    path = _local_reminders_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    return {"ok": True, "source": "local"}
 
 
 ROOT_STAND = ZPROV.RootStandController()
