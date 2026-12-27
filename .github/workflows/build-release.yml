@@ -174,11 +174,7 @@ jobs:
           cache: pip
 
       - name: Apply resolved version & version_code
-        run: |
-          python packaging/bump_version.py \
-            --version "${{ needs.build-go-standalone.outputs.version }}" \
-            --code "${{ needs.build-go-standalone.outputs.version_code }}" \
-            --channel "${{ needs.build-go-standalone.outputs.channel }}"
+        run: python packaging/bump_version.py --version "${{ needs.build-go-standalone.outputs.version }}" --code "${{ needs.build-go-standalone.outputs.version_code }}" --channel "${{ needs.build-go-standalone.outputs.channel }}"
 
       - name: Install Python dependencies
         run: |
@@ -347,11 +343,7 @@ jobs:
           python-version: "3.12"
 
       - name: Apply resolved version & version_code
-        run: |
-          python packaging/bump_version.py \
-            --version "${{ needs.build-go-standalone.outputs.version }}" \
-            --code "${{ needs.build-go-standalone.outputs.version_code }}" \
-            --channel "${{ needs.build-go-standalone.outputs.channel }}"
+        run: python packaging/bump_version.py --version "${{ needs.build-go-standalone.outputs.version }}" --code "${{ needs.build-go-standalone.outputs.version_code }}" --channel "${{ needs.build-go-standalone.outputs.channel }}"
 
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
