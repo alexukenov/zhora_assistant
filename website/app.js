@@ -260,24 +260,19 @@
       if (strip) strip.insertAdjacentElement("afterend", notesWrap);
     }
 
-    const heroActions = document.querySelector(".hero-actions");
-    if (heroActions && !heroActions.querySelector(".btn-beta-jump")) {
-      const jump = document.createElement("a");
-      jump.className = "btn btn-primary btn-beta-jump";
-      jump.href = "#act-release";
-      jump.textContent = isBeta ? "Скачать бету" : "Скачать";
-      const prevPrimary = heroActions.querySelector(".btn-primary");
-      if (prevPrimary) {
-        prevPrimary.classList.remove("btn-primary");
-        prevPrimary.classList.add("btn-glass");
-      }
-      heroActions.prepend(jump);
-    }
-
-    if (betaKey && window.location.hash !== "#faq") {
-      const sec = document.getElementById("act-release");
-      if (sec) {
-        window.setTimeout(() => sec.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "start" }), 350);
+    const heroPrimary = document.querySelector("#act-hero .story-actions .btn-primary");
+    if (heroPrimary) {
+      heroPrimary.textContent = "Скачать";
+      heroPrimary.setAttribute("href", "#act-release");
+      heroPrimary.removeAttribute("target");
+      heroPrimary.removeAttribute("rel");
+      heroPrimary.removeAttribute("data-tg-link");
+      if (!heroPrimary.dataset.dlBound) {
+        heroPrimary.dataset.dlBound = "1";
+        heroPrimary.addEventListener("click", (e) => {
+          e.preventDefault();
+          document.getElementById("act-release")?.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "start" });
+        });
       }
     }
   }
