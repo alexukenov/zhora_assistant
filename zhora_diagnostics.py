@@ -178,6 +178,7 @@ class RotatingJsonlLogger:
     def append(self, category: str, level: str, message: str, meta: dict | None = None, cfg: dict | None = None) -> None:
         entry: dict[str, Any] = {
             "ts": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+            "v": ZC.APP_VERSION_LABEL,
             "category": str(category or "system")[:32],
             "level": str(level or "info")[:12],
             "msg": sanitize_text(message, cfg=cfg, max_len=500),
@@ -426,7 +427,9 @@ def build_diagnostic_bundle(
     provision_status: dict | None = None,
     inspect_info: dict | None = None,
     recent_logs: list[dict] | None = None,
-    app_version: str = "1.0.0",
+    app_version: str | None = None,
+    app_version_code: int | None = None,
+    app_channel: str | None = None,
     include_station_diag: bool = True,
     include_conversations: bool = False,
 ) -> dict[str, Any]:
@@ -515,13 +518,23 @@ def build_diagnostic_bundle(
         conversations.extend(_read_local_dialogs(data_dir / "logs" / "dialogs.jsonl", 20, cfg=cfg))
         conversations = conversations[-25:]
 
+    ver = str(app_version if app_version is not None else ZC.APP_VERSION).strip() or ZC.APP_VERSION
+    try:
+        code = int(app_version_code if app_version_code is not None else ZC.APP_VERSION_CODE)
+    except (TypeError, ValueError):
+        code = ZC.APP_VERSION_CODE
+    ch = str(app_channel if app_channel is not None else ZC.APP_CHANNEL).strip().lower() or ZC.APP_CHANNEL
+
     bundle: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "created_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
         "trigger": str(trigger or "manual")[:32],
         "includes_conversations": bool(include_conversations),
         "app": {
-            "version": str(app_version or "1.0.0"),
+            "version": ver,
+            "version_code": code,
+            "version_label": f"{ver}+{code}" if code > 0 else ver,
+            "channel": ch,
             "os": _platform.system().lower(),
             "os_release": _platform.release(),
             "arch": _platform.machine().lower(),

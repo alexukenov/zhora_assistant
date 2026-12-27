@@ -6,6 +6,7 @@ from PyInstaller.utils.hooks import collect_data_files
 ROOT = Path(SPECPATH).resolve().parent
 
 datas = [
+    (str(ROOT / "version.json"), "."),
     (str(ROOT / "gemini-proxy.py"), "."),
     (str(ROOT / "lan-vpn-proxy.py"), "."),
     (str(ROOT / "quasar-bridge-config.example.json"), "."),

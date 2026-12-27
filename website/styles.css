@@ -731,7 +731,76 @@ html.no-webgl .no-webgl-backdrop { display: block; }
   background: rgba(246, 240, 232, 0.08);
   color: var(--text-secondary);
 }
+.platform-badge.is-live {
+  background: rgba(235, 149, 62, 0.16);
+  color: #f4be7d;
+}
 .platform-meta { font-size: 13.5px; color: var(--text-secondary); }
+.platform-item.is-available {
+  border-color: rgba(235, 149, 62, 0.28);
+}
+.platform-item.is-recommended {
+  border-color: rgba(235, 149, 62, 0.62);
+  box-shadow: 0 0 28px rgba(235, 149, 62, 0.12);
+}
+.platform-dl-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+.platform-dl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 13px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+  border: 1px solid rgba(255, 240, 222, 0.16);
+  background: rgba(255, 240, 222, 0.06);
+  color: var(--text-primary);
+  transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+.platform-dl-btn:hover {
+  transform: translateY(-1px);
+  border-color: rgba(235, 149, 62, 0.5);
+  background: rgba(235, 149, 62, 0.12);
+}
+.platform-dl-btn.is-primary {
+  background: #eb953e;
+  border-color: #eb953e;
+  color: #16100a;
+}
+.platform-dl-btn.is-primary:hover {
+  background: #f2a250;
+  border-color: #f2a250;
+}
+.release-beta-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  margin-bottom: 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(235, 149, 62, 0.35);
+  background: rgba(235, 149, 62, 0.12);
+  color: #f4be7d;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+.release-notes-list {
+  margin: 18px 0 0;
+  padding: 0 0 0 18px;
+  max-width: 56ch;
+  text-align: left;
+  color: var(--text-secondary);
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+.release-notes-list li + li { margin-top: 4px; }
 
 /* FAQ Accordion */
 .faq-block {

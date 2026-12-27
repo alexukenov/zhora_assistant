@@ -11,6 +11,7 @@ Options -Indexes
   RewriteRule ^report/?$ report.php [L,QSA]
   RewriteRule ^export/?$ export.php [L,QSA]
   RewriteRule ^donate/?$ donate.php [L,QSA]
+  RewriteRule ^release/?$ release.php [L,QSA]
 </IfModule>
 
 <IfModule mod_headers.c>

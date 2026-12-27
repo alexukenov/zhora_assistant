@@ -3174,6 +3174,35 @@
       closeMenu();
       openDonateDialog("ru");
     });
+    $("#menuCheckUpdates")?.addEventListener("click", () => {
+      closeMenu();
+      checkForUpdates({ silent: false, force: true });
+    });
+    $("#btnTopUpdate")?.addEventListener("click", () => {
+      if (latestUpdateInfo?.update_available) {
+        openUpdateDialog(latestUpdateInfo);
+      } else {
+        checkForUpdates({ silent: false, force: true });
+      }
+    });
+
+    const updateDlg = $("#updateDialog");
+    installDialogLightDismiss(updateDlg);
+    $("#btnCloseUpdate")?.addEventListener("click", () => closeTopLayer(updateDlg));
+    $("#btnStartUpdateDownload")?.addEventListener("click", () => startUpdateDownload());
+    $("#btnOpenInstaller")?.addEventListener("click", async () => {
+      if (!updateDownloadedPath) return;
+      const res = await window.zhoraDesktop?.openDownloadedInstaller?.(updateDownloadedPath);
+      if (res && !res.ok) toast(res.error || "Не удалось открыть установщик.", "error");
+    });
+    $("#btnShowInstallerFolder")?.addEventListener("click", async () => {
+      if (!updateDownloadedPath) return;
+      await window.zhoraDesktop?.showInFolder?.(updateDownloadedPath);
+    });
+    $("#btnOpenUpdateBrowser")?.addEventListener("click", () => {
+      const url = latestUpdateInfo?.download?.url || "";
+      if (url) openExternal(url);
+    });
 
     // Donate Modal
     const donateDlg = $("#donateDialog");
@@ -3244,7 +3273,12 @@
       : { controlUrl: window.location.origin, controlToken: "", platform: "win32", version: "1.0.0" };
 
     document.body.classList.add(`platform-${bootInfo.platform || "win32"}`);
-    if ($("#appVersion")) $("#appVersion").textContent = `v${bootInfo.version || "1.0.0"}`;
+    if ($("#appVersion")) {
+      const vc = Number(bootInfo.versionCode || 0);
+      $("#appVersion").textContent = vc > 0
+        ? `v${bootInfo.version || "1.0.0"} · #${vc}`
+        : `v${bootInfo.version || "1.0.0"}`;
+    }
     preloadPoses();
 
     const cfgRes = await api("GET", "/api/config");
@@ -3390,6 +3424,7 @@
     }
 
     statusTimer = setInterval(refreshStatus, 6000);
+    setTimeout(() => { checkForUpdates({ silent: true, force: false }); }, 4000);
     speakerTimer = setInterval(() => {
       if ((config?.station?.ip || "").trim() && !document.hidden) {
         refreshSpeakerInspect();
@@ -3415,6 +3450,193 @@
       clearInterval(statusTimer);
       clearInterval(speakerTimer);
     });
+  }
+
+  let latestUpdateInfo = null;
+  let updatePollTimer = null;
+  let updateDownloadedPath = "";
+
+  function updateInstallHintText() {
+    if (bootInfo?.platform === "darwin") {
+      return "После загрузки открой .dmg и перетащи «Станцию Жору» в папку «Программы» с заменой.";
+    }
+    if (bootInfo?.platform === "win32") {
+      return "После загрузки запусти .exe — он обновит приложение поверх текущей версии с сохранением настроек.";
+    }
+    return "После загрузки установи новый .deb или замени файл AppImage.";
+  }
+
+  function formatBytesMb(bytes) {
+    const b = Number(bytes || 0);
+    if (b <= 0) return "0 МБ";
+    return `${(b / (1024 * 1024)).toFixed(1)} МБ`;
+  }
+
+  function stopUpdatePoll() {
+    if (updatePollTimer) {
+      clearInterval(updatePollTimer);
+      updatePollTimer = null;
+    }
+  }
+
+  function renderUpdateDownloadState(st) {
+    const wrap = $("#updateProgressWrap");
+    const fill = $("#updateProgressFill");
+    const text = $("#updateProgressText");
+    const errBox = $("#updateErrorBox");
+    const dlBtn = $("#btnStartUpdateDownload");
+    const openBtn = $("#btnOpenInstaller");
+    const showBtn = $("#btnShowInstallerFolder");
+    if (!wrap || !fill || !text || !errBox || !dlBtn || !openBtn || !showBtn) return;
+
+    const state = st?.state || "idle";
+    errBox.classList.add("hidden");
+    errBox.textContent = "";
+
+    if (state === "downloading") {
+      wrap.classList.remove("hidden");
+      const pct = Number(st?.pct || 0);
+      fill.style.width = `${Math.max(4, Math.min(100, pct))}%`;
+      text.textContent = st?.total_bytes > 0
+        ? `Загрузка: ${formatBytesMb(st.downloaded_bytes)} из ${formatBytesMb(st.total_bytes)} (${pct}%)`
+        : `Загрузка: ${formatBytesMb(st.downloaded_bytes)}…`;
+      dlBtn.disabled = true;
+      dlBtn.textContent = "Загружаю…";
+      openBtn.classList.add("hidden");
+      showBtn.classList.add("hidden");
+    } else if (state === "ready" && st?.file_path) {
+      updateDownloadedPath = st.file_path;
+      wrap.classList.remove("hidden");
+      fill.style.width = "100%";
+      text.textContent = `Готово: ${st.filename || "файл"} сохранён в «Загрузки».`;
+      dlBtn.classList.add("hidden");
+      openBtn.classList.remove("hidden");
+      showBtn.classList.remove("hidden");
+    } else if (state === "error") {
+      wrap.classList.add("hidden");
+      errBox.textContent = st?.error || "Не удалось скачать обновление.";
+      errBox.classList.remove("hidden");
+      dlBtn.classList.remove("hidden");
+      dlBtn.disabled = false;
+      dlBtn.textContent = "Повторить загрузку";
+      openBtn.classList.add("hidden");
+      showBtn.classList.add("hidden");
+    } else {
+      wrap.classList.add("hidden");
+      fill.style.width = "0%";
+      dlBtn.classList.remove("hidden");
+      dlBtn.disabled = false;
+      const sz = Number(latestUpdateInfo?.download?.size_mb || 0);
+      dlBtn.textContent = sz > 0 ? `Скачать обновление · ${sz.toFixed(0)} МБ` : "Скачать обновление";
+      openBtn.classList.add("hidden");
+      showBtn.classList.add("hidden");
+    }
+  }
+
+  function openUpdateDialog(info) {
+    const dlg = $("#updateDialog");
+    if (!dlg) return;
+    latestUpdateInfo = info || latestUpdateInfo;
+    const curVer = info?.current_version || bootInfo?.version || "1.0.0";
+    const curCode = Number(info?.current_version_code || bootInfo?.versionCode || 0);
+    const latVer = info?.latest_version || curVer;
+    const latCode = Number(info?.latest_version_code || 0);
+    if ($("#updateCurrentVer")) $("#updateCurrentVer").textContent = curCode > 0 ? `v${curVer} (#${curCode})` : `v${curVer}`;
+    if ($("#updateLatestVer")) $("#updateLatestVer").textContent = latCode > 0 ? `v${latVer} (#${latCode})` : `v${latVer}`;
+    if ($("#updateDialogSub")) {
+      $("#updateDialogSub").textContent = info?.released_at
+        ? `Сборка от ${info.released_at}`
+        : "Доступна новая сборка";
+    }
+    const notesEl = $("#updateNotesList");
+    if (notesEl) {
+      notesEl.innerHTML = "";
+      const notes = Array.isArray(info?.notes) ? info.notes : [];
+      notes.forEach((n) => {
+        const li = document.createElement("li");
+        li.textContent = String(n);
+        notesEl.appendChild(li);
+      });
+      notesEl.classList.toggle("hidden", notes.length === 0);
+    }
+    if ($("#updateInstallHint")) $("#updateInstallHint").textContent = updateInstallHintText();
+    const browserBtn = $("#btnOpenUpdateBrowser");
+    if (browserBtn) browserBtn.classList.toggle("hidden", !info?.download?.url);
+    renderUpdateDownloadState({ state: "idle" });
+    api("GET", "/api/updates/download-status").then((st) => {
+      if (st?.ok && (st.state === "downloading" || (st.state === "ready" && st.filename && st.filename === info?.download?.filename))) {
+        renderUpdateDownloadState(st);
+        if (st.state === "downloading") pollUpdateDownload();
+      }
+    }).catch(() => {});
+    if (!dlg.open) dlg.showModal();
+  }
+
+  function pollUpdateDownload() {
+    stopUpdatePoll();
+    updatePollTimer = setInterval(async () => {
+      try {
+        const st = await api("GET", "/api/updates/download-status");
+        if (!st?.ok) return;
+        renderUpdateDownloadState(st);
+        if (st.state !== "downloading") {
+          stopUpdatePoll();
+          if (st.state === "ready") toast("Обновление скачано — можно устанавливать!", "ok");
+        }
+      } catch {
+        // transient
+      }
+    }, 400);
+  }
+
+  async function startUpdateDownload() {
+    const dl = latestUpdateInfo?.download || {};
+    if (!dl.url) {
+      toast("Ссылка на обновление для твоей системы пока не настроена.", "warn");
+      return;
+    }
+    renderUpdateDownloadState({ state: "downloading", downloaded_bytes: 0, total_bytes: 0, pct: 0 });
+    try {
+      const res = await api("POST", "/api/updates/download", {
+        url: dl.url,
+        filename: dl.filename || "",
+        sha256: dl.sha256 || "",
+      });
+      if (!res?.ok) {
+        renderUpdateDownloadState({ state: "error", error: res?.error || "Не удалось начать загрузку." });
+        return;
+      }
+      pollUpdateDownload();
+    } catch (err) {
+      renderUpdateDownloadState({ state: "error", error: String(err?.message || "Ошибка запуска загрузки.") });
+    }
+  }
+
+  async function checkForUpdates({ silent = true, force = false } = {}) {
+    try {
+      const res = await api("GET", `/api/updates/check${force ? "?force=1" : ""}`);
+      if (!res?.ok) {
+        if (!silent) toast(res?.error || "Не удалось проверить обновления.", "warn");
+        return;
+      }
+      latestUpdateInfo = res;
+      const btn = $("#btnTopUpdate");
+      const lbl = $("#btnTopUpdateLabel");
+      if (res.update_available) {
+        if (lbl) lbl.textContent = `Обновить до v${res.latest_version || "новой"}`;
+        btn?.classList.remove("hidden");
+        if (!silent) openUpdateDialog(res);
+      } else {
+        btn?.classList.add("hidden");
+        if (!silent) {
+          const cur = res.current_version || bootInfo?.version || "1.0.0";
+          const code = Number(res.current_version_code || bootInfo?.versionCode || 0);
+          toast(`У тебя уже самая свежая версия v${cur}${code > 0 ? ` (#${code})` : ""}`, "ok");
+        }
+      }
+    } catch {
+      if (!silent) toast("Не удалось проверить обновления.", "warn");
+    }
   }
 
   async function ensureStandStoppedInControlCenter(reason = "control_center") {

@@ -21,7 +21,36 @@ from zoneinfo import ZoneInfo
 
 APP_NAME = "StationZhora"
 APP_TITLE = "Станция Жора"
-APP_VERSION = "1.0.0"
+_DEFAULT_APP_VERSION = "1.0.0-beta.1"
+_DEFAULT_APP_VERSION_CODE = 10001
+_DEFAULT_APP_CHANNEL = "beta"
+
+
+def _load_version_meta() -> tuple[str, int, str]:
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "version.json")
+    candidates.append(Path(__file__).resolve().parent / "version.json")
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                continue
+            ver = str(raw.get("version") or _DEFAULT_APP_VERSION).strip() or _DEFAULT_APP_VERSION
+            code = int(raw.get("version_code") or _DEFAULT_APP_VERSION_CODE)
+            ch = str(raw.get("channel") or _DEFAULT_APP_CHANNEL).strip().lower() or _DEFAULT_APP_CHANNEL
+            return ver, code, ch
+        except Exception:
+            continue
+    return _DEFAULT_APP_VERSION, _DEFAULT_APP_VERSION_CODE, _DEFAULT_APP_CHANNEL
+
+
+APP_VERSION, APP_VERSION_CODE, APP_CHANNEL = _load_version_meta()
+APP_VERSION_LABEL = f"{APP_VERSION}+{APP_VERSION_CODE}" if APP_VERSION_CODE > 0 else APP_VERSION
+DEFAULT_RELEASE_API_URL = "https://zhora.pro/api/release"
 DEFAULT_DONATE_URL = "https://zhora.pro/donate"
 DEFAULT_DONATE_API_URL = "https://zhora.pro/api/donate"
 DEFAULT_DONATE_RU_URL = "https://zhora.pro/api/donate?go=ru"

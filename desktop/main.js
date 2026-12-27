@@ -6,6 +6,8 @@ const http = require("http");
 const net = require("net");
 const path = require("path");
 const { discoverDevices } = require("./discovery");
+const appPkg = require("./package.json");
+const ALLOWED_INSTALLER_EXTS = new Set([".dmg", ".exe", ".appimage", ".deb", ".zip"]);
 
 let mainWindow = null;
 let tray = null;
@@ -352,6 +354,8 @@ function registerIpc() {
     controlUrl,
     controlToken,
     version: app.getVersion(),
+    versionCode: Number(appPkg.zhora?.versionCode || 0),
+    channel: String(appPkg.zhora?.channel || "beta"),
     platform: process.platform,
     dataDir: path.join(app.getPath("appData"), "StationZhora"),
   }));
@@ -594,6 +598,34 @@ function registerIpc() {
     if (res.canceled || !res.filePath) return { ok: false };
     fs.writeFileSync(res.filePath, String(payload.content || ""), "utf-8");
     return { ok: true, path: res.filePath };
+  });
+
+  function resolveDownloadPath(rawPath) {
+    if (typeof rawPath !== "string" || !rawPath.trim()) return "";
+    const dlDir = path.resolve(app.getPath("downloads"));
+    const target = path.resolve(rawPath.trim());
+    const rel = path.relative(dlDir, target);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return "";
+    if (!fs.existsSync(target) || !fs.statSync(target).isFile()) return "";
+    return target;
+  }
+
+  ipcMain.handle("zhora:open-downloaded-installer", async (_evt, filePath) => {
+    const resolved = resolveDownloadPath(filePath);
+    if (!resolved) return { ok: false, error: "Файл установщика не найден в папке «Загрузки»." };
+    const ext = path.extname(resolved).toLowerCase();
+    if (!ALLOWED_INSTALLER_EXTS.has(ext)) {
+      return { ok: false, error: "Неподдерживаемый тип файла." };
+    }
+    const err = await shell.openPath(resolved);
+    return err ? { ok: false, error: err } : { ok: true };
+  });
+
+  ipcMain.handle("zhora:show-in-folder", (_evt, filePath) => {
+    const resolved = resolveDownloadPath(filePath);
+    if (!resolved) return { ok: false, error: "Файл не найден." };
+    shell.showItemInFolder(resolved);
+    return { ok: true };
   });
 
   ipcMain.handle("zhora:set-prefs", (_evt, prefs = {}) => {

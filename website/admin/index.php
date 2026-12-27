@@ -398,6 +398,7 @@ if ($detailId !== '') {
         . '<span class="pill cyan">' . h($row['os'] ?: 'unknown') . '</span>'
         . '<span class="pill">' . h(($app['arch'] ?? '') !== '' ? $app['arch'] : '—') . '</span>'
         . '<span class="pill">v' . h($row['app_version'] ?: '?') . '</span>'
+        . (!empty($app['channel']) ? '<span class="pill">' . h($app['channel']) . '</span>' : '')
         . '<span class="pill warn">' . h($row['trigger'] ?: 'manual') . '</span>'
         . '<span class="muted small js-ts" data-ts="' . $ts . '">' . date('Y-m-d H:i', $ts) . ' UTC</span>'
         . '</div>'
@@ -424,6 +425,9 @@ if ($detailId !== '') {
         . '<div class="kv-item"><div class="kv-k">Модель</div><div class="kv-v mono">' . h($row['speaker_platform'] ?: ($sp['platform'] ?? '—')) . '</div></div>'
         . '<div class="kv-item"><div class="kv-k">MAC (OUI)</div><div class="kv-v mono">' . h($sp['mac_oui'] ?? '—') . '</div></div>'
         . '<div class="kv-item"><div class="kv-k">Режим</div><div class="kv-v">' . h($app['mode'] ?? '—') . '</div></div>'
+        . '<div class="kv-item"><div class="kv-k">Сборка / канал</div><div class="kv-v mono">' . h(
+            ($app['version_code'] ?? 0) ? ('#' . (int)$app['version_code']) : '—'
+        ) . (!empty($app['channel']) ? ' · ' . h($app['channel']) : '') . '</div></div>'
         . '<div class="kv-item"><div class="kv-k">Роутер</div><div class="kv-v">' . h($net['router_brand'] ?? 'unknown') . '</div></div>'
         . '<div class="kv-item"><div class="kv-k">Доступ</div><div class="kv-v">' . (empty($sp['reachable']) ? 'offline' : 'online') . ' · SSH:' . (empty($sp['ssh_ok']) ? '0' : '1') . ' · ADB:' . (empty($sp['adb_ok']) ? '0' : '1') . '</div></div>'
         . '<div class="kv-item"><div class="kv-k">Standalone / Soloist</div><div class="kv-v">' . (empty($sp['standalone_running']) ? 'off' : 'on') . ' / ' . (empty($sp['soloist_running']) ? 'off' : 'on') . '</div></div>'
@@ -584,6 +588,7 @@ $platCounts = [];
 $stepCounts = [];
 $routerCounts = [];
 $fwCounts = [];
+$verCounts = [];
 $daily = [];
 for ($d = 13; $d >= 0; $d--) {
     $daily[date('Y-m-d', $now - $d * 86400)] = 0;
@@ -621,6 +626,8 @@ foreach ($allRows as $r) {
     $osCounts[$osName] = ($osCounts[$osName] ?? 0) + 1;
     $platCounts[$plat] = ($platCounts[$plat] ?? 0) + 1;
     $routerCounts[$rtr] = ($routerCounts[$rtr] ?? 0) + 1;
+    $appVer = trim((string)($r['app_version'] ?? ''));
+    if ($appVer !== '') $verCounts[$appVer] = ($verCounts[$appVer] ?? 0) + 1;
     if ($fStep !== '') $stepCounts[$fStep] = ($stepCounts[$fStep] ?? 0) + 1;
     if ($fwMain !== 'unknown') $fwCounts[$fwMain] = ($fwCounts[$fwMain] ?? 0) + 1;
 
@@ -640,21 +647,23 @@ foreach ($allRows as $r) {
         'tls' => $tls,
         'note' => $note,
         'has_conv' => $hasConv,
-        'raw_low' => mb_strtolower((string)$r['report_id'] . ' ' . $plat . ' ' . $fwMain . ' ' . $postFw . ' ' . $note . ' ' . $rtr . ' ' . $osName . ' ' . $fStep),
+        'raw_low' => mb_strtolower((string)$r['report_id'] . ' ' . $appVer . ' ' . $plat . ' ' . $fwMain . ' ' . $postFw . ' ' . $note . ' ' . $rtr . ' ' . $osName . ' ' . $fStep),
     ];
 }
 
 $q = trim((string)($_GET['q'] ?? ''));
 $fOs = trim((string)($_GET['os'] ?? ''));
 $fPlat = trim((string)($_GET['platform'] ?? ''));
+$fVer = trim((string)($_GET['version'] ?? ''));
 $fRouter = trim((string)($_GET['router'] ?? ''));
 $fStepFilter = trim((string)($_GET['failed_step'] ?? ''));
 $fOnly = trim((string)($_GET['only'] ?? 'all'));
 $qLow = mb_strtolower($q);
 
-$filtered = array_values(array_filter($records, static function (array $rec) use ($qLow, $fOs, $fPlat, $fRouter, $fStepFilter, $fOnly): bool {
+$filtered = array_values(array_filter($records, static function (array $rec) use ($qLow, $fOs, $fPlat, $fVer, $fRouter, $fStepFilter, $fOnly): bool {
     if ($fOs !== '' && $rec['os'] !== $fOs) return false;
     if ($fPlat !== '' && $rec['platform'] !== $fPlat) return false;
+    if ($fVer !== '' && $rec['app_version'] !== $fVer) return false;
     if ($fRouter !== '' && $rec['router'] !== $fRouter) return false;
     if ($fStepFilter !== '' && $rec['failed_step'] !== $fStepFilter) return false;
     if ($fOnly === 'errors' && $rec['state'] !== 'error' && $rec['failed_step'] === '') return false;
@@ -718,6 +727,10 @@ echo '</select><select name="platform"><option value="">Все модели</opt
 foreach (array_keys($platCounts) as $pl) {
     echo '<option value="' . h($pl) . '"' . ($fPlat === $pl ? ' selected' : '') . '>' . h($pl) . '</option>';
 }
+echo '</select><select name="version"><option value="">Все версии</option>';
+foreach (array_keys($verCounts) as $vr) {
+    echo '<option value="' . h($vr) . '"' . ($fVer === $vr ? ' selected' : '') . '>v' . h($vr) . '</option>';
+}
 echo '</select><select name="only">'
     . '<option value="all"' . ($fOnly === 'all' ? ' selected' : '') . '>Все</option>'
     . '<option value="errors"' . ($fOnly === 'errors' ? ' selected' : '') . '>Только сбои</option>'
@@ -731,11 +744,11 @@ echo '</select><select name="only">'
     . '</form>';
 
 echo '<div class="table-wrap"><table><thead><tr>'
-    . '<th>Код</th><th>Время</th><th>ОС</th><th>Колонка</th><th>Прошивки</th><th>Статус</th><th>Детали</th>'
+    . '<th>Код</th><th>Версия</th><th>Время</th><th>ОС</th><th>Колонка</th><th>Прошивки</th><th>Статус</th><th>Детали</th>'
     . '</tr></thead><tbody>';
 
 if (!$filtered) {
-    echo '<tr><td colspan="7" class="muted" style="text-align:center;padding:28px">По этим фильтрам отчётов пока нет.</td></tr>';
+    echo '<tr><td colspan="8" class="muted" style="text-align:center;padding:28px">По этим фильтрам отчётов пока нет.</td></tr>';
 } else {
     foreach ($filtered as $rec) {
         $fwChain = [];
@@ -757,6 +770,7 @@ if (!$filtered) {
         $href = '/admin/?id=' . rawurlencode($rec['report_id']);
         echo '<tr class="row-link" onclick="location.href=\'' . h($href) . '\'">'
             . '<td><a class="mono" style="font-weight:700" href="' . h($href) . '">' . h($rec['report_id']) . '</a></td>'
+            . '<td><span class="pill mono">' . h($rec['app_version'] !== '' ? 'v' . $rec['app_version'] : '—') . '</span></td>'
             . '<td class="small muted js-ts" data-ts="' . $rec['created_at'] . '">' . date('Y-m-d H:i', $rec['created_at']) . '</td>'
             . '<td><span class="pill">' . h($rec['os']) . '</span></td>'
             . '<td class="mono small">' . h($rec['platform']) . '</td>'

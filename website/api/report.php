@@ -33,7 +33,15 @@ try {
     $now = time();
 
     $trigger = substr((string)($cleaned['trigger'] ?? 'manual'), 0, 32);
-    $appVersion = substr((string)($cleaned['app']['version'] ?? ''), 0, 32);
+    $rawAppVer = trim((string)($cleaned['app']['version'] ?? ''));
+    $appCode = (int)($cleaned['app']['version_code'] ?? 0);
+    if ($appCode > 0 && $rawAppVer !== '' && !str_contains($rawAppVer, '+')) {
+        $appVersion = substr($rawAppVer . '+' . $appCode, 0, 32);
+    } elseif ($appCode > 0 && $rawAppVer === '') {
+        $appVersion = substr('#' . $appCode, 0, 32);
+    } else {
+        $appVersion = substr($rawAppVer, 0, 32);
+    }
     $os = substr((string)($cleaned['app']['os'] ?? ''), 0, 32);
     $speakerPlatform = substr((string)($cleaned['speaker']['platform'] ?? ''), 0, 48);
     $postResetFw = substr((string)($cleaned['speaker']['post_reset_firmware'] ?? ($cleaned['speaker']['firmware_timeline']['post_reset_firmware'] ?? '')), 0, 64);

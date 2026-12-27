@@ -141,4 +141,154 @@
       window.ZhoraScene?.setMusicMood({ mood: btn.dataset.mood, tempo: m.tempo, energy: m.energy, hue: m.hue });
     });
   });
+
+  // ------------------------------------------------------------
+  // Gated Beta / Public Release Downloads (/api/release)
+  // ------------------------------------------------------------
+  function detectVisitorPlatform() {
+    const ua = (navigator.userAgent || "").toLowerCase();
+    const plat = (navigator.platform || "").toLowerCase();
+    if (plat.includes("mac") || ua.includes("mac os")) return "mac";
+    if (plat.includes("win") || ua.includes("windows")) return "win";
+    if (plat.includes("linux") || ua.includes("linux")) return "linux";
+    return "";
+  }
+
+  function formatDownloadLabel(base, item) {
+    const mb = Number(item?.size_mb || 0);
+    return mb > 0 ? `${base} · ${mb.toFixed(0)} МБ` : base;
+  }
+
+  function createDlLink(href, label, primary) {
+    const a = document.createElement("a");
+    a.className = primary ? "platform-dl-btn is-primary" : "platform-dl-btn";
+    a.href = href;
+    a.textContent = label;
+    a.setAttribute("rel", "noopener noreferrer");
+    return a;
+  }
+
+  function applyReleaseDownloads(data, betaKey) {
+    if (!data || !data.ok || !data.available) return;
+    const dl = data.downloads || {};
+    const hasAny = Object.values(dl).some((x) => x && x.configured);
+    if (!hasAny) return;
+
+    const releaseBlock = document.querySelector(".release-block");
+    const heading = document.getElementById("release-heading");
+    const lead = document.querySelector(".release-lead");
+    if (!releaseBlock || !heading) return;
+
+    const ver = String(data.version || "").trim();
+    const code = Number(data.version_code || 0);
+    const isBeta = !data.public;
+
+    heading.textContent = isBeta
+      ? `Закрытое тестирование${ver ? ` · v${ver}` : ""}`
+      : `Скачать Станцию Жору${ver ? ` · v${ver}` : ""}`;
+
+    if (lead) {
+      lead.textContent = isBeta
+        ? "Ссылки открыты по приглашению. Если что-то пойдёт не так при настройке колонки — жми «Помощь → Отправить отчёт» прямо в приложении."
+        : "Выбери установщик для своей системы. При обновлении просто запусти новую версию поверх старой.";
+    }
+
+    if (code > 0 && !releaseBlock.querySelector(".release-beta-pill")) {
+      const pill = document.createElement("div");
+      pill.className = "release-beta-pill";
+      pill.textContent = `${isBeta ? "Закрытая бета" : "Релиз"} · сборка #${code}${data.released_at ? ` · ${data.released_at}` : ""}`;
+      heading.insertAdjacentElement("beforebegin", pill);
+    }
+
+    const qSuffix = betaKey ? `&beta=${encodeURIComponent(betaKey)}` : "";
+    const goUrl = (key) => `/api/release?go=${encodeURIComponent(key)}${qSuffix}`;
+    const visitorPlat = detectVisitorPlatform();
+
+    const cards = Array.from(document.querySelectorAll(".platform-item[data-platform]"));
+    cards.forEach((card) => {
+      const p = card.dataset.platform;
+      const badge = card.querySelector(".platform-badge");
+      const meta = card.querySelector(".platform-meta");
+      const actions = document.createElement("div");
+      actions.className = "platform-dl-actions";
+      let configured = false;
+
+      if (p === "win" && dl.win_x64?.configured) {
+        configured = true;
+        actions.appendChild(createDlLink(goUrl("win_x64"), formatDownloadLabel("Скачать .exe", dl.win_x64), visitorPlat === "win" || !visitorPlat));
+        if (meta) meta.textContent = "Установщик NSIS · Windows 10/11 (x64)";
+      } else if (p === "mac" && (dl.mac_arm64?.configured || dl.mac_x64?.configured)) {
+        configured = true;
+        if (dl.mac_arm64?.configured) {
+          actions.appendChild(createDlLink(goUrl("mac_arm64"), formatDownloadLabel("Apple Silicon .dmg", dl.mac_arm64), visitorPlat === "mac"));
+        }
+        if (dl.mac_x64?.configured) {
+          actions.appendChild(createDlLink(goUrl("mac_x64"), formatDownloadLabel("Intel .dmg", dl.mac_x64), !dl.mac_arm64?.configured && visitorPlat === "mac"));
+        }
+        if (meta) meta.textContent = "Образ .dmg · перетащи в «Программы»";
+      } else if (p === "linux" && (dl.linux_appimage?.configured || dl.linux_deb?.configured)) {
+        configured = true;
+        if (dl.linux_appimage?.configured) {
+          actions.appendChild(createDlLink(goUrl("linux_appimage"), formatDownloadLabel("AppImage", dl.linux_appimage), visitorPlat === "linux"));
+        }
+        if (dl.linux_deb?.configured) {
+          actions.appendChild(createDlLink(goUrl("linux_deb"), formatDownloadLabel(".deb", dl.linux_deb), !dl.linux_appimage?.configured && visitorPlat === "linux"));
+        }
+        if (meta) meta.textContent = "Ubuntu / Debian / Arch";
+      }
+
+      if (configured) {
+        card.classList.add("is-available");
+        if (visitorPlat && p === visitorPlat) card.classList.add("is-recommended");
+        if (badge) {
+          badge.textContent = visitorPlat && p === visitorPlat ? "Твоя ОС" : "Доступно";
+          badge.classList.add("is-live");
+        }
+        card.appendChild(actions);
+      }
+    });
+
+    if (Array.isArray(data.notes) && data.notes.length > 0 && !releaseBlock.querySelector(".release-notes-list")) {
+      const notesWrap = document.createElement("ul");
+      notesWrap.className = "release-notes-list";
+      data.notes.slice(0, 6).forEach((note) => {
+        const li = document.createElement("li");
+        li.textContent = String(note);
+        notesWrap.appendChild(li);
+      });
+      const strip = releaseBlock.querySelector(".platform-strip");
+      if (strip) strip.insertAdjacentElement("afterend", notesWrap);
+    }
+
+    const heroActions = document.querySelector(".hero-actions");
+    if (heroActions && !heroActions.querySelector(".btn-beta-jump")) {
+      const jump = document.createElement("a");
+      jump.className = "btn btn-primary btn-beta-jump";
+      jump.href = "#act-release";
+      jump.textContent = isBeta ? "Скачать бету" : "Скачать";
+      const prevPrimary = heroActions.querySelector(".btn-primary");
+      if (prevPrimary) {
+        prevPrimary.classList.remove("btn-primary");
+        prevPrimary.classList.add("btn-glass");
+      }
+      heroActions.prepend(jump);
+    }
+
+    if (betaKey && window.location.hash !== "#faq") {
+      const sec = document.getElementById("act-release");
+      if (sec) {
+        window.setTimeout(() => sec.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "start" }), 350);
+      }
+    }
+  }
+
+  (() => {
+    const params = new URLSearchParams(window.location.search);
+    const betaKey = (params.get("beta") || params.get("invite") || params.get("key") || "").trim();
+    const url = betaKey ? `/api/release?beta=${encodeURIComponent(betaKey)}` : "/api/release";
+    fetch(url, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => applyReleaseDownloads(data, betaKey))
+      .catch(() => {});
+  })();
 })();

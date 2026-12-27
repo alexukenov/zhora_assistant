@@ -1229,6 +1229,304 @@ def get_donate_links(force_refresh: bool = False) -> dict:
         return fallback
 
 
+_UPDATE_CACHE_LOCK = threading.Lock()
+_UPDATE_CACHE: tuple[float, dict[str, Any]] | None = None
+_ALLOWED_INSTALLER_EXTS = (".dmg", ".exe", ".appimage", ".deb", ".zip")
+
+
+def _current_download_platform_key() -> str:
+    if sys.platform == "darwin":
+        arch = platform.machine().lower()
+        return "mac_arm64" if arch in ("arm64", "aarch64") else "mac_x64"
+    if os.name == "nt":
+        return "win_x64"
+    return "linux_appimage"
+
+
+def _valid_update_url(raw: Any, allow_localhost: bool = False) -> str:
+    if not isinstance(raw, str):
+        return ""
+    u = raw.strip()
+    if not u:
+        return ""
+    parsed = urllib.parse.urlparse(u)
+    if parsed.scheme == "https" and parsed.netloc:
+        return u
+    if allow_localhost and parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost"):
+        return u
+    return ""
+
+
+def _sanitize_installer_filename(raw: str, fallback_url: str = "") -> str:
+    name = os.path.basename((raw or "").strip())
+    if not name and fallback_url:
+        name = os.path.basename(urllib.parse.urlparse(fallback_url).path or "")
+    name = re.sub(r"[^A-Za-z0-9._\-\s()а-яА-ЯёЁ]", "", name).strip()
+    if not name or not name.lower().endswith(_ALLOWED_INSTALLER_EXTS):
+        plat_key = _current_download_platform_key()
+        ext = ".dmg" if plat_key.startswith("mac_") else (".exe" if plat_key == "win_x64" else ".AppImage")
+        name = f"StationZhora-{ZC.APP_VERSION}{ext}"
+    return name[:128]
+
+
+def check_for_updates(force_refresh: bool = False) -> dict[str, Any]:
+    """Check https://zhora.pro/api/release for a newer build matching current platform."""
+    global _UPDATE_CACHE
+    now = time.monotonic()
+    with _UPDATE_CACHE_LOCK:
+        if not force_refresh and _UPDATE_CACHE and (now - _UPDATE_CACHE[0]) < 1800.0:
+            return dict(_UPDATE_CACHE[1])
+
+    override_url = (os.environ.get("ZHORA_UPDATE_URL") or "").strip()
+    base_url = override_url or ZC.DEFAULT_RELEASE_API_URL
+    allow_local = bool(override_url)
+    upd_token = (os.environ.get("ZHORA_UPDATE_TOKEN") or "").strip()
+
+    params = {
+        "client": "app",
+        "channel": ZC.APP_CHANNEL,
+        "code": str(ZC.APP_VERSION_CODE),
+        "os": platform.system().lower(),
+        "arch": platform.machine().lower(),
+    }
+    if upd_token:
+        params["token"] = upd_token
+    sep = "&" if "?" in base_url else "?"
+    check_url = f"{base_url}{sep}{urllib.parse.urlencode(params)}"
+
+    base_res: dict[str, Any] = {
+        "ok": True,
+        "available": False,
+        "update_available": False,
+        "current_version": ZC.APP_VERSION,
+        "current_version_code": ZC.APP_VERSION_CODE,
+        "current_version_label": ZC.APP_VERSION_LABEL,
+        "channel": ZC.APP_CHANNEL,
+        "platform_key": _current_download_platform_key(),
+    }
+
+    raw_bytes = b""
+    try:
+        req = urllib.request.Request(
+            check_url,
+            headers={"Accept": "application/json", "User-Agent": f"StationZhora/{ZC.APP_VERSION_LABEL}"},
+        )
+        with urllib.request.urlopen(req, timeout=6.0) as resp:
+            if getattr(resp, "status", 200) == 200:
+                raw_bytes = resp.read(65536)
+    except Exception:
+        if not override_url:
+            try:
+                with ZAPPVPN.open_url(check_url, timeout=6.0, prefer_proxy=True) as resp:
+                    if getattr(resp, "status", 200) == 200:
+                        raw_bytes = resp.read(65536)
+            except Exception:
+                raw_bytes = b""
+
+    if not raw_bytes:
+        return {**base_res, "ok": False, "error": "Не удалось проверить обновления."}
+
+    try:
+        remote = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        if not isinstance(remote, dict) or not remote.get("ok"):
+            return {**base_res, "ok": False, "error": "Сервер обновлений вернул некорректный ответ."}
+    except Exception:
+        return {**base_res, "ok": False, "error": "Не удалось разобрать ответ сервера обновлений."}
+
+    if not remote.get("available"):
+        with _UPDATE_CACHE_LOCK:
+            _UPDATE_CACHE = (now, base_res)
+        return dict(base_res)
+
+    latest_ver = str(remote.get("version") or "").strip()
+    try:
+        latest_code = int(remote.get("version_code") or 0)
+    except (TypeError, ValueError):
+        latest_code = 0
+    downloads = remote.get("downloads") if isinstance(remote.get("downloads"), dict) else {}
+    plat_key = _current_download_platform_key()
+    artifact = downloads.get(plat_key) if isinstance(downloads.get(plat_key), dict) else {}
+    if not artifact.get("configured") and plat_key == "linux_appimage":
+        alt = downloads.get("linux_deb") if isinstance(downloads.get("linux_deb"), dict) else {}
+        if alt.get("configured"):
+            artifact = alt
+            plat_key = "linux_deb"
+
+    dl_url = _valid_update_url(artifact.get("url") or "", allow_localhost=allow_local)
+    dl_sha = str(artifact.get("sha256") or "").strip().lower()
+    if dl_sha and not re.match(r"^[a-f0-9]{64}$", dl_sha):
+        dl_sha = ""
+    dl_name = _sanitize_installer_filename(str(artifact.get("filename") or ""), dl_url) if dl_url else ""
+    try:
+        dl_size = round(max(0.0, float(artifact.get("size_mb") or 0)), 1)
+    except (TypeError, ValueError):
+        dl_size = 0.0
+
+    raw_notes = remote.get("notes") if isinstance(remote.get("notes"), list) else []
+    notes = [str(n).strip()[:240] for n in raw_notes[:12] if str(n).strip()]
+
+    update_available = bool(latest_code > ZC.APP_VERSION_CODE and dl_url)
+    result = {
+        **base_res,
+        "available": True,
+        "update_available": update_available,
+        "latest_version": latest_ver,
+        "latest_version_code": latest_code,
+        "latest_version_label": f"{latest_ver}+{latest_code}" if latest_code > 0 else latest_ver,
+        "released_at": str(remote.get("released_at") or "").strip(),
+        "notes": notes,
+        "platform_key": plat_key,
+        "download": {
+            "url": dl_url,
+            "filename": dl_name,
+            "size_mb": dl_size,
+            "sha256": dl_sha,
+            "configured": bool(dl_url),
+        },
+    }
+    with _UPDATE_CACHE_LOCK:
+        _UPDATE_CACHE = (now, result)
+    return dict(result)
+
+
+class UpdateDownloadManager:
+    """Thread-safe streaming downloader for update installers into ~/Downloads with sha256 verification."""
+
+    def __init__(self, downloads_dir: Path | None = None):
+        self._lock = threading.Lock()
+        self._custom_dir = downloads_dir
+        self._state = "idle"
+        self._downloaded = 0
+        self._total = 0
+        self._file_path = ""
+        self._filename = ""
+        self._error = ""
+
+    def _target_dir(self) -> Path:
+        if self._custom_dir is not None:
+            return Path(self._custom_dir)
+        return Path.home() / "Downloads"
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            pct = int(min(100, round((self._downloaded / self._total) * 100))) if self._total > 0 else 0
+            return {
+                "state": self._state,
+                "downloaded_bytes": self._downloaded,
+                "total_bytes": self._total,
+                "pct": pct,
+                "file_path": self._file_path,
+                "filename": self._filename,
+                "error": self._error,
+            }
+
+    def start(self, url: str, filename: str = "", expected_sha256: str = "") -> dict[str, Any]:
+        allow_local = bool((os.environ.get("ZHORA_UPDATE_URL") or "").strip())
+        valid_url = _valid_update_url(url, allow_localhost=allow_local)
+        if not valid_url:
+            return {"ok": False, "error": "Некорректная ссылка на обновление."}
+        safe_name = _sanitize_installer_filename(filename, valid_url)
+        exp_sha = (expected_sha256 or "").strip().lower()
+        if exp_sha and not re.match(r"^[a-f0-9]{64}$", exp_sha):
+            exp_sha = ""
+
+        with self._lock:
+            if self._state == "downloading":
+                return {"ok": True, "status": self._status_unlocked()}
+            self._state = "downloading"
+            self._downloaded = 0
+            self._total = 0
+            self._file_path = ""
+            self._filename = safe_name
+            self._error = ""
+
+        threading.Thread(
+            target=self._download_worker,
+            args=(valid_url, safe_name, exp_sha),
+            daemon=True,
+            name="zhora-update-dl",
+        ).start()
+        return {"ok": True, "status": self.status()}
+
+    def _status_unlocked(self) -> dict[str, Any]:
+        pct = int(min(100, round((self._downloaded / self._total) * 100))) if self._total > 0 else 0
+        return {
+            "state": self._state,
+            "downloaded_bytes": self._downloaded,
+            "total_bytes": self._total,
+            "pct": pct,
+            "file_path": self._file_path,
+            "filename": self._filename,
+            "error": self._error,
+        }
+
+    def _download_worker(self, url: str, filename: str, expected_sha256: str) -> None:
+        dl_dir = self._target_dir()
+        part_path = dl_dir / (filename + ".part")
+        final_path = dl_dir / filename
+        try:
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": f"StationZhora/{ZC.APP_VERSION_LABEL}"},
+            )
+            try:
+                resp = urllib.request.urlopen(req, timeout=20.0)
+            except Exception:
+                if urllib.parse.urlparse(url).hostname in ("127.0.0.1", "localhost"):
+                    raise
+                resp = ZAPPVPN.open_url(url, timeout=20.0, prefer_proxy=True)
+
+            with resp:
+                try:
+                    total = int(resp.headers.get("Content-Length") or 0)
+                except (TypeError, ValueError):
+                    total = 0
+                with self._lock:
+                    self._total = max(0, total)
+                hasher = hashlib.sha256()
+                written = 0
+                with part_path.open("wb") as fh:
+                    while True:
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        hasher.update(chunk)
+                        written += len(chunk)
+                        with self._lock:
+                            self._downloaded = written
+
+            if expected_sha256 and hasher.hexdigest().lower() != expected_sha256:
+                try:
+                    part_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                with self._lock:
+                    self._state = "error"
+                    self._error = "Контрольная сумма файла не совпала. Попробуй скачать снова."
+                return
+
+            os.replace(part_path, final_path)
+            with self._lock:
+                self._state = "ready"
+                self._downloaded = written
+                if self._total == 0:
+                    self._total = written
+                self._file_path = str(final_path)
+        except Exception as exc:
+            try:
+                part_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            with self._lock:
+                self._state = "error"
+                self._error = f"Не удалось скачать обновление: {ZC.redact_secrets(str(exc))[:200]}"
+
+
+UPDATE_MGR = UpdateDownloadManager()
+
+
 def compute_setup_progress(cfg: dict, services: dict) -> dict:
     llm_ok = bool(((cfg.get("llm") or {}).get("api_key") or "").strip())
     proxy_ok = services.get("llm_proxy", {}).get("status") == "running"
@@ -1707,7 +2005,14 @@ def make_handler(manager: ServiceManager, control_token: str):
             qs = urllib.parse.parse_qs(parsed.query)
 
             if path == "/api/health" and method == "GET":
-                self._send(200, {"ok": True, "app": ZC.APP_NAME, "version": ZC.APP_VERSION})
+                self._send(200, {
+                    "ok": True,
+                    "app": ZC.APP_NAME,
+                    "version": ZC.APP_VERSION,
+                    "version_code": ZC.APP_VERSION_CODE,
+                    "version_label": ZC.APP_VERSION_LABEL,
+                    "channel": ZC.APP_CHANNEL,
+                })
                 return
 
             if not self._authorized():
@@ -1729,6 +2034,30 @@ def make_handler(manager: ServiceManager, control_token: str):
                     self._send(200, get_donate_links(force_refresh=force))
                     return
 
+                if path == "/api/updates/check" and method == "GET":
+                    force = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
+                    self._send(200, check_for_updates(force_refresh=force))
+                    return
+
+                if path == "/api/updates/download" and method == "POST":
+                    body = self._read_json()
+                    url = str(body.get("url") or "").strip()
+                    fname = str(body.get("filename") or "").strip()
+                    sha = str(body.get("sha256") or "").strip()
+                    if not url:
+                        chk = check_for_updates(force_refresh=False)
+                        dl = chk.get("download") if isinstance(chk.get("download"), dict) else {}
+                        url = str(dl.get("url") or "").strip()
+                        fname = fname or str(dl.get("filename") or "").strip()
+                        sha = sha or str(dl.get("sha256") or "").strip()
+                    res = UPDATE_MGR.start(url, filename=fname, expected_sha256=sha)
+                    self._send(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/updates/download-status" and method == "GET":
+                    self._send(200, {"ok": True, **UPDATE_MGR.status()})
+                    return
+
                 if path == "/api/status" and method == "GET":
                     cfg = ZC.load_config()
                     services = manager.status_snapshot()
@@ -1739,6 +2068,9 @@ def make_handler(manager: ServiceManager, control_token: str):
                     self._send(200, {
                         "ok": True,
                         "version": ZC.APP_VERSION,
+                        "version_code": ZC.APP_VERSION_CODE,
+                        "version_label": ZC.APP_VERSION_LABEL,
+                        "channel": ZC.APP_CHANNEL,
                         "platform": platform.system(),
                         "platform_release": platform.release(),
                         "data_dir": str(ZC.get_data_dir()),
@@ -1844,6 +2176,8 @@ def make_handler(manager: ServiceManager, control_token: str):
                         inspect_info=LAST_INSPECT_INFO,
                         recent_logs=LOG_BUFFER.get(200),
                         app_version=ZC.APP_VERSION,
+                        app_version_code=ZC.APP_VERSION_CODE,
+                        app_channel=ZC.APP_CHANNEL,
                         include_station_diag=inc_station,
                         include_conversations=inc_conv,
                     )
@@ -1865,6 +2199,8 @@ def make_handler(manager: ServiceManager, control_token: str):
                         inspect_info=LAST_INSPECT_INFO,
                         recent_logs=LOG_BUFFER.get(200),
                         app_version=ZC.APP_VERSION,
+                        app_version_code=ZC.APP_VERSION_CODE,
+                        app_channel=ZC.APP_CHANNEL,
                         include_station_diag=inc_station,
                         include_conversations=inc_conv,
                     )
@@ -2729,7 +3065,9 @@ def main() -> int:
         ZAPPVPN.APP_VPN.sync(cfg)
 
     srv = ThreadingControlServer(("127.0.0.1", args.control_port), make_handler(manager, control_token))
-    LOG_BUFFER.append(f"[daemon] {ZC.APP_TITLE} v{ZC.APP_VERSION} ready on 127.0.0.1:{args.control_port}")
+    LOG_BUFFER.append(
+        f"[daemon] {ZC.APP_TITLE} v{ZC.APP_VERSION} (code={ZC.APP_VERSION_CODE}, channel={ZC.APP_CHANNEL}) ready on 127.0.0.1:{args.control_port}"
+    )
 
     def _cleanup_orphan_stand() -> None:
         try:

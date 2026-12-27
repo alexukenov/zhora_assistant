@@ -7,6 +7,8 @@ contextBridge.exposeInMainWorld("zhoraDesktop", {
   selectFile: (opts) => ipcRenderer.invoke("zhora:select-file", opts),
   pickTextFile: (opts) => ipcRenderer.invoke("zhora:pick-text-file", opts),
   saveTextFile: (payload) => ipcRenderer.invoke("zhora:save-text-file", payload),
+  openDownloadedInstaller: (filePath) => ipcRenderer.invoke("zhora:open-downloaded-installer", filePath),
+  showInFolder: (filePath) => ipcRenderer.invoke("zhora:show-in-folder", filePath),
   openSystemNetworkSettings: () => ipcRenderer.invoke("zhora:open-network-settings"),
   openSharingSettings: () => ipcRenderer.invoke("zhora:open-sharing-settings"),
   discoverStations: () => ipcRenderer.invoke("zhora:discover-stations"),

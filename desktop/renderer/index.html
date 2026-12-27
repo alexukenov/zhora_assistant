@@ -30,6 +30,10 @@
       </button>
 
       <div class="cp-top-actions">
+        <button type="button" class="btn sm cp-update-btn hidden" id="btnTopUpdate" title="Доступно обновление">
+          <span id="btnTopUpdateLabel">Обновление</span>
+        </button>
+
         <button type="button" class="btn primary sm cp-sync-btn" id="btnTopSync">
           <span class="cp-sync-dot" aria-hidden="true"></span>
           <span id="btnTopSyncLabel">Загрузить в колонку</span>
@@ -54,6 +58,9 @@
           </button>
           <button type="button" class="cp-menu-item" role="menuitem" id="menuSendReport">
             <span>Сообщить о проблеме</span>
+          </button>
+          <button type="button" class="cp-menu-item" role="menuitem" id="menuCheckUpdates">
+            <span>Проверить обновления</span>
           </button>
           <div class="cp-menu-sep" role="separator"></div>
           <button type="button" class="cp-menu-item" role="menuitem" id="menuDonate">
@@ -255,6 +262,54 @@
       </div>
 
       <p class="donate-disclaimer">Все функции Жоры полностью бесплатны. Поддержка добровольная и не даёт дополнительных платных услуг.</p>
+    </div>
+  </dialog>
+
+  <!-- UPDATE MODAL -->
+  <dialog id="updateDialog" class="dialog" aria-labelledby="updateDialogTitle">
+    <div class="cp-modal-head">
+      <div>
+        <h2 id="updateDialogTitle">Обновление Станции Жоры</h2>
+        <p class="muted small" id="updateDialogSub">Доступна новая сборка</p>
+      </div>
+      <button type="button" class="btn icon-btn ghost" id="btnCloseUpdate" aria-label="Закрыть">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M18 6 6 18"/>
+          <path d="m6 6 12 12"/>
+        </svg>
+      </button>
+    </div>
+    <div class="cp-modal-body">
+      <div class="update-versions-row">
+        <div class="update-ver-box">
+          <span class="small muted">Сейчас установлена</span>
+          <strong id="updateCurrentVer">—</strong>
+        </div>
+        <span class="update-ver-arrow" aria-hidden="true">→</span>
+        <div class="update-ver-box is-new">
+          <span class="small muted">Новая версия</span>
+          <strong id="updateLatestVer">—</strong>
+        </div>
+      </div>
+
+      <ul class="update-notes" id="updateNotesList"></ul>
+      <p class="small muted" id="updateInstallHint"></p>
+
+      <div class="update-progress-wrap hidden" id="updateProgressWrap">
+        <div class="update-progress-bar">
+          <div class="update-progress-fill" id="updateProgressFill"></div>
+        </div>
+        <div class="small muted" id="updateProgressText">Подготовка загрузки…</div>
+      </div>
+
+      <div class="notice error hidden" id="updateErrorBox"></div>
+
+      <div class="update-actions">
+        <button type="button" class="btn primary sm" id="btnStartUpdateDownload">Скачать обновление</button>
+        <button type="button" class="btn primary sm hidden" id="btnOpenInstaller">Открыть установщик</button>
+        <button type="button" class="btn secondary sm hidden" id="btnShowInstallerFolder">Показать в папке</button>
+        <button type="button" class="btn ghost sm hidden" id="btnOpenUpdateBrowser">Открыть в браузере</button>
+      </div>
     </div>
   </dialog>
 

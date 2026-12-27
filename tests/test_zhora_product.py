@@ -1162,6 +1162,144 @@ class StandaloneConfigTest(unittest.TestCase):
                 ["provision_done", "provision_cancelled", "provision_error"],
             )
 
+    def test_version_metadata_diagnostics_and_jsonl_logger(self):
+        import zhora_diagnostics as ZDIAG
+
+        self.assertTrue(ZC.APP_VERSION)
+        self.assertGreater(ZC.APP_VERSION_CODE, 0)
+        self.assertEqual(ZC.APP_VERSION_LABEL, f"{ZC.APP_VERSION}+{ZC.APP_VERSION_CODE}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "events.jsonl"
+            logger = ZDIAG.RotatingJsonlLogger(log_path)
+            logger.append("test", "info", "hello version")
+            line = json.loads(log_path.read_text(encoding="utf-8").strip())
+            self.assertEqual(line["v"], ZC.APP_VERSION_LABEL)
+
+        bundle = ZDIAG.build_diagnostic_bundle(
+            json.loads(json.dumps(ZC.DEFAULT_CONFIG)),
+            trigger="manual",
+            include_station_diag=False,
+        )
+        self.assertEqual(bundle["app"]["version"], ZC.APP_VERSION)
+        self.assertEqual(bundle["app"]["version_code"], ZC.APP_VERSION_CODE)
+        self.assertEqual(bundle["app"]["version_label"], ZC.APP_VERSION_LABEL)
+        self.assertEqual(bundle["app"]["channel"], ZC.APP_CHANNEL)
+
+    def test_check_for_updates_and_downloader_sha256(self):
+        import hashlib
+        import http.server
+        import threading
+        import time
+        import zhora_daemon as ZD
+
+        payload_bytes = b"zhora-installer-test-bytes" * 16
+        good_sha = hashlib.sha256(payload_bytes).hexdigest()
+        bad_sha = "0" * 64
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path.startswith("/api/release"):
+                    body = json.dumps({
+                        "ok": True,
+                        "available": True,
+                        "public": False,
+                        "version": "1.0.0-beta.2",
+                        "version_code": ZC.APP_VERSION_CODE + 1,
+                        "channel": "beta",
+                        "released_at": "2026-12-28",
+                        "notes": ["Fix A", "Feature B"],
+                        "downloads": {
+                            "mac_arm64": {"url": f"http://127.0.0.1:{self.server.server_port}/zhora.dmg", "filename": "StationZhora-1.0.0-beta.2.dmg", "size_mb": 12.3, "sha256": good_sha, "configured": True},
+                            "mac_x64": {"url": f"http://127.0.0.1:{self.server.server_port}/zhora.dmg", "filename": "StationZhora-1.0.0-beta.2.dmg", "size_mb": 12.3, "sha256": good_sha, "configured": True},
+                            "win_x64": {"url": f"http://127.0.0.1:{self.server.server_port}/zhora.exe", "filename": "StationZhora-1.0.0-beta.2.exe", "size_mb": 12.3, "sha256": good_sha, "configured": True},
+                            "linux_appimage": {"url": f"http://127.0.0.1:{self.server.server_port}/zhora.AppImage", "filename": "StationZhora-1.0.0-beta.2.AppImage", "size_mb": 12.3, "sha256": good_sha, "configured": True},
+                            "linux_deb": {"url": "", "filename": "", "size_mb": 0, "sha256": "", "configured": False},
+                        },
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith("/api/same"):
+                    body = json.dumps({
+                        "ok": True,
+                        "available": True,
+                        "version": ZC.APP_VERSION,
+                        "version_code": ZC.APP_VERSION_CODE,
+                        "downloads": {
+                            "mac_arm64": {"url": f"http://127.0.0.1:{self.server.server_port}/zhora.dmg", "filename": "same.dmg", "size_mb": 1.0, "sha256": good_sha, "configured": True},
+                        },
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload_bytes)))
+                self.end_headers()
+                self.wfile.write(payload_bytes)
+
+            def log_message(self, format, *args):
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_port
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        old_env = os.environ.get("ZHORA_UPDATE_URL")
+        try:
+            os.environ["ZHORA_UPDATE_URL"] = f"http://127.0.0.1:{port}/api/release"
+            ZD._UPDATE_CACHE = None
+            res = ZD.check_for_updates(force_refresh=True)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["update_available"])
+            self.assertEqual(res["latest_version_code"], ZC.APP_VERSION_CODE + 1)
+            self.assertTrue(res["download"]["configured"])
+
+            # Cached call returns same result even when URL switches
+            os.environ["ZHORA_UPDATE_URL"] = f"http://127.0.0.1:{port}/api/same"
+            cached = ZD.check_for_updates(force_refresh=False)
+            self.assertTrue(cached["update_available"])
+
+            # Force refresh sees no newer version
+            same = ZD.check_for_updates(force_refresh=True)
+            self.assertTrue(same["ok"])
+            self.assertFalse(same["update_available"])
+
+            # Downloader success with valid sha256
+            with tempfile.TemporaryDirectory() as tmp:
+                dl_mgr = ZD.UpdateDownloadManager(downloads_dir=Path(tmp))
+                dl_url = f"http://127.0.0.1:{port}/zhora.dmg"
+                self.assertTrue(dl_mgr.start(dl_url, "test.dmg", good_sha)["ok"])
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and dl_mgr.status()["state"] == "downloading":
+                    time.sleep(0.05)
+                st_ok = dl_mgr.status()
+                self.assertEqual(st_ok["state"], "ready")
+                self.assertEqual(Path(st_ok["file_path"]).read_bytes(), payload_bytes)
+
+                # Downloader fails cleanly on sha256 mismatch
+                self.assertTrue(dl_mgr.start(dl_url, "bad.dmg", bad_sha)["ok"])
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and dl_mgr.status()["state"] == "downloading":
+                    time.sleep(0.05)
+                st_bad = dl_mgr.status()
+                self.assertEqual(st_bad["state"], "error")
+                self.assertFalse((Path(tmp) / "bad.dmg").exists())
+        finally:
+            ZD._UPDATE_CACHE = None
+            if old_env is None:
+                os.environ.pop("ZHORA_UPDATE_URL", None)
+            else:
+                os.environ["ZHORA_UPDATE_URL"] = old_env
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
