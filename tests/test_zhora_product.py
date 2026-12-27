@@ -936,6 +936,67 @@ class StandaloneConfigTest(unittest.TestCase):
         past = ZD._compute_reminder_times("2020-01-01T10:00", 30, "Europe/Moscow")
         self.assertFalse(past["ok"])
 
+    def test_donate_links_resolution_remote_and_fallback(self):
+        from unittest import mock
+        import zhora_daemon as ZD
+
+        # Legacy placeholder and empty value auto-upgrade to zhora.pro/donate
+        self.assertEqual(ZC.DEFAULT_DONATE_URL, "https://zhora.pro/donate")
+        self.assertEqual(ZC.resolve_donate_url({}), "https://zhora.pro/donate")
+        self.assertEqual(
+            ZC.resolve_donate_url({"system": {"donate_url": "https://boosty.to/your-handle"}}),
+            "https://zhora.pro/donate",
+        )
+        self.assertEqual(
+            ZC.resolve_donate_url({"system": {"donate_url": "https://boosty.to/real-author"}}),
+            "https://boosty.to/real-author",
+        )
+
+        class _FakeResp:
+            status = 200
+
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def read(self, _n=-1):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        remote_payload = json.dumps({
+            "ok": True,
+            "page_url": "https://zhora.pro/donate",
+            "ru": {"provider": "cloudtips", "url": "https://pay.cloudtips.ru/p/12345678", "configured": True},
+            "world": {"provider": "tribute", "url": "", "configured": False},
+        }).encode("utf-8")
+
+        ZD._DONATE_LINKS_CACHE = None
+        with mock.patch("zhora_daemon.urllib.request.urlopen", return_value=_FakeResp(remote_payload)):
+            res = ZD.get_donate_links(force_refresh=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["source"], "remote")
+        self.assertTrue(res["ru"]["configured"])
+        self.assertEqual(res["ru"]["url"], "https://pay.cloudtips.ru/p/12345678")
+        self.assertFalse(res["world"]["configured"])
+        self.assertEqual(res["world"]["url"], ZC.DEFAULT_DONATE_WORLD_URL)
+
+        # Offline fallback returns safe zhora.pro redirects
+        ZD._DONATE_LINKS_CACHE = None
+        with (
+            mock.patch("zhora_daemon.urllib.request.urlopen", side_effect=OSError("offline")),
+            mock.patch("zhora_daemon.ZAPPVPN.open_url", side_effect=OSError("offline")),
+        ):
+            fb = ZD.get_donate_links(force_refresh=True)
+        self.assertTrue(fb["ok"])
+        self.assertEqual(fb["source"], "fallback")
+        self.assertEqual(fb["ru"]["url"], ZC.DEFAULT_DONATE_RU_URL)
+        self.assertEqual(fb["world"]["url"], ZC.DEFAULT_DONATE_WORLD_URL)
+        ZD._DONATE_LINKS_CACHE = None
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,4 +12,9 @@ contextBridge.exposeInMainWorld("zhoraDesktop", {
   discoverStations: () => ipcRenderer.invoke("zhora:discover-stations"),
   yandexMusicAuth: () => ipcRenderer.invoke("zhora:yandex-music-auth"),
   setPrefs: (prefs) => ipcRenderer.invoke("zhora:set-prefs", prefs),
+  onOpenDonate: (cb) => {
+    if (typeof cb === "function") {
+      ipcRenderer.on("zhora:open-donate", () => cb());
+    }
+  },
 });

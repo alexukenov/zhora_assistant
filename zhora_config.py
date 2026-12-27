@@ -22,7 +22,18 @@ from zoneinfo import ZoneInfo
 APP_NAME = "StationZhora"
 APP_TITLE = "Станция Жора"
 APP_VERSION = "1.0.0"
-DEFAULT_DONATE_URL = "https://boosty.to/your-handle"
+DEFAULT_DONATE_URL = "https://zhora.pro/donate"
+DEFAULT_DONATE_API_URL = "https://zhora.pro/api/donate"
+DEFAULT_DONATE_RU_URL = "https://zhora.pro/api/donate?go=ru"
+DEFAULT_DONATE_WORLD_URL = "https://zhora.pro/api/donate?go=world"
+_LEGACY_DONATE_PLACEHOLDER = "https://boosty.to/your-handle"
+
+
+def resolve_donate_url(cfg: dict | None) -> str:
+    raw = str((((cfg or {}).get("system") or {}).get("donate_url")) or "").strip()
+    if not raw or raw.rstrip("/") == _LEGACY_DONATE_PLACEHOLDER or not raw.startswith(("http://", "https://")):
+        return DEFAULT_DONATE_URL
+    return raw
 
 DEFAULT_CONFIG: dict = {
     "assistant": {

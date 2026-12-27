@@ -12,7 +12,8 @@ let tray = null;
 let engineProc = null;
 let isQuitting = false;
 let minimizeToTray = true;
-let donateUrl = "https://boosty.to/your-handle";
+let donateUrl = "https://zhora.pro/donate";
+const LEGACY_DONATE_PLACEHOLDER = "https://boosty.to/your-handle";
 let controlUrl = "";
 let controlToken = crypto.randomBytes(24).toString("hex");
 
@@ -262,6 +263,13 @@ function createTray() {
     {
       label: "Поддержать проект ☕",
       click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          if (mainWindow.isMinimized()) mainWindow.restore();
+          mainWindow.show();
+          mainWindow.focus();
+          mainWindow.webContents.send("zhora:open-donate");
+          return;
+        }
         if (donateUrl && /^https?:\/\//i.test(donateUrl)) shell.openExternal(donateUrl);
       },
     },
@@ -593,7 +601,10 @@ function registerIpc() {
       minimizeToTray = prefs.minimizeToTray;
     }
     if (typeof prefs.donateUrl === "string" && /^https?:\/\//i.test(prefs.donateUrl.trim())) {
-      donateUrl = prefs.donateUrl.trim();
+      const nextUrl = prefs.donateUrl.trim();
+      donateUrl = nextUrl.replace(/\/+$/, "") === LEGACY_DONATE_PLACEHOLDER
+        ? "https://zhora.pro/donate"
+        : nextUrl;
     }
     if (typeof prefs.autoStart === "boolean") {
       try {

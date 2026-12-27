@@ -199,6 +199,64 @@
     </div>
   </dialog>
 
+  <!-- DONATE MODAL (CloudTips RU + Tribute World via zhora.pro) -->
+  <dialog id="donateDialog" class="cp-modal cp-donate-modal" closedby="any" aria-labelledby="donateTitle">
+    <div class="cp-modal-head">
+      <div class="donate-head-brand">
+        <span class="avatar-ring donate-avatar">
+          <img src="../assets/mascot/party.png" alt="Жора" />
+        </span>
+        <div>
+          <h2 id="donateTitle">Поддержать проект</h2>
+          <p class="muted small">Жора бесплатный и без рекламы. Если он сэкономил тебе время и нервы — можно угостить автора кофе.</p>
+        </div>
+      </div>
+      <button type="button" class="btn icon-btn ghost" id="btnCloseDonate" aria-label="Закрыть">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M18 6 6 18"/>
+          <path d="m6 6 12 12"/>
+        </svg>
+      </button>
+    </div>
+
+    <div class="cp-modal-tabs" role="tablist" aria-label="Способы поддержки">
+      <button type="button" class="cp-tab-btn" role="tab" id="donateTabBtnRu" aria-selected="true" data-donate-tab="ru">Из России · СБП / карта</button>
+      <button type="button" class="cp-tab-btn" role="tab" id="donateTabBtnWorld" aria-selected="false" data-donate-tab="world">Другие страны · Telegram</button>
+    </div>
+
+    <div class="cp-modal-body">
+      <div id="donatePaneRu" class="donate-pane" role="tabpanel" aria-labelledby="donateTabBtnRu">
+        <div class="donate-qr-card">
+          <div class="donate-qr-frame" id="donateQrRu" aria-live="polite"></div>
+          <div class="donate-qr-copy">
+            <strong>CloudTips · СБП и карты МИР</strong>
+            <p class="muted small">Наведи камеру телефона — оплата по СБП или картой МИР за 5 секунд без регистрации (CloudTips).</p>
+            <div class="donate-actions">
+              <button type="button" class="btn primary sm" id="btnOpenDonateRu" autofocus>Открыть CloudTips</button>
+              <button type="button" class="btn secondary sm" id="btnCopyDonateRu">Скопировать ссылку</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="donatePaneWorld" class="donate-pane" role="tabpanel" aria-labelledby="donateTabBtnWorld" hidden>
+        <div class="donate-qr-card">
+          <div class="donate-qr-frame" id="donateQrWorld" aria-live="polite"></div>
+          <div class="donate-qr-copy">
+            <strong>Tribute · Telegram</strong>
+            <p class="muted small">Наведи камеру или открой в браузере — зарубежные карты Visa/MC, Apple/Google Pay и TON/USDT (Tribute).</p>
+            <div class="donate-actions">
+              <button type="button" class="btn primary sm" id="btnOpenDonateWorld">Открыть Tribute</button>
+              <button type="button" class="btn secondary sm" id="btnCopyDonateWorld">Скопировать ссылку</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <p class="donate-disclaimer">Все функции Жоры полностью бесплатны. Поддержка добровольная и не даёт дополнительных платных услуг.</p>
+    </div>
+  </dialog>
+
   <!-- FULLSCREEN STORYTELLING SETUP WIZARD (kept intact) -->
   <div id="setupWizardOverlay" class="wizard-overlay hidden" role="dialog" aria-modal="true" aria-label="Знакомство со Станцией Жора">
     <div class="wizard-ambient" aria-hidden="true"></div>
@@ -255,6 +313,7 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script src="station_models.js"></script>
+  <script src="qr.js"></script>
   <script src="app.js"></script>
   <script src="wizard.js"></script>
 </body>

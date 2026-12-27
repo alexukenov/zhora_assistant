@@ -10,4 +10,7 @@ return [
     // Optional Telegram notification on new report (leave empty to disable)
     'tg_bot_token' => '',
     'tg_chat_id' => '',
+    // Donation links (override in config.local.php without rebuilding desktop apps)
+    'donate_ru_url' => '',    // e.g. https://pay.cloudtips.ru/p/...
+    'donate_world_url' => '', // e.g. https://t.me/tribute/app?startapp=...
 ];

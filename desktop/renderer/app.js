@@ -2952,6 +2952,77 @@
     if (tab === "logs") refreshLogs();
   }
 
+  let donateState = {
+    loaded: false,
+    loading: false,
+    activeTab: "ru",
+    ru: { url: "https://zhora.pro/api/donate?go=ru", configured: false },
+    world: { url: "https://zhora.pro/api/donate?go=world", configured: false },
+  };
+
+  function renderDonateQr() {
+    const qrApi = window.ZHORA_QR;
+    const ruEl = $("#donateQrRu");
+    const worldEl = $("#donateQrWorld");
+    if (qrApi && typeof qrApi.toSvg === "function") {
+      try {
+        if (ruEl) ruEl.innerHTML = qrApi.toSvg(donateState.ru.url, { label: "QR-код CloudTips" });
+        if (worldEl) worldEl.innerHTML = qrApi.toSvg(donateState.world.url, { label: "QR-код Tribute в Telegram" });
+      } catch {}
+    }
+  }
+
+  function switchDonateTab(tab = "ru") {
+    const next = tab === "world" ? "world" : "ru";
+    donateState.activeTab = next;
+    const ruBtn = $("#donateTabBtnRu");
+    const worldBtn = $("#donateTabBtnWorld");
+    const ruPane = $("#donatePaneRu");
+    const worldPane = $("#donatePaneWorld");
+    if (ruBtn) ruBtn.setAttribute("aria-selected", String(next === "ru"));
+    if (worldBtn) worldBtn.setAttribute("aria-selected", String(next === "world"));
+    if (ruPane) ruPane.hidden = next !== "ru";
+    if (worldPane) worldPane.hidden = next !== "world";
+  }
+
+  async function loadDonateLinks() {
+    if (donateState.loaded || donateState.loading) return;
+    donateState.loading = true;
+    try {
+      const res = await api("GET", "/api/donate/links");
+      if (res?.ok) {
+        if (res.ru?.url && /^https:\/\//i.test(res.ru.url)) {
+          donateState.ru = { url: res.ru.url, configured: Boolean(res.ru.configured) };
+        }
+        if (res.world?.url && /^https:\/\//i.test(res.world.url)) {
+          donateState.world = { url: res.world.url, configured: Boolean(res.world.configured) };
+        }
+        donateState.loaded = res.source === "remote";
+        renderDonateQr();
+      }
+    } catch {
+      // keep safe zhora.pro defaults
+    } finally {
+      donateState.loading = false;
+    }
+  }
+
+  function openDonateDialog(initialTab = "ru") {
+    const dlg = $("#donateDialog");
+    if (!dlg) {
+      openExternal("https://zhora.pro/donate");
+      return;
+    }
+    switchDonateTab(initialTab);
+    renderDonateQr();
+    if (!dlg.open) dlg.showModal();
+    loadDonateLinks();
+  }
+
+  function closeDonateDialog() {
+    closeTopLayer($("#donateDialog"));
+  }
+
   function openDiagDialog(tab = "services") {
     const dlg = $("#diagDialog");
     if (!dlg) return;
@@ -3013,9 +3084,21 @@
     $("#menuOpenDiag")?.addEventListener("click", () => { closeMenu(); openDiagDialog("logs"); });
     $("#menuDonate")?.addEventListener("click", () => {
       closeMenu();
-      const url = config?.system?.donate_url || "https://boosty.to/your-handle";
-      openExternal(url);
+      openDonateDialog("ru");
     });
+
+    // Donate Modal
+    const donateDlg = $("#donateDialog");
+    installDialogLightDismiss(donateDlg);
+    $("#btnCloseDonate")?.addEventListener("click", () => closeDonateDialog());
+    $$("[data-donate-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => switchDonateTab(btn.dataset.donateTab));
+    });
+    $("#btnOpenDonateRu")?.addEventListener("click", () => openExternal(donateState.ru.url));
+    $("#btnCopyDonateRu")?.addEventListener("click", () => copyText(donateState.ru.url, "Ссылка скопирована"));
+    $("#btnOpenDonateWorld")?.addEventListener("click", () => openExternal(donateState.world.url));
+    $("#btnCopyDonateWorld")?.addEventListener("click", () => copyText(donateState.world.url, "Ссылка скопирована"));
+    window.zhoraDesktop?.onOpenDonate?.(() => openDonateDialog("ru"));
 
     $("#btnFixPorts")?.addEventListener("click", async () => {
       await api("POST", "/api/services/fix-ports");
@@ -3191,6 +3274,7 @@
       },
       copyDiag: () => copyDiagnostics(),
       openReport: (trigger) => openDiagnosticReport(trigger),
+      openDonate: (tab) => openDonateDialog(tab || "ru"),
     };
 
     await refreshStatus();

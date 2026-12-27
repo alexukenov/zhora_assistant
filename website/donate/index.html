@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Поддержать проект — Станция Жора</title>
+  <meta name="description" content="Добровольная поддержка бесплатного open-source проекта Станция Жора через CloudTips (СБП и карты РФ) или Telegram Tribute (зарубежные карты и TON)." />
+  <link rel="icon" type="image/png" href="../assets/favicon.png" />
+  <link rel="apple-touch-icon" href="../assets/apple-touch-icon.png" />
+  <link rel="stylesheet" href="../fonts.css" />
+  <link rel="stylesheet" href="../styles.css" />
+  <style>
+    .donate-page {
+      min-height: 100svh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 40px 20px;
+    }
+    .donate-shell {
+      width: min(760px, 100%);
+      background: rgba(20, 17, 14, 0.86);
+      border: 1px solid rgba(255, 240, 222, 0.12);
+      border-radius: 26px;
+      padding: 32px;
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.55);
+      backdrop-filter: blur(18px);
+    }
+    .donate-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    .donate-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      text-decoration: none;
+      color: inherit;
+    }
+    .donate-brand img {
+      width: 42px;
+      height: 42px;
+      border-radius: 50%;
+    }
+    .donate-shell h1 {
+      margin: 0 0 8px;
+      font-size: clamp(26px, 4vw, 34px);
+    }
+    .donate-lead {
+      margin: 0 0 24px;
+      opacity: 0.8;
+      line-height: 1.55;
+      max-width: 60ch;
+    }
+    .donate-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 16px;
+    }
+    .donate-card {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 22px;
+      border-radius: 18px;
+      border: 1px solid rgba(255, 240, 222, 0.12);
+      background: rgba(255, 244, 232, 0.035);
+    }
+    .donate-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .donate-card h2 {
+      margin: 0;
+      font-size: 18px;
+    }
+    .donate-badge {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      background: rgba(235, 149, 62, 0.16);
+      color: #f4b267;
+      white-space: nowrap;
+    }
+    .donate-card p {
+      margin: 0;
+      opacity: 0.78;
+      font-size: 14px;
+      line-height: 1.5;
+      flex: 1;
+    }
+    .donate-card .btn[aria-disabled="true"] {
+      opacity: 0.55;
+      pointer-events: none;
+    }
+    .donate-note {
+      margin: 22px 0 0;
+      padding-top: 16px;
+      border-top: 1px solid rgba(255, 240, 222, 0.08);
+      font-size: 13px;
+      line-height: 1.5;
+      opacity: 0.68;
+    }
+  </style>
+</head>
+<body>
+  <main class="donate-page">
+    <section class="donate-shell" aria-labelledby="donate-heading">
+      <div class="donate-top">
+        <a class="donate-brand" href="../">
+          <img src="../assets/logo-beaver.png" alt="" width="42" height="42" />
+          <span class="brand-lockup">
+            <span class="wordmark">ЖОРА</span>
+            <span class="brand-sub">умная колонка</span>
+          </span>
+        </a>
+        <a class="btn btn-glass" href="../">← На главную</a>
+      </div>
+
+      <h1 id="donate-heading">Поддержать проект</h1>
+      <p class="donate-lead">Станция Жора — бесплатное приложение без рекламы и подписок. Если проект сэкономил тебе время и нервы, можно угостить автора кофе.</p>
+
+      <div class="donate-grid">
+        <article class="donate-card">
+          <div class="donate-card-head">
+            <h2>Из России</h2>
+            <span class="donate-badge" id="badgeRu">CloudTips · СБП</span>
+          </div>
+          <p>Быстрый перевод по СБП или российской картой МИР за 5 секунд — регистрация не нужна.</p>
+          <a class="btn btn-primary" id="linkRu" href="/api/donate?go=ru" aria-disabled="true" rel="noopener noreferrer" target="_blank">Загрузка…</a>
+        </article>
+
+        <article class="donate-card">
+          <div class="donate-card-head">
+            <h2>Другие страны и Telegram</h2>
+            <span class="donate-badge" id="badgeWorld">Tribute</span>
+          </div>
+          <p>Зарубежные карты Visa и Mastercard, Apple/Google Pay и поддержка в TON/USDT через Tribute.</p>
+          <a class="btn btn-glass" id="linkWorld" href="/api/donate?go=world" aria-disabled="true" rel="noopener noreferrer" target="_blank">Загрузка…</a>
+        </article>
+      </div>
+
+      <p class="donate-note">Все функции Станции Жора полностью бесплатны (MIT). Поддержка добровольная — это безвозмездное пожертвование автору без встречных обязательств.</p>
+    </section>
+  </main>
+
+  <script>
+    (async () => {
+      const linkRu = document.getElementById('linkRu');
+      const linkWorld = document.getElementById('linkWorld');
+      const badgeRu = document.getElementById('badgeRu');
+      const badgeWorld = document.getElementById('badgeWorld');
+      try {
+        const res = await fetch('/api/donate', { cache: 'no-store' });
+        if (!res.ok) throw new Error('bad status');
+        const data = await res.json();
+        if (data?.ru?.configured && /^https:\/\//i.test(data.ru.url)) {
+          linkRu.href = data.ru.url;
+          linkRu.textContent = 'Открыть CloudTips';
+          linkRu.removeAttribute('aria-disabled');
+        } else {
+          linkRu.textContent = 'Скоро появится';
+          badgeRu.textContent = 'Скоро';
+        }
+        if (data?.world?.configured && /^https:\/\//i.test(data.world.url)) {
+          linkWorld.href = data.world.url;
+          linkWorld.textContent = 'Открыть Tribute';
+          linkWorld.removeAttribute('aria-disabled');
+        } else {
+          linkWorld.textContent = 'Скоро появится';
+          badgeWorld.textContent = 'Скоро';
+        }
+      } catch {
+        linkRu.textContent = 'Скоро появится';
+        linkWorld.textContent = 'Скоро появится';
+      }
+    })();
+  </script>
+</body>
+</html>

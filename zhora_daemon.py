@@ -1136,6 +1136,99 @@ def push_quasar_config() -> dict:
 
 # ---------------- Progress & status ----------------
 
+_DONATE_LINKS_CACHE: tuple[float, dict] | None = None
+_DONATE_LINKS_TTL_SEC = 600.0
+_DONATE_LINKS_LOCK = threading.Lock()
+
+
+def _valid_https_url(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    u = raw.strip()
+    return u if u.lower().startswith("https://") else ""
+
+
+def get_donate_links(force_refresh: bool = False) -> dict:
+    """Return dynamic donation links from zhora.pro with safe offline fallback."""
+    global _DONATE_LINKS_CACHE
+    now = time.monotonic()
+    with _DONATE_LINKS_LOCK:
+        if not force_refresh and _DONATE_LINKS_CACHE is not None:
+            ts, cached = _DONATE_LINKS_CACHE
+            if (now - ts) < _DONATE_LINKS_TTL_SEC:
+                return dict(cached)
+
+    fallback = {
+        "ok": True,
+        "source": "fallback",
+        "page_url": ZC.DEFAULT_DONATE_URL,
+        "ru": {
+            "provider": "cloudtips",
+            "title": "Из России · СБП и карта",
+            "url": ZC.DEFAULT_DONATE_RU_URL,
+            "configured": False,
+        },
+        "world": {
+            "provider": "tribute",
+            "title": "Другие страны · Telegram",
+            "url": ZC.DEFAULT_DONATE_WORLD_URL,
+            "configured": False,
+        },
+    }
+
+    raw_bytes = b""
+    try:
+        req = urllib.request.Request(
+            ZC.DEFAULT_DONATE_API_URL,
+            headers={"Accept": "application/json", "User-Agent": f"StationZhora/{ZC.APP_VERSION}"},
+        )
+        with urllib.request.urlopen(req, timeout=4.0) as resp:
+            if getattr(resp, "status", 200) == 200:
+                raw_bytes = resp.read(32768)
+    except Exception:
+        try:
+            with ZAPPVPN.open_url(ZC.DEFAULT_DONATE_API_URL, timeout=4.0, prefer_proxy=True) as resp:
+                if getattr(resp, "status", 200) == 200:
+                    raw_bytes = resp.read(32768)
+        except Exception:
+            raw_bytes = b""
+
+    if not raw_bytes:
+        return fallback
+
+    try:
+        remote = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        if not isinstance(remote, dict) or not remote.get("ok"):
+            return fallback
+        page_url = _valid_https_url(remote.get("page_url")) or ZC.DEFAULT_DONATE_URL
+        r_ru = remote.get("ru") if isinstance(remote.get("ru"), dict) else {}
+        r_world = remote.get("world") if isinstance(remote.get("world"), dict) else {}
+        ru_url = _valid_https_url(r_ru.get("url"))
+        world_url = _valid_https_url(r_world.get("url"))
+        result = {
+            "ok": True,
+            "source": "remote",
+            "page_url": page_url,
+            "ru": {
+                "provider": "cloudtips",
+                "title": "Из России · СБП и карта",
+                "url": ru_url or ZC.DEFAULT_DONATE_RU_URL,
+                "configured": bool(ru_url),
+            },
+            "world": {
+                "provider": "tribute",
+                "title": "Другие страны · Telegram",
+                "url": world_url or ZC.DEFAULT_DONATE_WORLD_URL,
+                "configured": bool(world_url),
+            },
+        }
+        with _DONATE_LINKS_LOCK:
+            _DONATE_LINKS_CACHE = (now, result)
+        return dict(result)
+    except Exception:
+        return fallback
+
+
 def compute_setup_progress(cfg: dict, services: dict) -> dict:
     llm_ok = bool(((cfg.get("llm") or {}).get("api_key") or "").strip())
     proxy_ok = services.get("llm_proxy", {}).get("status") == "running"
@@ -1631,6 +1724,11 @@ def make_handler(manager: ServiceManager, control_token: str):
                     self._send(200, {"ok": True, **ZAPPVPN.APP_VPN.status()})
                     return
 
+                if path == "/api/donate/links" and method == "GET":
+                    force = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+                    self._send(200, get_donate_links(force_refresh=force))
+                    return
+
                 if path == "/api/status" and method == "GET":
                     cfg = ZC.load_config()
                     services = manager.status_snapshot()
@@ -1653,7 +1751,7 @@ def make_handler(manager: ServiceManager, control_token: str):
                         "spotify_issue": JT.get_spotify_issue(),
                         "notes_count": len(_load_notes()),
                         "reminders_count": sum(1 for r in _load_reminders() if not r.get("fired")),
-                        "donate_url": ((cfg.get("system") or {}).get("donate_url") or ZC.DEFAULT_DONATE_URL),
+                        "donate_url": ZC.resolve_donate_url(cfg),
                     })
                     return
 

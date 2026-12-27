@@ -3489,6 +3489,7 @@
           <h2>Станция Жора готова!</h2>
           <p class="muted small">Попробуй прямо сейчас:</p>
           <div class="wiz-celebrate-phrase">«Жора, привет! Какая погода?»</div>
+          <button type="button" class="btn ghost sm wiz-donate-btn" id="wizOpenDonate">Угостить бобрика кофе ☕</button>
         </div>
         ${br.getConfig()?.spotify?.enabled ? `
           <div class="wiz-card">
@@ -3964,6 +3965,10 @@
     });
     $("#wizOpenHotspotSettings", body)?.addEventListener("click", () => {
       br.openExternal("ms-settings:network-mobilehotspot");
+    });
+    $("#wizOpenDonate", body)?.addEventListener("click", () => {
+      if (typeof br.openDonate === "function") br.openDonate("ru");
+      else br.openExternal("https://zhora.pro/donate");
     });
     $("#wizEthInstallNpcap", body)?.addEventListener("click", async () => {
       flashEthNpcapState = "downloading";

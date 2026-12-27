@@ -5135,13 +5135,112 @@ body.platform-darwin .cp-topbar {
   }
 }
 
+.cp-modal:modal {
+  overscroll-behavior: contain;
+}
+
 .cp-modal::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
   background-color: rgba(0, 0, 0, 0);
   backdrop-filter: blur(0px);
   transition-property: background-color, backdrop-filter, display, overlay;
   transition-duration: 0.24s;
   transition-timing-function: var(--ease);
   transition-behavior: allow-discrete;
+}
+
+/* Donate Modal */
+.cp-donate-modal {
+  width: min(560px, calc(100vw - 32px));
+}
+
+.donate-head-brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+
+.donate-avatar {
+  width: 54px;
+  height: 54px;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 1px rgba(235, 149, 62, 0.35), 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.donate-qr-card {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 16px;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 240, 222, 0.1);
+  background: rgba(255, 244, 232, 0.03);
+}
+
+.donate-qr-frame {
+  width: 176px;
+  height: 176px;
+  flex-shrink: 0;
+  padding: 10px;
+  border-radius: 14px;
+  background: #ffffff;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.donate-qr-frame svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.donate-qr-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.donate-qr-copy strong {
+  font-size: 15px;
+  color: var(--text);
+}
+
+.donate-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.donate-disclaimer {
+  margin: 14px 2px 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.wiz-donate-btn {
+  margin-top: 12px;
+  color: var(--text-secondary);
+}
+
+.wiz-donate-btn:hover {
+  color: var(--amber);
+}
+
+@media (max-width: 540px) {
+  .donate-qr-card {
+    flex-direction: column;
+    text-align: center;
+  }
+  .donate-actions {
+    justify-content: center;
+  }
 }
 
 .cp-modal[open]:where(:not([data-closing])) {

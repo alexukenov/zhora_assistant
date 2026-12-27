@@ -10,6 +10,7 @@ Options -Indexes
   RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
   RewriteRule ^report/?$ report.php [L,QSA]
   RewriteRule ^export/?$ export.php [L,QSA]
+  RewriteRule ^donate/?$ donate.php [L,QSA]
 </IfModule>
 
 <IfModule mod_headers.c>
