@@ -1352,7 +1352,9 @@ fi
 echo "VER=$(cat /system/vendor/quasar/version /etc/quasar_version 2>/dev/null | head -n1 | tr -d '\r\n')"
 FREE_KB=$(df -k /data 2>/dev/null | awk 'NR==2{print $4}')
 echo "FREE_KB=$FREE_KB"
-if [ -f /data/quasar_activate_adb_quasmodrom ] || grep -q "quasar_activate_adb" /system/vendor/quasar/activate_adb.sh /system/vendor/quasar/adb_options.inc 2>/dev/null; then
+if grep -q "/data/quasar/activate_adb" /system/vendor/quasar/activate_adb.sh /system/vendor/quasar/adb_options.inc 2>/dev/null; then
+  echo "MARKER_STYLE=dir"
+elif [ -f /data/quasar_activate_adb_quasmodrom ] || grep -q "quasar_activate_adb" /system/vendor/quasar/activate_adb.sh /system/vendor/quasar/adb_options.inc 2>/dev/null; then
   echo "MARKER_STYLE=underscore"
 else
   echo "MARKER_STYLE=dir"

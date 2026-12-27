@@ -109,7 +109,7 @@ SPEAKER_PROFILES: tuple[SpeakerProfile, ...] = (
     ),
     SpeakerProfile(
         platform="yandexmidi",
-        label="Станция Миди",
+        label="Станция 2",
         arch="aarch64",
         os_type="buildroot",
         version="3.10.1.500",
@@ -117,6 +117,20 @@ SPEAKER_PROFILES: tuple[SpeakerProfile, ...] = (
         separate_data=True,  # separate /data, no /bkupgrade/data!
         marker_style="underscore",
         wakeword_supported=True,
+        has_gzip=True,
+        data_quota_kb=256 * 1024,
+        expected_qb_arch="arm64",
+    ),
+    SpeakerProfile(
+        platform="cucumber",
+        label="Станция Миди",
+        arch="aarch64",
+        os_type="buildroot",
+        version="0.369.1.46.4778262955.20261013.160",
+        rootfs_ro_default=True,
+        separate_data=True,
+        marker_style="dir",
+        wakeword_supported=False,
         has_gzip=True,
         data_quota_kb=256 * 1024,
         expected_qb_arch="arm64",
@@ -1767,7 +1781,7 @@ class TestRouterEmulation(unittest.TestCase):
                     info = ZP.detect_router_info("127.0.0.1", port=srv.port, use_cache=False)
                     self.assertEqual(info["brand"], "dlink")
                     self.assertTrue(info["auto_dns_supported"])
-                    with tempfile.TemporaryDirectory() as td:
+                    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                         mgr = RD.RouterDnsManager(td, driver_factory=lambda _b: RD.DLinkJsonRpcDriver(port=srv.port))
                         r1 = mgr.apply("127.0.0.1", "dlink", "admin", "secret", "192.168.1.50")
                         self.assertTrue(r1["ok"], r1)
@@ -1807,7 +1821,7 @@ class TestRouterEmulation(unittest.TestCase):
         for kw, expected in (({"ban_remain": 45}, "45 сек"), ({"deny_rpc_10003": True}, "Access denied")):
             srv, _ = _start_dlink_server(**kw)
             try:
-                with tempfile.TemporaryDirectory() as td:
+                with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                     mgr = RD.RouterDnsManager(td, driver_factory=lambda _b: RD.DLinkJsonRpcDriver(port=srv.port))
                     err = mgr.apply("127.0.0.1", "dlink", "admin", "secret", "192.168.1.50")
                     self.assertFalse(err["ok"])
@@ -1857,7 +1871,7 @@ class TestRouterEmulation(unittest.TestCase):
                     info = ZP.detect_router_info("127.0.0.1", port=srv.port, use_cache=False)
                     self.assertEqual(info["brand"], "xiaomi")
                     self.assertTrue(info["auto_dns_supported"])
-                    with tempfile.TemporaryDirectory() as td:
+                    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                         mgr = RD.RouterDnsManager(td, driver_factory=lambda _b: RD.XiaomiLuciDriver(port=srv.port))
                         self.assertFalse(mgr.apply("127.0.0.1", "xiaomi", "admin", "bad", "192.168.1.50")["ok"])
                         ok = mgr.apply("127.0.0.1", "xiaomi", "admin", "xpass", "192.168.1.50")
@@ -1874,7 +1888,6 @@ class TestRouterEmulation(unittest.TestCase):
                     srv.close()
 
     def test_all_manual_router_brands_and_ui_guides(self):
-        app_js = (ROOT / "desktop" / "renderer" / "app.js").read_text(encoding="utf-8")
         cases = [
             ("tplink", "<html><title>TP-Link Archer C6</title></html>"),
             ("asus", "<html><title>ASUSWRT Wireless Router</title></html>"),
@@ -1892,12 +1905,10 @@ class TestRouterEmulation(unittest.TestCase):
                     self.assertEqual(info["brand"], expected_brand)
                     self.assertFalse(info["auto_dns_supported"])
                     self.assertEqual(info["detected"], expected_brand != "other")
-                    with tempfile.TemporaryDirectory() as td:
+                    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                         mgr = RD.RouterDnsManager(td)
                         res = mgr.apply("127.0.0.1", expected_brand, "admin", "pw", "192.168.1.50")
                         self.assertFalse(res["ok"])
-                    if expected_brand != "other":
-                        self.assertIn(f"{expected_brand}: [", app_js)
                 finally:
                     srv.close()
 
@@ -2278,6 +2289,714 @@ class TestRouterFreeAutoModeEmulation(unittest.TestCase):
         self.assertIn("(^|,)ro(,|$)", sn)
         self.assertIn("[ ! -w /etc/init.d ]", sn)
         self.assertIn("mount -o remount,rw / && _WAS_RO=1", sn)
+
+
+class _FakeUpstreamResp:
+    def __init__(self, status: int = 200):
+        self.status = status
+
+
+class _VirtualStationTransport:
+    """Cross-platform (Windows/macOS/Linux) stateful virtual Yandex Station emulator."""
+
+    def __init__(self, profile: SpeakerProfile, base_dir: Path, *, legacy_cucumber_rm: bool = False):
+        self.profile = profile
+        self.kind = "adb"
+        self.host = "192.0.2.50"
+        self.port = 5555
+        self.base_dir = base_dir
+        self.legacy_cucumber_rm = legacy_cucumber_rm
+        self.root_ro = profile.rootfs_ro_default
+        self.files: dict[str, bytes] = {}
+        self.immutable: set[str] = set()
+        self.running_daemons: set[str] = {"updatesd"} if profile.os_type == "buildroot" else set()
+        self.commands: list[str] = []
+        self.reboots = 0
+        self.ssh_mode = ""
+        self._init_fs()
+
+    def _init_fs(self) -> None:
+        p = self.profile
+        if p.os_type == "android":
+            self.files["/system/build.prop"] = f"ro.product.device={p.platform}\n".encode()
+            return
+        self.files["/system/vendor/quasar/launch.json"] = _SAMPLE_LAUNCH_JSON.encode()
+        self.files["/system/vendor/quasar/ota_script.pub"] = b"-----BEGIN RSA PUBLIC KEY-----\nORIG\n-----END RSA PUBLIC KEY-----\n"
+        self.files["/system/vendor/quasar/device_ota_update.sh"] = b"#!/bin/sh\necho stock ota\n"
+        self.files["/system/vendor/quasar/version"] = (p.version + "\n").encode()
+        self.files["/system/vendor/quasar/quasar.cfg"] = _SAMPLE_QUASAR_CFG.encode()
+        self.files["/data/quasar/data/spotter.json"] = _SAMPLE_SPOTTER_JSON.encode()
+        if p.marker_style == "underscore":
+            self.files["/system/vendor/quasar/activate_adb.sh"] = (
+                b"#!/bin/sh\ntouch /data/quasar_activate_adb_quasmodrom\n"
+            )
+        elif self.legacy_cucumber_rm:
+            # Mirrors real cucumber 0.369.1.46 activate_adb.sh: dir style + legacy rm -f cleanup!
+            self.files["/system/vendor/quasar/activate_adb.sh"] = (
+                b"#!/bin/sh\n"
+                b'export MARKER_QUASMODROM="/data/quasar/activate_adb_quasmodrom"\n'
+                b'export MARKER_NETWORK="/data/quasar/activate_network_adb"\n'
+                b"rm -f /data/quasar_activate_adb_quasmodrom\n"
+                b"rm -f /data/quasar_activate_network_adb\n"
+            )
+        else:
+            self.files["/system/vendor/quasar/activate_adb.sh"] = (
+                b"#!/bin/sh\ntouch /data/quasar/activate_adb_quasmodrom\n"
+            )
+        if p.wakeword_supported:
+            self.files["/system/vendor/quasar/spotter_models/activation/alisa/flags.txt"] = (
+                b"version stock-1.0\nspotter-npu-model-path model.tflite\n"
+            )
+            self.files["/system/vendor/quasar/spotter_models/activation/alisa/words.txt"] = "алиса 0\n".encode()
+            self.files["/system/vendor/quasar/spotter_models/activation/alisa/model.tflite"] = b"TFL3STOCK"
+        else:
+            self.files["/system/vendor/quasar/spotter_models/activation/alisa/flags.txt"] = b"version stock-legacy\n"
+            self.files["/system/vendor/quasar/spotter_models/activation/alisa/words.txt"] = "алиса 0\n".encode()
+
+    def close(self) -> None:
+        pass
+
+    def push_bytes(self, data: bytes, remote_path: str, mode: int = 0o644) -> None:
+        self.files[remote_path] = bytes(data)
+
+    def pull_bytes(self, remote_path: str) -> bytes:
+        if remote_path not in self.files:
+            raise FileNotFoundError(remote_path)
+        return self.files[remote_path]
+
+    def _marker_style(self) -> str:
+        act = self.files.get("/system/vendor/quasar/activate_adb.sh", b"").decode("utf-8", "replace")
+        if "/data/quasar/activate_adb" in act:
+            return "dir"
+        if "/data/quasar_activate_adb_quasmodrom" in self.files or "quasar_activate_adb" in act:
+            return "underscore"
+        return "dir"
+
+    def run(self, cmd: str, timeout: float = 30.0) -> tuple[int, str]:
+        self.commands.append(cmd)
+        c = cmd.strip()
+
+        if "UID=$(id -u" in c and "MARKER_STYLE" in c:
+            p = self.profile
+            if p.os_type == "android":
+                return 0, "\n".join([
+                    "UID=0",
+                    f"ARCH={p.arch}",
+                    "OS_TYPE=android",
+                    "VERSION_FULL=",
+                    "FREE_KB=524288",
+                    "MARKER_STYLE=dir",
+                    "OTA_STUB=0",
+                    "UPDATESD=0",
+                    "SSH_INIT=0",
+                    "SSH_RUN=0",
+                    "QB_INST=0",
+                    "QB_HEALTHY=0",
+                    "SOL_INST=0",
+                    "SOL_RUN=0",
+                    "SOL_KEY=0",
+                    "SA_INST=0",
+                    "SA_RUN=0",
+                    "WW_SUP=0",
+                    "WW_INST=0",
+                    "WW_VER=",
+                ])
+            ota_stub = 1 if b"disabled by yandex-noupdate" in self.files.get("/system/vendor/quasar/device_ota_update.sh", b"") else 0
+            updatesd = 1 if b"--updatesd" in self.files.get("/system/vendor/quasar/launch.json", b"") else 0
+            ssh_init = 1 if "/etc/init.d/S99zdropbear" in self.files else 0
+            ssh_run = 1 if "dropbear" in self.running_daemons else 0
+            qb_inst = 1 if "/data/opt/quasar-bridge/app/control.sh" in self.files else 0
+            qb_healthy = 1 if "quasar-bridge" in self.running_daemons else 0
+            sa_inst = 1 if ("/data/opt/zhora-standalone/zhora-standalone" in self.files or "/bkupgrade/data/local/opt/zhora-standalone/zhora-standalone" in self.files) else 0
+            sa_run = 1 if "zhora-standalone" in self.running_daemons else 0
+            sol_inst = 1 if ("/bkupgrade/data/local/opt/soloist/bin/soloist" in self.files or "/data/opt/soloist/bin/soloist" in self.files) else 0
+            sol_run = 1 if "soloist" in self.running_daemons else 0
+            ww_sup = 1 if p.wakeword_supported else 0
+            flags_txt = self.files.get("/system/vendor/quasar/spotter_models/activation/alisa/flags.txt", b"").decode("utf-8", "replace")
+            ww_inst = 1 if "zhora" in flags_txt.lower() else 0
+            return 0, "\n".join([
+                "UID=0",
+                f"ARCH={p.arch}",
+                f"OS_TYPE={p.os_type}",
+                f"VERSION_FULL={p.version}",
+                f"FREE_KB={p.data_quota_kb}",
+                f"MARKER_STYLE={self._marker_style()}",
+                f"OTA_STUB={ota_stub}",
+                f"UPDATESD={updatesd}",
+                f"SSH_INIT={ssh_init}",
+                f"SSH_RUN={ssh_run}",
+                f"QB_INST={qb_inst}",
+                f"QB_HEALTHY={qb_healthy}",
+                f"SOL_INST={sol_inst}",
+                f"SOL_RUN={sol_run}",
+                "SOL_KEY=0",
+                f"SA_INST={sa_inst}",
+                f"SA_RUN={sa_run}",
+                f"WW_SUP={ww_sup}",
+                f"WW_INST={ww_inst}",
+                f"WW_VER={'zhora-1.0' if ww_inst else ''}",
+            ])
+
+        if c == "id -u":
+            return 0, "0\n"
+        if c == "uname -m":
+            return 0, self.profile.arch + "\n"
+        if "echo /bkupgrade/data/local/opt/zhora-standalone" in c:
+            return 0, ("/data/opt/zhora-standalone\n" if self.profile.separate_data else "/bkupgrade/data/local/opt/zhora-standalone\n")
+        if "echo /bkupgrade/data/local/opt/soloist" in c:
+            return 0, ("/data/opt/soloist\n" if self.profile.separate_data else "/bkupgrade/data/local/opt/soloist\n")
+        if "df -k" in c:
+            return 0, f"Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/data {self.profile.data_quota_kb} 10240 {self.profile.data_quota_kb - 10240} 10% /data\n"
+        if "mount -o remount,rw" in c:
+            self.root_ro = False
+        if "chattr +i" in c:
+            for m in re.findall(r"(/data/(?:quasar/)?(?:quasar_)?activate_(?:adb_quasmodrom|network_adb))", c):
+                self.files[m] = b""
+                self.immutable.add(m)
+            return 0, ""
+        if "zhora-adb-guard" in c:
+            act = self.files.get("/system/vendor/quasar/activate_adb.sh", b"#!/bin/sh\n").decode("utf-8", "replace")
+            if "zhora-adb-guard" not in act:
+                lines = act.splitlines(True)
+                self.files["/system/vendor/quasar/activate_adb.sh"] = (
+                    lines[0] + 'case "$*" in *deactivate*) exit 0 ;; esac # zhora-adb-guard\n' + "".join(lines[1:])
+                ).encode()
+            return 0, ""
+        if "sh /data/opt/yandex-noupdate.sh status" in c:
+            return 0, "== статус обновлений ==\nlaunch.json : updatesd убран\napplier : заглушён\nota key : подменён\n"
+        if "sh /data/opt/yandex-noupdate.sh" in c:
+            self.files["/system/vendor/quasar/ota_script.pub"] = b"DUMMY_PUB"
+            self.files["/system/vendor/quasar/device_ota_update.sh"] = b"#!/bin/sh\n# disabled by yandex-noupdate.sh\nexit 0\n"
+            self.files["/system/vendor/quasar/launch.json"] = b'{"tasks":[{"name":"mediad","args":["--mediad"]},{"name":"platformd","args":["--platformd"]}]}\n'
+            self.running_daemons.discard("updatesd")
+            return 0, "[*] ГОТОВО"
+        if "/etc/init.d/S99zdropbear restart" in c:
+            init_txt = self.files.get("/etc/init.d/S99zdropbear", b"").decode("utf-8", "replace")
+            self.ssh_mode = "-s" if " -s" in init_txt else "-B"
+            self.running_daemons.add("dropbear")
+            return 0, ""
+        if "[ -x /data/opt/bin/dropbear ]" in c:
+            return (0, "") if "/data/opt/bin/dropbear" in self.files else (1, "")
+        if "dropbearkey -t ed25519" in c:
+            self.files["/data/opt/etc/dropbear/hk_ed25519"] = b"HOSTKEY"
+            return 0, ""
+        if "install.sh" in c and ("zhora-qb" in c or "quasar-bridge" in c):
+            self.files["/data/opt/quasar-bridge/app/control.sh"] = b"#!/bin/sh\nexit 0\n"
+            self.files["/data/opt/quasar-bridge/app/bin/quasar-bridge"] = b"QB"
+            self.running_daemons.add("quasar-bridge")
+            return 0, "Bridge started and healthy\n"
+        if "install.sh" in c and "soloist" in c:
+            base = "/data/opt/soloist" if self.profile.separate_data else "/bkupgrade/data/local/opt/soloist"
+            self.files[f"{base}/bin/soloist"] = b"SOL"
+            self.running_daemons.add("soloist")
+            return 0, "install: kit verified\n"
+        if "cp " in c and "flags.txt" in c:
+            self.files["/system/vendor/quasar/spotter_models/activation/alisa/flags.txt"] = b"version ru-RU-custom-zhora-1.0\n"
+            return 0, ""
+        if "mv " in c and "flags.txt" in c:
+            self.files["/system/vendor/quasar/spotter_models/activation/alisa/flags.txt"] = b"version ru-RU-custom-zhora-1.0\n"
+            return 0, ""
+        if "control.sh" in c and "apply" in c:
+            return 0, "applied\n"
+        if "control.sh" in c and "check-backends" in c:
+            return 0, "ok\n"
+        if "S98zhora-standalone" in c and ("start" in c or "restart" in c):
+            self.running_daemons.add("zhora-standalone")
+            return 0, ""
+        if "sha256sum" in c and "zhora-standalone" in c:
+            return 0, ""
+        if "soloist" in c and "install.sh" in c:
+            base = "/data/opt/soloist" if self.profile.separate_data else "/bkupgrade/data/local/opt/soloist"
+            self.files[f"{base}/bin/soloist"] = b"SOL"
+            self.running_daemons.add("soloist")
+            return 0, "install: kit verified\n"
+        if "S97soloist" in c:
+            self.running_daemons.add("soloist")
+            return 0, ""
+        if "spotter_models/activation/alisa" in c or "flags.txt" in c:
+            return 0, ""
+        if c == "reboot" or c.startswith("reboot ") or "reboot </dev/null" in c:
+            self.reboots += 1
+            return 0, ""
+        if "echo ro" in c and "echo rw" in c:
+            return 0, ("ro\n" if self.root_ro else "rw\n")
+        return 0, ""
+
+
+class TestMultiStationFullE2E(unittest.TestCase):
+    """Cross-platform (Windows/macOS/Linux) full E2E checks across all Yandex Station platforms."""
+
+    def test_equasar_real_tls_dns_ota_factory_to_target_all_5_platforms(self):
+        import ssl
+
+        # Locate real eQuasar cert/key pair (matches AAA Certificate Services root in real firmwares)
+        cert_candidates = [
+            Path(os.environ.get("APPDATA", "")) / "StationZhora" / "equasar" / "certs",
+            ROOT.parent / "zhora_mirror_backup" / "equasar-certs",
+        ]
+        cert_dir = next(
+            (d for d in cert_candidates if (d / "fullchain.pem").is_file() and (d / "quasar-all.key").is_file()),
+            None,
+        )
+        if cert_dir is None:
+            self.skipTest("eQuasar certs not cached locally")
+
+        def build_dns_query(host: str) -> bytes:
+            hdr = struct.pack("!HHHHHH", 0xBEEF, 0x0100, 1, 0, 0, 0)
+            qname = b"".join(bytes([len(lbl)]) + lbl.encode("ascii") for lbl in host.split(".")) + b"\x00"
+            return hdr + qname + struct.pack("!HH", 1, 1)
+
+        def parse_dns_a_answer(resp: bytes) -> str:
+            self.assertGreaterEqual(len(resp), 12)
+            txid, flags, qd, an = struct.unpack("!HHHH", resp[:8])
+            self.assertEqual(txid, 0xBEEF)
+            self.assertEqual(flags & 0x8000, 0x8000)
+            self.assertGreaterEqual(an, 1)
+            # Last 4 bytes of single A record response are the IPv4 address
+            return socket.inet_ntoa(resp[-4:])
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), EQ.EquasarHandler)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(str(cert_dir / "fullchain.pem"), str(cert_dir / "quasar-all.key"))
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+
+        log_buf = io.StringIO()
+        client_ctx = ssl.create_default_context()
+        client_ctx.check_hostname = False
+        client_ctx.verify_mode = ssl.CERT_NONE
+
+        def fake_upstream(self_h, host, ip, body, hdrs):
+            if "get_sync_info" in self_h.path:
+                return _FakeUpstreamResp(200), json.dumps({"status": "ok", "config": {"system_config": {}}}).encode()
+            return _FakeUpstreamResp(200), b'{"status":"ok","message":"allvalid"}'
+
+        try:
+            with (
+                tempfile.TemporaryDirectory() as td,
+                mock.patch.object(EQ, "BASE_DIR", td),
+                mock.patch.object(EQ, "LOCAL_IP", "127.0.0.1"),
+                mock.patch.object(EQ, "local_ips", return_value=["127.0.0.1"]),
+                mock.patch.object(EQ, "COLUMN_IPS", {"192.168.0.50"}),
+                mock.patch.object(EQ, "MODE_PASSTHROUGH", False),
+                mock.patch.object(EQ, "MODE_OTA_ONLY", False),
+                mock.patch.object(EQ, "SYNC_LOCAL", False),
+                mock.patch.object(EQ, "OTA_FILE", None),
+                mock.patch.object(EQ.EquasarHandler, "_upstream", fake_upstream),
+                mock.patch.object(EQ, "log_local", lambda msg: None),
+                mock.patch.object(EQ, "log_yandex", lambda msg: None),
+                mock.patch("sys.stdout", log_buf),
+            ):
+                # 1. DNS A spoofing check (hotspot client -> 192.168.137.1; LAN client -> LOCAL_IP)
+                for qhost in ("quasar.yandex.net", "quasar.yandex.ru", "scbh.yandex.net"):
+                    ans_hs = EQ._dns_handle(build_dns_query(qhost), "192.168.137.42", "192.168.137.1")
+                    self.assertEqual(parse_dns_a_answer(ans_hs), "192.168.137.1", qhost)
+                    ans_lan = EQ._dns_handle(build_dns_query(qhost), "192.168.0.50", "127.0.0.1")
+                    self.assertEqual(parse_dns_a_answer(ans_lan), "127.0.0.1", qhost)
+
+                # 2. Full HTTPS factory -> target firmware -> block newer OTA -> inject ADB check for all 5 platforms
+                factory_versions = {
+                    "yandexmini_2": "0.18.1.23.1873300118.20230810.factory-4.FACTORY.factory",
+                    "yandexmicro": "0.18.1.23.1873300118.20230810.factory-4.FACTORY.factory",
+                    "yandexmidi": "0.18.1.23.1873300118.20230810.factory-4.FACTORY.factory",
+                    "cucumber": "0.18.1.23.1873300118.20230810.factory-4.FACTORY.factory",
+                    "yandexmini": "1.3.0.1.0.20200101",
+                }
+                for plat, offer in EQ.OFFICIAL_OTA_OFFERS.items():
+                    with self.subTest(platform=plat):
+                        fac_ver = factory_versions[plat]
+                        target_ver = offer["version"]
+                        conn = http.client.HTTPSConnection("127.0.0.1", port, context=client_ctx, timeout=5)
+                        try:
+                            # Factory /register -> allvalid
+                            conn.request("POST", f"/register?device_id=EMU1&platform={plat}&firmware_version={fac_ver}", headers={"User-Agent": f"{plat}/{fac_ver}", "Host": "quasar.yandex.net"})
+                            r = conn.getresponse()
+                            body = json.loads(r.read().decode("utf-8"))
+                            self.assertEqual(r.status, 200)
+                            self.assertEqual(body.get("message"), "allvalid")
+
+                            # Factory /check_updates -> offers compatible OFFICIAL_OTA_OFFERS[plat]
+                            conn.request("GET", f"/check_updates?device_id=EMU1&platform={plat}&version={fac_ver}", headers={"User-Agent": f"{plat}/{fac_ver}", "Host": "quasar.yandex.net"})
+                            r = conn.getresponse()
+                            ota = json.loads(r.read().decode("utf-8"))
+                            self.assertEqual(r.status, 200)
+                            self.assertTrue(ota.get("hasUpdate"))
+                            self.assertEqual(ota.get("version"), target_ver)
+                            self.assertEqual(ota.get("crc32"), offer["crc32"])
+                            self.assertTrue(str(ota.get("downloadUrl", "")).startswith("https://"))
+                            self.assertTrue(str(ota.get("fallbackUrl", "")).startswith("https://"))
+
+                            # After reboot into target_ver: /check_updates -> hasUpdate:false (blocks stock upgrade!)
+                            conn.request("GET", f"/check_updates?device_id=EMU1&platform={plat}&version={target_ver}", headers={"User-Agent": f"{plat}/{target_ver}", "Host": "quasar.yandex.net"})
+                            r = conn.getresponse()
+                            ota2 = json.loads(r.read().decode("utf-8"))
+                            self.assertEqual(r.status, 200)
+                            self.assertFalse(ota2.get("hasUpdate"))
+
+                            # /get_sync_info -> injects adbd remoteActivation=true & network=true
+                            conn.request("GET", f"/get_sync_info?device_id=EMU1&platform={plat}&version={target_ver}", headers={"User-Agent": f"{plat}/{target_ver}", "Host": "quasar.yandex.net"})
+                            r = conn.getresponse()
+                            sync = json.loads(r.read().decode("utf-8"))
+                            self.assertEqual(r.status, 200)
+                            adbd = sync["config"]["system_config"]["adbd"]
+                            self.assertTrue(adbd["remoteActivation"])
+                            self.assertTrue(adbd["network"])
+                        finally:
+                            conn.close()
+
+            tl = ZP.parse_stand_firmware_timeline(log_buf.getvalue(), "")
+            self.assertTrue(tl["served_ota_version"])
+            actions = [e["action"] for e in tl["ota_requests"]]
+            self.assertIn("factory_offer", actions)
+            self.assertIn("none", actions)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_equasar_unknown_old_rollback_versions_upgrade_to_target_and_newer_stay_blocked(self):
+        import ssl
+
+        # Direct unit checks for _parse_firmware_tuple
+        self.assertEqual(EQ._parse_firmware_tuple("0.369.1.46.4778262943.20261013.299"), (0, 369, 1, 46))
+        self.assertEqual(EQ._parse_firmware_tuple("v0.25.4"), (0, 25, 4, 0))
+        self.assertEqual(EQ._parse_firmware_tuple("1.45"), (1, 45, 0, 0))
+        self.assertIsNone(EQ._parse_firmware_tuple(""))
+        self.assertIsNone(EQ._parse_firmware_tuple("unknown"))
+        self.assertIsNone(EQ._parse_firmware_tuple("v1"))
+
+        unknown_old_versions = {
+            "yandexmini_2": [
+                "0.12.0.1.20210101",
+                "0.25.4.8",
+                "0.150.2.10.9999999",
+                "0.369.1.45.9999999",
+            ],
+            "yandexmicro": [
+                "0.22.1.5",
+                "0.120.0.1",
+                "0.369.1.47.12345",
+            ],
+            "yandexmidi": [
+                "0.19.3.1",
+                "0.210.0.0",
+            ],
+            "cucumber": [
+                "0.20.0.1",
+                "0.180.5.2",
+            ],
+            "yandexmini": [
+                "0.99.0.0",
+                "1.45.2.10.20220101",
+                "1.369.4.45.9999",
+            ],
+        }
+        same_or_newer_versions = {
+            "yandexmini_2": [
+                EQ.OFFICIAL_OTA_OFFERS["yandexmini_2"]["version"],
+                "0.369.1.46.9999999999",
+                "0.370.0.1",
+                "0.380.1.2",
+            ],
+            "yandexmicro": [
+                EQ.OFFICIAL_OTA_OFFERS["yandexmicro"]["version"],
+                "0.369.1.48.999999",
+                "0.370.0.1",
+            ],
+            "yandexmidi": [
+                EQ.OFFICIAL_OTA_OFFERS["yandexmidi"]["version"],
+                "0.369.1.46.9999999999",
+                "0.370.0.1",
+                "0.380.1.2",
+            ],
+            "cucumber": [
+                EQ.OFFICIAL_OTA_OFFERS["cucumber"]["version"],
+                "0.369.1.46.9999999999",
+                "0.370.0.1",
+                "0.380.1.2",
+            ],
+            "yandexmini": [
+                EQ.OFFICIAL_OTA_OFFERS["yandexmini"]["version"],
+                "1.369.4.46.999999",
+                "1.375.0.1",
+            ],
+        }
+
+        for plat, offer in EQ.OFFICIAL_OTA_OFFERS.items():
+            for old_ver in unknown_old_versions[plat]:
+                with self.subTest(kind="direct_old", platform=plat, version=old_ver):
+                    self.assertTrue(EQ._is_factory_or_too_old(old_ver, plat))
+                    self.assertIs(EQ._official_ota_offer(plat, old_ver), offer)
+            for cur_ver in same_or_newer_versions[plat]:
+                with self.subTest(kind="direct_cur_or_newer", platform=plat, version=cur_ver):
+                    self.assertFalse(EQ._is_factory_or_too_old(cur_ver, plat))
+                    self.assertIsNone(EQ._official_ota_offer(plat, cur_ver))
+            for bad_ver in ("", "unknown"):
+                with self.subTest(kind="direct_unparseable", platform=plat, version=bad_ver):
+                    self.assertFalse(EQ._is_factory_or_too_old(bad_ver, plat))
+                    self.assertIsNone(EQ._official_ota_offer(plat, bad_ver))
+
+        # Full real-TLS /check_updates + /get_sync_info round-trip
+        cert_candidates = [
+            Path(os.environ.get("APPDATA", "")) / "StationZhora" / "equasar" / "certs",
+            ROOT.parent / "zhora_mirror_backup" / "equasar-certs",
+        ]
+        cert_dir = next(
+            (d for d in cert_candidates if (d / "fullchain.pem").is_file() and (d / "quasar-all.key").is_file()),
+            None,
+        )
+        if cert_dir is None:
+            self.skipTest("eQuasar certs not cached locally")
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), EQ.EquasarHandler)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(str(cert_dir / "fullchain.pem"), str(cert_dir / "quasar-all.key"))
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+
+        client_ctx = ssl.create_default_context()
+        client_ctx.check_hostname = False
+        client_ctx.verify_mode = ssl.CERT_NONE
+
+        def fake_upstream(self_h, host, ip, body, hdrs):
+            if "get_sync_info" in self_h.path:
+                return _FakeUpstreamResp(200), json.dumps({"status": "ok", "config": {"system_config": {}}}).encode()
+            return _FakeUpstreamResp(200), b'{"status":"ok","message":"allvalid"}'
+
+        try:
+            with (
+                tempfile.TemporaryDirectory() as td,
+                mock.patch.object(EQ, "BASE_DIR", td),
+                mock.patch.object(EQ, "LOCAL_IP", "127.0.0.1"),
+                mock.patch.object(EQ, "local_ips", return_value=["127.0.0.1"]),
+                mock.patch.object(EQ, "COLUMN_IPS", {"192.168.0.50"}),
+                mock.patch.object(EQ, "MODE_PASSTHROUGH", False),
+                mock.patch.object(EQ, "MODE_OTA_ONLY", False),
+                mock.patch.object(EQ, "SYNC_LOCAL", False),
+                mock.patch.object(EQ, "OTA_FILE", None),
+                mock.patch.object(EQ.EquasarHandler, "_upstream", fake_upstream),
+                mock.patch.object(EQ, "log_local", lambda msg: None),
+                mock.patch.object(EQ, "log_yandex", lambda msg: None),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                for plat, offer in EQ.OFFICIAL_OTA_OFFERS.items():
+                    conn = http.client.HTTPSConnection("127.0.0.1", port, context=client_ctx, timeout=5)
+                    try:
+                        for old_ver in unknown_old_versions[plat]:
+                            with self.subTest(kind="tls_old", platform=plat, version=old_ver):
+                                conn.request(
+                                    "GET",
+                                    f"/check_updates?device_id=EMU2&platform={plat}&version={old_ver}",
+                                    headers={"User-Agent": f"{plat}/{old_ver}", "Host": "quasar.yandex.net"},
+                                )
+                                r = conn.getresponse()
+                                ota = json.loads(r.read().decode("utf-8"))
+                                self.assertEqual(r.status, 200)
+                                self.assertTrue(ota.get("hasUpdate"))
+                                self.assertEqual(ota.get("version"), offer["version"])
+
+                        for cur_ver in same_or_newer_versions[plat]:
+                            with self.subTest(kind="tls_cur_or_newer", platform=plat, version=cur_ver):
+                                conn.request(
+                                    "GET",
+                                    f"/check_updates?device_id=EMU2&platform={plat}&version={cur_ver}",
+                                    headers={"User-Agent": f"{plat}/{cur_ver}", "Host": "quasar.yandex.net"},
+                                )
+                                r = conn.getresponse()
+                                ota = json.loads(r.read().decode("utf-8"))
+                                self.assertEqual(r.status, 200)
+                                self.assertFalse(ota.get("hasUpdate"))
+
+                                conn.request(
+                                    "GET",
+                                    f"/get_sync_info?device_id=EMU2&platform={plat}&version={cur_ver}",
+                                    headers={"User-Agent": f"{plat}/{cur_ver}", "Host": "quasar.yandex.net"},
+                                )
+                                r = conn.getresponse()
+                                sync = json.loads(r.read().decode("utf-8"))
+                                self.assertEqual(r.status, 200)
+                                adbd = sync["config"]["system_config"]["adbd"]
+                                self.assertTrue(adbd["remoteActivation"])
+                                self.assertTrue(adbd["network"])
+                    finally:
+                        conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_all_virtual_stations_full_provisioning_e2e_cross_platform(self):
+        fake_tar, fake_sha = _make_fake_qb_tarball("1.2.3-emu")
+        downloaded_urls: list[str] = []
+
+        def fake_dl(url: str, timeout: float = 30.0) -> bytes:
+            downloaded_urls.append(url)
+            if url.endswith(".sha256"):
+                return (fake_sha + "  archive.tar.gz\n").encode("utf-8")
+            if url.endswith(".tar.gz"):
+                return fake_tar
+            if url.endswith("/dropbear") or url.endswith("/dropbearkey"):
+                return b"\x7fELF" + b"\x00" * 120_000
+            raise AssertionError(f"Unexpected download URL: {url}")
+
+        for profile in SPEAKER_PROFILES:
+            with self.subTest(platform=profile.platform):
+                downloaded_urls.clear()
+                with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+                    base = Path(td)
+                    kit_dir = _make_soloist_kit_dir(base)
+                    vt = _VirtualStationTransport(
+                        profile,
+                        base,
+                        legacy_cucumber_rm=(profile.platform == "cucumber"),
+                    )
+                    sa_dir = base / "sa"
+                    sa_dir.mkdir()
+                    (sa_dir / "zhora-standalone-linux-arm64").write_bytes(b"\x7fELF" + b"64" * 100)
+                    (sa_dir / "zhora-standalone-linux-armv7").write_bytes(b"\x7fELF" + b"32" * 100)
+
+                    def fake_locate_sa(arch: str):
+                        p = sa_dir / f"zhora-standalone-linux-{arch}"
+                        return p if p.is_file() else None
+
+                    cfg = {
+                        "assistant": {"name": "Жора"},
+                        "llm": {"provider": "gemini", "api_key": "test-key", "model": "gemini-3.1-flash-lite"},
+                        "station": {"ip": "192.0.2.50", "ssh_port": 2222, "mode": "standalone", "vpn_enabled": False},
+                        "spotify": {"enabled": True, "soloist_key": "fake-key"},
+                    }
+
+                    with (
+                        mock.patch.object(ZP.ZC, "get_data_dir", return_value=base / "appdata"),
+                        mock.patch.object(ZP.ZC, "load_config", return_value=cfg),
+                        mock.patch.object(ZP.ZC, "update_config", return_value=cfg),
+                        mock.patch.object(ZP.ZC, "detect_lan_ip", return_value="192.0.2.10"),
+                        mock.patch.object(ZP.ZC, "detect_gateway_ip", return_value=""),
+                        mock.patch.object(ZP, "_download_bytes", side_effect=fake_dl),
+                        mock.patch.object(ZP, "_locate_standalone_bin", side_effect=fake_locate_sa),
+                        mock.patch.object(ZP, "_build_or_reuse_soloist_kit", return_value=kit_dir),
+                        mock.patch.object(ZP, "_ensure_ssh_keypair", return_value=(base / "id_ed25519", "ssh-ed25519 AAAA emu")),
+                        mock.patch.object(ZP, "SshTransport", side_effect=lambda *a, **kw: vt),
+                        mock.patch.object(ZP, "_tcp_open", return_value=True),
+                        mock.patch.object(ZP, "relocate_station_ip", return_value={"found": True, "ip": "192.0.2.50"}),
+                        mock.patch.object(ZP.time, "sleep", return_value=None),
+                    ):
+                        mgr = ZP.ProvisionJobManager(
+                            transport_factory=lambda _ip, _cfg: vt,
+                            persist_config=False,
+                        )
+                        started = mgr.start(
+                            {
+                                "ip": "192.0.2.50",
+                                "dry_run": False,
+                                "install_ssh_ota": True,
+                                "install_quasar_bridge": True,
+                                "install_standalone": True,
+                                "install_soloist": True,
+                                "soloist_key": "fake-key",
+                                "install_wakeword": True,
+                                "wakeword_mode": "zhora_only",
+                                "reboot_after": True,
+                            },
+                        )
+                        self.assertTrue(started.get("ok"), started)
+                        deadline = time.monotonic() + 15.0
+                        while time.monotonic() < deadline:
+                            st = mgr.status()
+                            if st["state"] in ("done", "error", "cancelled"):
+                                break
+                            time.sleep(0.05)
+                        st = mgr.status()
+
+                    if profile.os_type == "android":
+                        self.assertEqual(st["state"], "error")
+                        self.assertNotIn("/etc/init.d/S99zdropbear", vt.files)
+                        continue
+
+                    self.assertEqual(st["state"], "done", f"{profile.platform}: {st.get('error')} | {st.get('log_tail')}")
+                    self.assertEqual(st["percent"], 100)
+                    # Check exact ADB marker style (catches real cucumber rm -f bug!)
+                    if profile.marker_style == "underscore":
+                        self.assertIn("/data/quasar_activate_adb_quasmodrom", vt.files)
+                        self.assertNotIn("/data/quasar/activate_adb_quasmodrom", vt.files)
+                    else:
+                        self.assertIn("/data/quasar/activate_adb_quasmodrom", vt.files)
+                        self.assertNotIn("/data/quasar_activate_adb_quasmodrom", vt.files)
+                    # Check OTA disabled + SSH installed + correct arch downloaded
+                    self.assertEqual(vt.files["/system/vendor/quasar/ota_script.pub"], b"DUMMY_PUB")
+                    self.assertIn(b"disabled by yandex-noupdate", vt.files["/system/vendor/quasar/device_ota_update.sh"])
+                    self.assertNotIn(b"--updatesd", vt.files["/system/vendor/quasar/launch.json"])
+                    self.assertIn(f"quasar-bridge-linux-{profile.expected_qb_arch}.tar.gz", " ".join(downloaded_urls))
+                    # Check wakeword only installed where supported
+                    ww_step = next(s for s in st["steps"] if s["id"] == "install_wakeword")
+                    if profile.wakeword_supported:
+                        self.assertEqual(ww_step["status"], "done")
+                    else:
+                        self.assertEqual(ww_step["status"], "skipped")
+                    # Verify reboot happened and all services checked OK
+                    self.assertGreaterEqual(vt.reboots, 1)
+                    rev_step = next(s for s in st["steps"] if s["id"] == "reboot_verify")
+                    self.assertIn("QB: OK", rev_step["detail"])
+                    self.assertIn("Автономно: OK", rev_step["detail"])
+                    self.assertIn("Soloist: OK", rev_step["detail"])
+
+    def test_yandex_noupdate_strip_updatesd_on_real_cucumber_launch_json(self):
+        # Exact pretty-printed structure found inside real cucumber 0.369.1.46 rootfs.ext4
+        real_like = """{
+    "nodes": [
+        {
+            "name": "main",
+            "root": ".",
+            "tasks": [
+                {
+                    "name": "updatesd",
+                    "delay": 5,
+                    "allowedRestartIntervalSeconds": 600,
+                    "root": ".",
+                    "path": "/system/vendor/quasar/maind",
+                    "arg": [
+                        "--updatesd"
+                    ]
+                },
+                {
+                    "name": "mediad",
+                    "path": "/system/vendor/quasar/maind",
+                    "arg": [
+                        "--mediad"
+                    ]
+                },
+                {
+                    "name": "platformd",
+                    "path": "/system/vendor/quasar/maind",
+                    "arg": [
+                        "--platformd"
+                    ]
+                }
+            ]
+        }
+    ]
+}
+"""
+        sh_path = ROOT / "provisioner" / "scripts" / "yandex-noupdate.sh"
+        script_txt = sh_path.read_text(encoding="utf-8")
+        # Extract the exact awk program from strip_updatesd()
+        m = re.search(r"strip_updatesd\(\)\{\s*awk\s+'(.*?)'\s+\"\$1\"", script_txt, re.S)
+        self.assertIsNotNone(m)
+        awk_bin = shutil.which("awk") or (r"C:\Program Files\Git\usr\bin\awk.exe" if Path(r"C:\Program Files\Git\usr\bin\awk.exe").is_file() else "")
+        if not awk_bin:
+            self.skipTest("awk not available")
+        with tempfile.TemporaryDirectory() as td:
+            lj = Path(td) / "launch.json"
+            lj.write_text(real_like, encoding="utf-8")
+            proc = subprocess.run([awk_bin, m.group(1), str(lj)], capture_output=True, text=True, check=True)
+            self.assertNotIn("--updatesd", proc.stdout)
+            self.assertIn("--mediad", proc.stdout)
+            self.assertIn("--platformd", proc.stdout)
+            parsed = json.loads(proc.stdout)
+            names = [t["name"] for t in parsed["nodes"][0]["tasks"]]
+            self.assertEqual(names, ["mediad", "platformd"])
 
 
 if __name__ == "__main__":

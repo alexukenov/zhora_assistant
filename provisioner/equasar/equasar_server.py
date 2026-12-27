@@ -464,6 +464,24 @@ OFFICIAL_OTA_OFFERS = {
 }
 
 
+def _parse_firmware_tuple(version):
+    v = (version or "").strip().lower()
+    if len(v) >= 2 and v[0] == "v" and v[1].isdigit():
+        v = v[1:]
+    parts = []
+    for seg in v.split("."):
+        if not seg.isdigit():
+            break
+        parts.append(int(seg))
+        if len(parts) == 4:
+            break
+    if len(parts) < 2:
+        return None
+    while len(parts) < 4:
+        parts.append(0)
+    return tuple(parts)
+
+
 def _is_factory_or_too_old(version, platform):
     v = (version or "").strip().lower()
     if not v:
@@ -471,6 +489,12 @@ def _is_factory_or_too_old(version, platform):
     if "factory" in v:
         return True
     p = (platform or "").strip().lower()
+    offer = OFFICIAL_OTA_OFFERS.get(p)
+    if offer:
+        cur_t = _parse_firmware_tuple(v)
+        tgt_t = _parse_firmware_tuple(offer.get("version"))
+        if cur_t is not None and tgt_t is not None:
+            return cur_t < tgt_t
     if p == "yandexmini" and v.startswith(("1.3.", "1.0.", "0.")):
         return True
     if p in {"yandexmini_2", "yandexmicro", "yandexmidi", "cucumber"} and v.startswith(
