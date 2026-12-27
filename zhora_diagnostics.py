@@ -311,8 +311,9 @@ def fetch_station_diag(cfg: dict, timeout: float = 2.5, include_dialogs: bool = 
             return None
         transport = ZPROV.open_transport(ip, cfg=cfg, prefer="ssh")
         query = "?include_dialogs=1" if include_dialogs else ""
+        diag_url = f"http://127.0.0.1:8787/health/diag{query}"
         rc, out = transport.run(
-            f"curl -fsS --max-time 2 'http://127.0.0.1:8787/health/diag{query}'",
+            f"curl -fsS --max-time 2 '{diag_url}' 2>/dev/null || wget -qO- -T 2 '{diag_url}' 2>/dev/null",
             timeout=timeout,
         )
         if rc != 0 or not (out or "").strip():

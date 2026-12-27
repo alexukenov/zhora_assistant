@@ -400,13 +400,20 @@ func pickBestSpotifyCandidate(query, kind string, items []spSearchItem) (spSearc
 }
 
 func (r *Registry) searchSpotifyItems(ctx context.Context, token, query, kind string, limit int) ([]spSearchItem, error) {
+	return r.searchSpotifyItemsOffset(ctx, token, query, kind, limit, 0)
+}
+
+func (r *Registry) searchSpotifyItemsOffset(ctx context.Context, token, query, kind string, limit, offset int) ([]spSearchItem, error) {
 	if r.UseYandexMusic() {
 		return r.searchYandexItems(ctx, query, kind, limit)
 	}
-	if limit <= 0 {
+	if limit <= 0 || limit > 10 {
 		limit = 10
 	}
-	u := fmt.Sprintf("%s/v1/search?limit=%d&type=%s&q=%s", r.spotifyBaseURL(), limit, kind, url.QueryEscape(query))
+	if offset < 0 {
+		offset = 0
+	}
+	u := fmt.Sprintf("%s/v1/search?limit=%d&offset=%d&type=%s&q=%s", r.spotifyBaseURL(), limit, offset, kind, url.QueryEscape(query))
 	resp, err := r.doVPNRequest(ctx, 8*time.Second, func() (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
@@ -429,6 +436,110 @@ func (r *Registry) searchSpotifyItems(ctx context.Context, token, query, kind st
 		return nil, err
 	}
 	return raw[kind+"s"].Items, nil
+}
+
+// searchSpotifyItemsPaged fetches up to totalLimit items across Spotify pages (max 10/page, max 2 pages).
+func (r *Registry) searchSpotifyItemsPaged(ctx context.Context, token, query, kind string, totalLimit int) ([]spSearchItem, error) {
+	if r.UseYandexMusic() {
+		return r.searchYandexItems(ctx, query, kind, totalLimit)
+	}
+	if totalLimit <= 0 {
+		totalLimit = 10
+	}
+	if totalLimit > 20 {
+		totalLimit = 20
+	}
+	var out []spSearchItem
+	seen := map[string]bool{}
+	for offset := 0; offset < totalLimit && offset < 20; offset += 10 {
+		pageLimit := totalLimit - offset
+		if pageLimit > 10 {
+			pageLimit = 10
+		}
+		page, err := r.searchSpotifyItemsOffset(ctx, token, query, kind, pageLimit, offset)
+		if err != nil {
+			if len(out) > 0 {
+				return out, nil
+			}
+			return nil, err
+		}
+		for _, it := range page {
+			if it.URI != "" && seen[it.URI] {
+				continue
+			}
+			if it.URI != "" {
+				seen[it.URI] = true
+			}
+			out = append(out, it)
+		}
+		if len(page) < pageLimit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func wantsOtherArtistTracks(userText string) bool {
+	q := strings.ToLower(strings.TrimSpace(userText))
+	if q == "" {
+		return false
+	}
+	for _, kw := range []string{"другие", "другую", "ещё", "еще", "новеньк", "не эту", "не этот"} {
+		if strings.Contains(q, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func wantsArtistFromUserText(userText string) bool {
+	q := strings.ToLower(strings.TrimSpace(userText))
+	if q == "" {
+		return false
+	}
+	for _, kw := range []string{"песн", "треки", "исполнител", "артист", "групп", "рэпер", "его песн", "её песн", "ее песн", "их песн"} {
+		if strings.Contains(q, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Registry) recentlyPlayedTrackKeys(ctx context.Context) map[string]bool {
+	recent := map[string]bool{}
+	cutoff := time.Now().Unix() - 24*3600
+	r.music.historyMu.Lock()
+	store := r.loadHistoryLocked()
+	r.music.historyMu.Unlock()
+	for _, p := range store.Plays {
+		if p.Started >= cutoff {
+			if p.URI != "" {
+				recent[p.URI] = true
+			}
+			if bt := baseTitle(p.Title); bt != "" {
+				recent[bt] = true
+			}
+		}
+	}
+	for _, rec := range store.Recommended {
+		if rec.RecommendedAt >= cutoff {
+			if rec.URI != "" {
+				recent[rec.URI] = true
+			}
+			if bt := baseTitle(rec.Title); bt != "" {
+				recent[bt] = true
+			}
+		}
+	}
+	if np := r.cachedSoloistNow(ctx); np != nil {
+		if np.Item.URI != "" {
+			recent[np.Item.URI] = true
+		}
+		if bt := baseTitle(np.Item.Decorations.Identity.Name); bt != "" {
+			recent[bt] = true
+		}
+	}
+	return recent
 }
 
 func detectNewestArtistQuery(query, userText, sortMode string) (string, bool) {
@@ -500,12 +611,12 @@ func (r *Registry) playArtistTracksWithURI(ctx context.Context, token, artistQue
 		}
 	}
 	if len(items) == 0 {
-		items, err = r.searchSpotifyItems(ctx, token, fmt.Sprintf(`artist:"%s"`, strings.ReplaceAll(canonical, `"`, "")), "track", 20)
+		items, err = r.searchSpotifyItemsPaged(ctx, token, fmt.Sprintf(`artist:"%s"`, strings.ReplaceAll(canonical, `"`, "")), "track", 20)
 		if err != nil {
 			return map[string]any{"ok": false, "error": "ошибка поиска Spotify: " + err.Error()}
 		}
 		if len(items) == 0 {
-			items, _ = r.searchSpotifyItems(ctx, token, canonical, "track", 20)
+			items, _ = r.searchSpotifyItemsPaged(ctx, token, canonical, "track", 20)
 		}
 	}
 
@@ -543,7 +654,31 @@ func (r *Registry) playArtistTracksWithURI(ctx context.Context, token, artistQue
 		return map[string]any{"ok": false, "error": "не нашёл свежих треков исполнителя " + canonical}
 	}
 
+	recentKeys := map[string]bool{}
+	if wantsOtherArtistTracks(userText) {
+		recentKeys = r.recentlyPlayedTrackKeys(ctx)
+	}
+	isRecent := func(it spSearchItem) bool {
+		if len(recentKeys) == 0 {
+			return false
+		}
+		if it.URI != "" && recentKeys[it.URI] {
+			return true
+		}
+		if bt := baseTitle(it.Name); bt != "" && recentKeys[bt] {
+			return true
+		}
+		return false
+	}
+
 	sort.SliceStable(filtered, func(i, j int) bool {
+		if len(recentKeys) > 0 {
+			ri := isRecent(filtered[i])
+			rj := isRecent(filtered[j])
+			if ri != rj {
+				return !ri
+			}
+		}
 		di := normalizeReleaseDate(filtered[i].Album.ReleaseDate)
 		dj := normalizeReleaseDate(filtered[j].Album.ReleaseDate)
 		if sortNewest {
@@ -579,7 +714,7 @@ func (r *Registry) playArtistTracksWithURI(ctx context.Context, token, artistQue
 			Artist:      art,
 			ReleaseDate: normalizeReleaseDate(it.Album.ReleaseDate),
 		})
-		if len(tracks) >= 6 {
+		if len(tracks) >= 10 {
 			break
 		}
 	}
@@ -600,6 +735,7 @@ func (r *Registry) playArtistTracksWithURI(ctx context.Context, token, artistQue
 		r.rememberRecommended(tracks[0])
 		r.setActiveSession(intent, tracks[0])
 		remaining := tracks[1:]
+		r.setActiveWaveQueue(remaining)
 		followCtx, fCancel := context.WithCancel(context.Background())
 		r.music.mu.Lock()
 		if r.music.followupCancel != nil {
@@ -1036,6 +1172,17 @@ func (r *Registry) spotifyPlaySearchWithContext(ctx context.Context, query, kind
 		return map[string]any{"ok": false, "error": "ошибка поиска Spotify: " + err.Error()}
 	}
 	item, score, found := pickBestSpotifyCandidate(q, k, items)
+	// Prevent homonym tracks by unrelated artists (e.g. "Metox - Krec") when user asked for the artist's songs.
+	if k == "track" && (wantsArtistFromUserText(userText) || (found && !itemMatchesQueryArtist(q, item) && len(strings.Fields(q)) <= 2 && !strings.ContainsAny(q, "-—:"))) {
+		if artists, aerr := r.searchSpotifyItems(ctx, tok, q, "artist", 5); aerr == nil {
+			for _, a := range artists {
+				if artistMatches(q, []string{a.Name}) {
+					log.Printf("[spotify] track->artist redirect q=%q -> artist=%q", q, a.Name)
+					return r.playArtistTracksWithURI(ctx, tok, a.Name, a.URI, userText, false)
+				}
+			}
+		}
+	}
 	if r.kidsModeEnabled() && k == "track" && found && item.Explicit {
 		var cleanItems []spSearchItem
 		for _, it := range items {
@@ -1099,7 +1246,7 @@ func (r *Registry) spotifyPlaySearchWithContext(ctx context.Context, query, kind
 			albArt = strings.TrimSpace(item.Artists[0].Name)
 		}
 		albQuery := strings.TrimSpace(item.Name + " " + albArt)
-		albTracks, aerr := r.searchSpotifyItems(ctx, tok, albQuery, "track", 12)
+		albTracks, aerr := r.searchSpotifyItems(ctx, tok, albQuery, "track", 10)
 		if aerr != nil || len(albTracks) == 0 {
 			return map[string]any{"ok": false, "outcome": "kids_blocked", "error": kidsMusicBlockedMsg}
 		}

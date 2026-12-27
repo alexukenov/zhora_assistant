@@ -2201,6 +2201,13 @@ func (r *Registry) selectMixTracks(ctx context.Context, intent MixIntent) ([]mus
 		}
 	}
 
+	if artistQ, ok := extractSingleArtistMixTarget(intent); ok {
+		tracks, note, err := r.selectSingleArtistTracks(ctx, artistQ, intent)
+		if note == "kids_blocked" || len(tracks) >= 2 || err != nil {
+			return tracks, note, err
+		}
+	}
+
 	if intent.Mode == "top" && !isExplicitPersonalTopIntent(intent) {
 		log.Printf("[spotify] downgrading mode=top -> similar for non-top request=%q mood=%s", truncRunes(intent.Request, 120), intent.Mood)
 		intent.Mode = "similar"
@@ -3337,6 +3344,175 @@ func interleaveMix(discoveries, familiar []musicTrack, newOnly, ownStyle bool, l
 	return out
 }
 
+var (
+	singleArtistWaveMarkerRe = regexp.MustCompile(`(?i)(в стиле|похож|типа\s+|как у\s+|подборк|микс|волн|разных|и другие|сборник)`)
+	singleArtistSongsRe      = regexp.MustCompile(`(?i)(?:песни|треки)\s+(?:группы|исполнителя|рэпера|артиста)?\s*([^\.,;!?]+)$`)
+	singleArtistPrefixRe     = regexp.MustCompile(`(?i)(?:группа|группы|исполнитель|исполнителя|рэпер|рэпера|артист|артиста)\s+([^\.,;!?]+)$`)
+	singleArtistBadTokenRe   = regexp.MustCompile(`(?i)(рэп|рок|поп|джаз|шансон|советск|русск|иностранн|новогодн|детск|фильм|90|80|2000|грустн|весел|спокойн|бодр|музык)`)
+)
+
+func extractSingleArtistMixTarget(intent MixIntent) (string, bool) {
+	if intent.OwnStyle || isSoundtrackIntent(intent) || strings.TrimSpace(intent.Genre) != "" || intent.Mode == "top" {
+		return "", false
+	}
+	req := strings.TrimSpace(intent.Request)
+	if singleArtistWaveMarkerRe.MatchString(req) {
+		return "", false
+	}
+	cand := strings.TrimSpace(intent.ReferenceArtist)
+	if cand == "" {
+		if m := singleArtistSongsRe.FindStringSubmatch(req); len(m) == 2 {
+			cand = strings.TrimSpace(m[1])
+		} else if m := singleArtistPrefixRe.FindStringSubmatch(req); len(m) == 2 {
+			cand = strings.TrimSpace(m[1])
+		}
+	}
+	cand = strings.Trim(cand, `"'«».,!?;: `)
+	if cand == "" {
+		return "", false
+	}
+	words := strings.Fields(cand)
+	if len(words) == 0 || len(words) > 3 {
+		return "", false
+	}
+	if singleArtistBadTokenRe.MatchString(cand) {
+		return "", false
+	}
+	return cand, true
+}
+
+func (r *Registry) selectSingleArtistTracks(ctx context.Context, artistQuery string, intent MixIntent) ([]musicTrack, string, error) {
+	tok, err := r.spotifyToken(ctx)
+	if err != nil {
+		return nil, "", nil
+	}
+	canonical := strings.TrimSpace(artistQuery)
+	artistURI := ""
+	if artists, aerr := r.searchSpotifyItems(ctx, tok, artistQuery, "artist", 5); aerr == nil && len(artists) > 0 {
+		for _, a := range artists {
+			if normSpotifyName(a.Name) == normSpotifyName(artistQuery) {
+				canonical = strings.TrimSpace(a.Name)
+				artistURI = strings.TrimSpace(a.URI)
+				break
+			}
+			if artistURI == "" && artistMatches(artistQuery, []string{a.Name}) {
+				canonical = strings.TrimSpace(a.Name)
+				artistURI = strings.TrimSpace(a.URI)
+			}
+		}
+	}
+	if artistURI == "" {
+		return nil, "", nil
+	}
+	var items []spSearchItem
+	directArtistTracks := false
+	if r.UseYandexMusic() {
+		if kind, aid, ok := parseYandexURI(artistURI); ok && kind == "artist" {
+			if ymItems, yerr := r.yandexArtistTracks(ctx, aid, 20); yerr == nil && len(ymItems) > 0 {
+				items = ymItems
+				directArtistTracks = true
+			}
+		}
+	}
+	if len(items) == 0 {
+		items, err = r.searchSpotifyItemsPaged(ctx, tok, fmt.Sprintf(`artist:"%s"`, strings.ReplaceAll(canonical, `"`, "")), "track", 20)
+		if err != nil {
+			return nil, "", nil
+		}
+		if len(items) == 0 {
+			items, _ = r.searchSpotifyItemsPaged(ctx, tok, canonical, "track", 20)
+		}
+	}
+	var filtered []spSearchItem
+	totalArtistTracks := 0
+	explicitArtistTracks := 0
+	kidsMode := r.kidsModeEnabled()
+	for _, it := range items {
+		if !spotifyTrackURIRe.MatchString(it.URI) {
+			continue
+		}
+		names := make([]string, 0, len(it.Artists))
+		for _, a := range it.Artists {
+			names = append(names, a.Name)
+		}
+		if !directArtistTracks && !artistMatches(canonical, names) {
+			continue
+		}
+		if derivativeVersionRe.MatchString(it.Name) {
+			continue
+		}
+		totalArtistTracks++
+		if it.Explicit {
+			explicitArtistTracks++
+			if kidsMode {
+				continue
+			}
+		}
+		filtered = append(filtered, it)
+	}
+	if kidsMode && totalArtistTracks > 0 && (explicitArtistTracks*2 >= totalArtistTracks || len(filtered) == 0) {
+		return nil, "kids_blocked", nil
+	}
+	recentKeys := map[string]bool{}
+	if wantsOtherArtistTracks(intent.Request) {
+		recentKeys = r.recentlyPlayedTrackKeys(ctx)
+	}
+	isRecent := func(it spSearchItem) bool {
+		if len(recentKeys) == 0 {
+			return false
+		}
+		if it.URI != "" && recentKeys[it.URI] {
+			return true
+		}
+		if bt := baseTitle(it.Name); bt != "" && recentKeys[bt] {
+			return true
+		}
+		return false
+	}
+	sort.SliceStable(filtered, func(i, j int) bool {
+		if len(recentKeys) > 0 {
+			ri := isRecent(filtered[i])
+			rj := isRecent(filtered[j])
+			if ri != rj {
+				return !ri
+			}
+		}
+		if filtered[i].Popularity != filtered[j].Popularity {
+			return filtered[i].Popularity > filtered[j].Popularity
+		}
+		return normalizeReleaseDate(filtered[i].Album.ReleaseDate) > normalizeReleaseDate(filtered[j].Album.ReleaseDate)
+	})
+	seenTitle := map[string]bool{}
+	var tracks []musicTrack
+	for _, it := range filtered {
+		bt := baseTitle(it.Name)
+		if bt == "" {
+			bt = normSpotifyName(it.Name)
+		}
+		if seenTitle[bt] {
+			continue
+		}
+		seenTitle[bt] = true
+		art := canonical
+		if len(it.Artists) > 0 && it.Artists[0].Name != "" {
+			art = it.Artists[0].Name
+		}
+		tracks = append(tracks, musicTrack{
+			URI:         it.URI,
+			Title:       it.Name,
+			Artist:      art,
+			ReleaseDate: normalizeReleaseDate(it.Album.ReleaseDate),
+		})
+		if len(tracks) >= 10 {
+			break
+		}
+	}
+	if len(tracks) < 2 {
+		return nil, "", nil
+	}
+	return tracks, "single_artist", nil
+}
+
 func spotifyPlayMixTool() ToolDef {
 	return ToolDef{
 		Type: "function",
@@ -3344,6 +3520,7 @@ func spotifyPlayMixTool() ToolDef {
 			Name: "spotify_play_mix",
 			Description: "Подобрать и включить музыку в Spotify по истории прослушиваний колонки, вкусу, настроению, занятию, жанру, эпохе или теме. " +
 				"Используй для «мою музыку», «в моём стиле», «что я часто слушаю», «для пробуждения», «потанцевать», «для работы», «новинки», «топ треков», «другую музыку», «советские песни», «новогодние песни», «русский рок 90-х», «не детские песни», «что-то в стиле …». " +
+				"Для песен ОДНОГО конкретного артиста/группы («включи Ассаи», «другие песни Krec», «грустные песни Ассаи») НЕ используй spotify_play_mix — вызывай spotify_play_search(kind=\"artist\"). " +
 				"НЕ вызывай при обычном разговоре, ответе на вопрос или комплименте текущей музыке — только при реальной просьбе включить или сменить музыку.",
 			Parameters: map[string]any{
 				"type": "object",

@@ -231,8 +231,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		duckGen = s.tools.BeginVoiceDuck(r.Context())
 		toolQuery := selectVoiceToolQuery(filteredMsgs, voiceGap)
 		selectedTools := s.tools.SelectForQuery(toolQuery)
-		if s.tools.MusicEnabled() && s.tools.HasActiveMusicOrJob(r.Context()) {
-			selectedTools = tools.EnsureSpotifyControl(selectedTools)
+		if s.tools.MusicEnabled() {
+			if hasRecentMusicDialogContext(filteredMsgs, voiceGap) && !hasExplicitNonMusicActionTool(selectedTools) {
+				selectedTools = tools.EnsureFullMusicTools(selectedTools, s.tools)
+			} else if s.tools.HasActiveMusicOrJob(r.Context()) {
+				selectedTools = tools.EnsureSpotifyControl(selectedTools)
+			}
 		}
 		toolCount = len(selectedTools)
 		liveCtx := s.buildVoiceContext(r.Context(), prevVoiceAt, voiceGap)
@@ -1155,6 +1159,10 @@ func (s *Server) buildSystemPromptForTools(forTelegram bool, selectedTools []too
 		fmtRule,
 		"Никогда не пиши в тексте ответа JSON, блоки action/parameters, tool_call или служебный код. Если нужная интеграция не подключена — просто скажи об этом обычными словами.",
 		"Никогда не утверждай, что ты выполнил действие (отправил сообщение или список в Telegram, проверил календарь, трекер или задачи, включил или сменил музыку, открыл сайт), если ты НЕ вызывал соответствующий инструмент в этом ходе и не получил успешный ответ ok=true.",
+		"НИКОГДА не обещай пользователю «сейчас поищу / сейчас включу / сейчас поставлю / подожди секундочку», если ты не вызываешь инструмент прямо в этом ходе!",
+	}
+	if toolSet["web_search"] || toolSet["get_news"] {
+		parts = append(parts, "Если пользователь спрашивает о свежих новостях, событиях, жив или умер ли человек, или о фактах, в которых ты не уверен — ОБЯЗАТЕЛЬНО вызови web_search или get_news вместо догадок из памяти.")
 	}
 	if hasTools {
 		parts = append(parts, "Для любых действий обязательно вызывай инструмент (function call) прямо в этом ходе.")
@@ -1171,6 +1179,7 @@ func (s *Server) buildSystemPromptForTools(forTelegram bool, selectedTools []too
 				parts = append(parts, "Активный музыкальный сервис: Яндекс Музыка (для всех музыкальных команд, подборок, поиска по словам и управления воспроизведением используй инструменты spotify_play_mix, spotify_play_search, spotify_find_by_lyrics, spotify_control, spotify_now_playing).")
 			}
 			parts = append(parts,
+				"Для запросов песен ОДНОГО конкретного артиста или группы («включи Ассаи», «песни группы Krec», «другие песни Krec», «грустные песни Ассаи») ВСЕГДА вызывай spotify_play_search(kind=\"artist\", query=\"<имя артиста>\") — НЕ kind=\"track\" и НЕ spotify_play_mix. А spotify_play_mix вызывай для подборок «в стиле <артиста>», «похожее на <артиста>», жанров, настроений и тем без конкретного исполнителя.",
 				"Для подбора музыки по вкусу, настроению, занятию, ЖАНРУ, ЭПОХЕ, ПРАЗДНИКУ, ТЕМЕ, ОТРИЦАНИЯМ и референсам («для пробуждения», «потанцевать», «в моём стиле», «мою музыку», «что я часто слушаю», «что-нибудь новенькое», «новинки», «топ треков», «другую музыку», «советские новогодние песни», «не детские советские песни», «русский рок 90-х», «что-то в стиле Таривердиева / похожее на Снег над Ленинградом») ВСЕГДА вызывай spotify_play_mix (передав полную тему и ограничения в request), НЕ spotify_play_search и НЕ spotify_find_by_lyrics.",
 				"Различай разговор О музыке и просьбу ВКЛЮЧИТЬ музыку. Бытовые реплики, ответы на твой вопрос, комплименты или реакция на уже играющий трек («с твоей музыкой настроение появляется», «классный трек», «люблю такое», «ты меня слышишь?», «подожди», «привет») — это НЕ просьба менять или подбирать музыку: НЕ вызывай spotify_play_mix, spotify_play_search или spotify_control, просто продолжай разговор. Запускай подборку или поиск только при реальной просьбе или явном согласии включить, найти или сменить музыку.",
 				"Если фраза пользователя оборвана или неясна («А что-нибудь», «Включи», «Ну вот») — НЕ запускай случайную подборку, коротко переспроси («Не расслышал до конца, что именно включить?»).",
@@ -1474,6 +1483,71 @@ func isContextualFollowUp(text string) bool {
 	} {
 		if strings.Contains(t, cue) {
 			return true
+		}
+	}
+	return false
+}
+
+func hasExplicitNonMusicActionTool(selected []tools.ToolDef) bool {
+	for _, td := range selected {
+		n := td.Function.Name
+		switch n {
+		case "get_weather", "get_currency_rates", "notes_manage", "reminders_manage", "get_news":
+			return true
+		default:
+			if strings.HasPrefix(n, "gitlab_") || strings.HasPrefix(n, "pc_") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasRecentMusicDialogContext(msgs []chatReqMessage, voiceGap time.Duration) bool {
+	if voiceGap > 120*time.Second || len(msgs) <= 1 {
+		return false
+	}
+	seenCurrentUser := false
+	prevUsers := 0
+	prevAssts := 0
+	for i := len(msgs) - 1; i >= 0 && (prevUsers < 2 || prevAssts < 2); i-- {
+		role := msgs[i].Role
+		t := strings.ToLower(strings.TrimSpace(msgContentText(msgs[i])))
+		if t == "" {
+			continue
+		}
+		if role == "user" {
+			if !seenCurrentUser {
+				seenCurrentUser = true
+				continue
+			}
+			if prevUsers >= 2 {
+				continue
+			}
+			prevUsers++
+			for _, kw := range []string{
+				"песн", "трек", "музык", "включи", "включай", "поставь", "ставь",
+				"исполнител", "артист", "групп", "рэпер", "spotify", "спотиф",
+			} {
+				if strings.Contains(t, kw) {
+					return true
+				}
+			}
+		} else if role == "assistant" && seenCurrentUser && prevAssts < 2 {
+			prevAssts++
+			for _, prefix := range []string{
+				"подбираю музыку", "ищу песню", "включил", "переключил",
+				"остановил", "продолжил", "понял, отменил", "не нашёл",
+			} {
+				if strings.HasPrefix(t, prefix) {
+					return true
+				}
+			}
+			for _, kw := range []string{"ассаи", "krec", "трек", "песн"} {
+				if strings.Contains(t, kw) {
+					return true
+				}
+			}
 		}
 	}
 	return false

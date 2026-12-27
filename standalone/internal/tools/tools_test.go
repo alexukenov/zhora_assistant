@@ -1,7 +1,9 @@
 package tools
 
 import (
+	"context"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -218,9 +220,9 @@ func TestSelectForQueryMusicContextAndSchedulePhrasing(t *testing.T) {
 		t.Fatalf("did not expect music tools for conversational 'дальше', got %+v", defs)
 	}
 
-	// Generic "что делать" must return 0 tools even with music enabled
-	if defs := reg.SelectForQuery("У меня месячные начались что делать"); len(defs) != 0 {
-		t.Fatalf("expected 0 tools for generic 'что делать', got %+v", defs)
+	// Generic "что делать" only includes baseline web_search (no music/schedule tools)
+	if defs := reg.SelectForQuery("У меня месячные начались что делать"); len(defs) != 1 || !hasTool(defs, "web_search") {
+		t.Fatalf("expected only baseline web_search for generic 'что делать', got %+v", defs)
 	}
 
 	// Explicit personal schedule phrasing includes notes & reminders, not spotify_play_mix
@@ -250,5 +252,112 @@ func TestSelectForQueryMusicContextAndSchedulePhrasing(t *testing.T) {
 		if hasTool(defs, "spotify_play_mix") {
 			t.Fatalf("did not expect spotify_play_mix for %q, got %+v", q, defs)
 		}
+	}
+
+	// Expanded news and music triggers
+	for _, q := range []string{"слышал про крека, правда умер?", "что с ним случилось сегодня"} {
+		defs := reg.SelectForQuery(q)
+		if !hasTool(defs, "get_news") || !hasTool(defs, "web_search") {
+			t.Fatalf("expected get_news and web_search for %q, got %+v", q, defs)
+		}
+	}
+	for _, q := range []string{"давай включай", "исполнитель krec"} {
+		defs := reg.SelectForQuery(q)
+		if !hasTool(defs, "spotify_play_search") || !hasTool(defs, "spotify_play_mix") {
+			t.Fatalf("expected full music tools for %q, got %+v", q, defs)
+		}
+	}
+}
+
+func TestExtractSingleArtistMixTarget(t *testing.T) {
+	cases := []struct {
+		intent MixIntent
+		want   string
+		ok     bool
+	}{
+		{MixIntent{Mode: "similar", Request: "песни группы Krec"}, "Krec", true},
+		{MixIntent{Mode: "similar", Request: "грустные песни Ассаи"}, "Ассаи", true},
+		{MixIntent{Mode: "similar", Request: "грустный русский рэп"}, "", false},
+		{MixIntent{Mode: "similar", Request: "грустные песни Ассаи в стиле Krec"}, "", false},
+		{MixIntent{Mode: "similar", Request: "песни в стиле Krec", ReferenceArtist: "Krec"}, "", false},
+		{MixIntent{Mode: "similar", Request: "мою музыку", OwnStyle: true}, "", false},
+	}
+	for _, tc := range cases {
+		got, ok := extractSingleArtistMixTarget(tc.intent)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("extractSingleArtistMixTarget(%q) = (%q, %v), want (%q, %v)", tc.intent.Request, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestSpotifySearchLimitClampAndHomonymArtistRedirect(t *testing.T) {
+	var seenLimits []string
+	var playedURI string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/search":
+			seenLimits = append(seenLimits, r.URL.Query().Get("limit"))
+			kind := r.URL.Query().Get("type")
+			q := r.URL.Query().Get("q")
+			w.Header().Set("Content-Type", "application/json")
+			if kind == "track" && q == "Krec" {
+				_, _ = w.Write([]byte(`{"tracks":{"items":[{"name":"Krec","uri":"spotify:track:1111111111111111111111","artists":[{"name":"Metox"}],"popularity":50}]}}`))
+				return
+			}
+			if kind == "artist" {
+				_, _ = w.Write([]byte(`{"artists":{"items":[{"name":"KREC","uri":"spotify:artist:2222222222222222222222"}]}}`))
+				return
+			}
+			if kind == "track" {
+				_, _ = w.Write([]byte(`{"tracks":{"items":[
+					{"name":"Нежность","uri":"spotify:track:3333333333333333333333","artists":[{"name":"KREC"}],"popularity":70},
+					{"name":"Куда уходят корабли","uri":"spotify:track:4444444444444444444444","artists":[{"name":"KREC"}],"popularity":65}
+				]}}`))
+				return
+			}
+		case r.URL.Path == "/v1/me/player/play":
+			playedURI = r.URL.Query().Get("uri")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	cfg.Spotify = config.SpotifyConfig{Enabled: true, ClientID: "id", ClientSecret: "sec"}
+	reg := NewRegistry(cfg, func(time.Duration) *http.Client { return srv.Client() }, func(time.Duration) *http.Client { return srv.Client() })
+	reg.spotifyAPIBase = srv.URL
+	reg.spToken = "tok"
+	reg.spExpiry = time.Now().Add(time.Hour)
+	reg.soloistLogPaths = nil
+	reg.SetSoloistExec(func(_ context.Context, args ...string) (string, error) {
+		if len(args) >= 2 && args[0] == "play" {
+			playedURI = args[1]
+		}
+		return "ok", nil
+	})
+	defer reg.CancelMusicJobs()
+
+	// Verify limit > 10 is clamped to 10
+	if _, err := reg.searchSpotifyItems(context.Background(), "tok", "KREC", "track", 20); err != nil {
+		t.Fatalf("searchSpotifyItems failed: %v", err)
+	}
+	if len(seenLimits) == 0 || seenLimits[0] != "10" {
+		t.Fatalf("expected Spotify limit clamped to 10, got %v", seenLimits)
+	}
+
+	// Verify homonym track "Metox - Krec" redirects to artist KREC
+	res := reg.spotifyPlaySearchWithContext(context.Background(), "Krec", "track", "", "Я же krec просил его песни")
+	if ok, _ := res["ok"].(bool); !ok {
+		t.Fatalf("expected ok=true, got %+v", res)
+	}
+	if playedURI != "spotify:track:3333333333333333333333" {
+		t.Fatalf("expected KREC artist track, got URI %q (res=%+v)", playedURI, res)
+	}
+	if !reg.hasActiveWaveQueue() {
+		t.Fatalf("expected activeWaveQueue populated with remaining artist tracks")
 	}
 }

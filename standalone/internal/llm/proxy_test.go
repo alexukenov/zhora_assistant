@@ -1243,3 +1243,35 @@ func TestCreatorHintOnlyOnDirectQuestion(t *testing.T) {
 		}
 	}
 }
+
+func TestHasRecentMusicDialogContext(t *testing.T) {
+	msgs1 := []chatReqMessage{
+		{Role: "user", Content: "Включи другие песни крека"},
+		{Role: "assistant", Content: "Подбираю музыку."},
+		{Role: "user", Content: "Я про ассаи говорил"},
+	}
+	if !hasRecentMusicDialogContext(msgs1, 20*time.Second) {
+		t.Fatalf("expected true after 'Подбираю музыку.'")
+	}
+	if hasRecentMusicDialogContext(msgs1, 180*time.Second) {
+		t.Fatalf("expected false when voiceGap > 120s")
+	}
+
+	msgs2 := []chatReqMessage{
+		{Role: "user", Content: "Я же krec просил его песни"},
+		{Role: "assistant", Content: "Включил Metox — Krec."},
+		{Role: "user", Content: "Давай включай"},
+	}
+	if !hasRecentMusicDialogContext(msgs2, 15*time.Second) {
+		t.Fatalf("expected true after 'Включил Metox — Krec.'")
+	}
+
+	msgs3 := []chatReqMessage{
+		{Role: "user", Content: "Какая погода завтра?"},
+		{Role: "assistant", Content: "Завтра будет -4 градуса."},
+		{Role: "user", Content: "А послезавтра?"},
+	}
+	if hasRecentMusicDialogContext(msgs3, 15*time.Second) {
+		t.Fatalf("expected false for weather dialog")
+	}
+}

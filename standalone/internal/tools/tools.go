@@ -233,8 +233,9 @@ func (r *Registry) SelectForQuery(query string) []ToolDef {
 	}
 	if r.MusicEnabled() {
 		fullMusic := containsAny(q,
-			"spotify", "спотиф", "яндекс музык", "музык", "трек", "песн", "альбом", "плейлист",
-			"поставь", "включи", "что играет", "кто поёт", "кто поет", "танцев",
+			"spotify", "спотиф", "яндекс музык", "музык", "трек", "песн", "песен", "треки", "альбом", "плейлист",
+			"поставь", "постав", "ставь", "включи", "включай", "запусти", "что играет", "кто поёт", "кто поет", "танцев",
+			"исполнител", "артист", "групп", "рэпер", "певец", "певиц", "музыкант", "дискограф",
 			"стил", "вкус", "слуша", "любим", "топ", "пробужден", "утренн", "бодр", "потанц", "весел", "спокойн", "расслаб",
 			"фон", "работ", "спорт", "трениров", "вечер", "романт", "новинк", "новеньк", "свеж",
 			"другое", "другую", "повтор", "подбор", "микс", "выруби", "выключи",
@@ -249,24 +250,18 @@ func (r *Registry) SelectForQuery(query string) []ToolDef {
 			out = append(out, spotifyControlTool())
 		}
 	}
-	hasNews := containsAny(q, "новост", "свежи", "происшеств", "случил", "последни")
-	hasSearch := containsAny(q, "найди", "поищи", "погугл", "погугли", "кто такой", "что такое", "когда", "где", "сколько стоит", "сколько километр", "расстоян", "сколько ехать", "сколько лететь", "вышел", "счёт", "матч", "расскажи про", "информац")
+	hasNews := containsAny(q, "новост", "свежи", "происшеств", "случил", "последни", "умер", "погиб", "скончал", "слышал", "правда", "что с ", "проверь", "в мире", "сегодня про", "жив ли", "живой ли")
 	hasTG := r.cfg.Telegram.Enabled && r.cfg.Telegram.BotToken != "" && r.cfg.Telegram.ChatID != "" &&
 		containsAny(q, "телеграм", "telegram", "тг", "отправ", "пришл", "скин", "напиши мне", "ссылк")
 	if hasNews {
 		out = append(out, newsTool())
 	}
-	if hasSearch {
-		out = append(out, webSearchTool())
-	}
+	// Always attach web_search so the assistant never guesses about fresh facts or events.
+	out = append(out, webSearchTool())
 	if hasTG {
 		out = append(out, telegramSendTool())
-		if !hasNews && !hasSearch && (containsAny(q, "новост", "ссылк", "найди") || !r.HasRecentLinks()) {
-			if containsAny(q, "новост") {
-				out = append(out, newsTool())
-			} else if containsAny(q, "найди", "ссылк") {
-				out = append(out, webSearchTool())
-			}
+		if !hasNews && containsAny(q, "новост") {
+			out = append(out, newsTool())
 		}
 	}
 	if r.trackerEnabled() {
@@ -799,7 +794,7 @@ func (r *Registry) webSearch(ctx context.Context, query string) map[string]any {
 		return map[string]any{"ok": false, "error": "пустой поисковый запрос"}
 	}
 	low := strings.ToLower(q)
-	if containsAny(low, "новост", "происшеств", "случил") {
+	if containsAny(low, "новост", "происшеств", "случил", "умер", "погиб", "скончал") {
 		return r.getNews(ctx, q)
 	}
 	ck := "ddg:" + low
@@ -1388,6 +1383,28 @@ func EnsureSpotifyControl(selected []ToolDef) []ToolDef {
 	return append(selected, spotifyControlTool())
 }
 
+// EnsureFullMusicTools adds all configured music tools to selected without duplicates.
+func EnsureFullMusicTools(selected []ToolDef, r *Registry) []ToolDef {
+	seen := make(map[string]bool, len(selected))
+	for _, t := range selected {
+		seen[t.Function.Name] = true
+	}
+	add := func(td ToolDef) {
+		if !seen[td.Function.Name] {
+			seen[td.Function.Name] = true
+			selected = append(selected, td)
+		}
+	}
+	add(spotifyControlTool())
+	add(spotifyNowPlayingTool())
+	add(spotifyPlayMixTool())
+	if r != nil && (r.UseYandexMusic() || (r.cfg.Spotify.ClientID != "" && r.cfg.Spotify.ClientSecret != "")) {
+		add(spotifySearchPlayTool())
+		add(spotifyFindByLyricsTool())
+	}
+	return selected
+}
+
 func spotifyControlTool() ToolDef {
 	return ToolDef{
 		Type: "function",
@@ -1421,7 +1438,9 @@ func spotifySearchPlayTool() ToolDef {
 		Type: "function",
 		Function: ToolFunction{
 			Name:        "spotify_play_search",
-			Description: "Найти и включить ОДИН конкретный трек, исполнителя, альбом или явно названный плейлист в Spotify. НЕ используй для жанров, эпох, подборок, праздников и тем (например «советские новогодние песни», «не детские песни», «русский рок») — для них ВСЕГДА вызывай spotify_play_mix. Для поиска по словам/напеву вызывай spotify_find_by_lyrics.",
+			Description: "Найти и включить ОДИН конкретный трек, исполнителя, альбом или явно названный плейлист в Spotify. " +
+				"Для запросов конкретного артиста или группы («включи Ассаи», «песни группы Krec», «другие песни Krec», «грустные песни Ассаи») ВСЕГДА вызывай spotify_play_search с kind=\"artist\" и именем артиста в query (НЕ kind=\"track\" и НЕ spotify_play_mix). " +
+				"НЕ используй для жанров, эпох, подборок, праздников и тем без конкретного исполнителя (например «советские новогодние песни», «не детские песни», «русский рок») — для них вызывай spotify_play_mix. Для поиска по словам/напеву вызывай spotify_find_by_lyrics.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
