@@ -770,6 +770,18 @@ func (r *Registry) queryYandexNow(ctx context.Context) (*soloistNowState, string
 	return st, string(raw), nil
 }
 
+func (r *Registry) hasActiveWaveQueue() bool {
+	r.music.mu.Lock()
+	defer r.music.mu.Unlock()
+	return len(r.music.activeQueue) > 0
+}
+
+func (r *Registry) snapshotActiveWaveQueue() []musicTrack {
+	r.music.mu.Lock()
+	defer r.music.mu.Unlock()
+	return append([]musicTrack(nil), r.music.activeQueue...)
+}
+
 func (r *Registry) setActiveWaveQueue(tracks []musicTrack) {
 	r.music.mu.Lock()
 	r.music.activeQueue = append([]musicTrack(nil), tracks...)

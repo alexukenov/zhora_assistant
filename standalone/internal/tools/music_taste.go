@@ -614,30 +614,38 @@ func (r *Registry) clearActiveMusicSession() {
 	r.music.mu.Unlock()
 }
 
-func (r *Registry) onSpotifyNextControl(ctx context.Context) {
-	r.onSpotifyNextControlForURI(ctx, "")
+func (r *Registry) onSpotifyNextControl(ctx context.Context) bool {
+	return r.onSpotifyNextControlForURI(ctx, "")
 }
 
-func (r *Registry) onSpotifyNextControlForURI(ctx context.Context, beforeURI string) {
+func (r *Registry) onSpotifyNextControlForURI(ctx context.Context, beforeURI string) bool {
 	r.music.mu.Lock()
 	active := r.music.sessionActive
 	cur := r.music.sessionCurrent
 	startedAt := r.music.sessionStartedAt
 	if !active || cur.URI == "" {
 		r.music.mu.Unlock()
-		return
+		return false
 	}
 	if beforeURI != "" && cur.URI != beforeURI {
 		r.music.sessionActive = false
 		r.music.consecutiveSkips = 0
 		r.music.mu.Unlock()
-		return
+		return false
 	}
 	elapsed := time.Since(startedAt)
 	if elapsed >= 25*time.Second {
 		r.music.consecutiveSkips = 0
 		r.music.mu.Unlock()
-		return
+		return false
+	}
+	pivotIntent := r.music.sessionIntent
+	if isSoundtrackIntent(pivotIntent) {
+		// In soundtrack mode, skipping tracks simply advances to the next song from the same work.
+		r.music.consecutiveSkips = 0
+		r.music.mu.Unlock()
+		r.recordSkip(cur)
+		return false
 	}
 	r.music.consecutiveSkips++
 	skips := r.music.consecutiveSkips
@@ -647,7 +655,6 @@ func (r *Registry) onSpotifyNextControlForURI(ctx context.Context, beforeURI str
 			r.music.sessionSkippedArtists = r.music.sessionSkippedArtists[len(r.music.sessionSkippedArtists)-10:]
 		}
 	}
-	pivotIntent := r.music.sessionIntent
 	skippedCopy := append([]string(nil), r.music.sessionSkippedArtists...)
 	if skips >= 2 {
 		r.music.consecutiveSkips = 0
@@ -661,7 +668,9 @@ func (r *Registry) onSpotifyNextControlForURI(ctx context.Context, beforeURI str
 			". Пользователю не подошли последние треки (" + strings.Join(skippedCopy, ", ") + "), смени направление в рамках его вкуса и запроса.")
 		pivotIntent.ExcludeArtists = skippedCopy
 		_, _, _ = r.StartSpotifyMixAsync(ctx, pivotIntent)
+		return true
 	}
+	return false
 }
 
 // --- BPM enrichment & smooth DJ energy arc (Section 3) ---

@@ -1020,6 +1020,33 @@ func (r *Registry) spotifyControl(ctx context.Context, action string) map[string
 	default:
 		return map[string]any{"ok": false, "error": "неизвестное действие Spotify: " + act}
 	}
+	if (act == "next" || act == "skip") && r.hasActiveMusicSession() && r.hasActiveWaveQueue() {
+		qCtx, qCancel := context.WithTimeout(ctx, 2*time.Second)
+		qOut, qErr := r.execSoloist(qCtx, "queue", "1")
+		qCancel()
+		if qErr != nil || !strings.Contains(qOut, "[queue]") {
+			if next, ok := r.popActiveWaveNext(); ok {
+				out, err := r.execSoloistPlayWithRetry(ctx, next.URI)
+				if err != nil {
+					code, msg := classifySoloistError(out, err)
+					if code == "not_logged_in" || code == "soloist_not_installed" {
+						r.markPreflightIssue(code, msg)
+					}
+					return map[string]any{"ok": false, "outcome": code, "error": msg}
+				}
+				r.markPreflightOK()
+				r.invalidateNowCache()
+				r.recordPlayedURI(next.URI)
+				r.rememberRecommended(next)
+				if pivoted := r.onSpotifyNextControlForURI(ctx, beforeURI); !pivoted {
+					r.advanceSessionTrack(next)
+					r.restartContinueMixForTrack(next)
+				}
+				return map[string]any{"ok": true, "outcome": "confirmed", "output": out, "title": next.Title, "artist": next.Artist}
+			}
+		}
+	}
+
 	var out string
 	var err error
 	if act == "prev" || act == "previous" {

@@ -1826,6 +1826,14 @@ func (r *Registry) TryLocalSpotifyFastPath(ctx context.Context, lastUser, prevAs
 		return msg, true
 	}
 
+	// 3.5. Dedicated soundtrack fast-path ("включи саундтреки из фильма X")
+	if isSoundtrackFastPath(norm) {
+		intent := MixIntent{Mode: "soundtrack", Request: lastUser}
+		log.Printf("[spotify] fast-path soundtrack req=%q", truncRunes(lastUser, 120))
+		_, _, msg := r.StartSpotifyMixAsync(ctx, intent)
+		return msg, true
+	}
+
 	// 4. Explicit personal mix scenarios (no LLM round-trip needed)
 	if hasSpecificSongOrArtist(norm) {
 		return "", false
@@ -1924,9 +1932,7 @@ func (r *Registry) playTracksAndFollow(ctx context.Context, tracks []musicTrack,
 	if len(remaining) == 0 {
 		return
 	}
-	if r.UseYandexMusic() {
-		r.setActiveWaveQueue(remaining)
-	}
+	r.setActiveWaveQueue(remaining)
 
 	followCtx, fCancel := context.WithCancel(context.Background())
 	r.music.mu.Lock()
@@ -1937,6 +1943,24 @@ func (r *Registry) playTracksAndFollow(ctx context.Context, tracks []musicTrack,
 	r.music.mu.Unlock()
 
 	go r.continueMix(followCtx, first, remaining, intent, refillCount)
+}
+
+func (r *Registry) restartContinueMixForTrack(cur musicTrack) {
+	r.music.mu.Lock()
+	if !r.music.sessionActive || len(r.music.activeQueue) == 0 {
+		r.music.mu.Unlock()
+		return
+	}
+	intent := r.music.sessionIntent
+	remaining := append([]musicTrack(nil), r.music.activeQueue...)
+	if r.music.followupCancel != nil {
+		r.music.followupCancel()
+	}
+	followCtx, fCancel := context.WithCancel(context.Background())
+	r.music.followupCancel = fCancel
+	r.music.mu.Unlock()
+
+	go r.continueMix(followCtx, cur, remaining, intent, 0)
 }
 
 func (r *Registry) continueMix(ctx context.Context, current musicTrack, remaining []musicTrack, intent MixIntent, refillCount int) {
@@ -1975,10 +1999,22 @@ func (r *Registry) continueMix(ctx context.Context, current musicTrack, remainin
 				skippedCopy := append([]string(nil), r.music.sessionSkippedArtists...)
 				r.music.mu.Unlock()
 
-				nextIntent := intent
-				nextIntent.ExcludeArtists = append(append([]string(nil), nextIntent.ExcludeArtists...), playedCopy...)
-				nextIntent.ExcludeArtists = append(nextIntent.ExcludeArtists, skippedCopy...)
-				more, _, err := r.selectMixTracks(rctx, nextIntent)
+				var more []musicTrack
+				var err error
+				if isSoundtrackIntent(intent) {
+					excludeURIs := map[string]bool{current.URI: true}
+					refillMu.Lock()
+					for _, q := range queue {
+						excludeURIs[q.URI] = true
+					}
+					refillMu.Unlock()
+					more, _, err = r.selectSoundtrackTracks(rctx, intent, excludeURIs)
+				} else {
+					nextIntent := intent
+					nextIntent.ExcludeArtists = append(append([]string(nil), nextIntent.ExcludeArtists...), playedCopy...)
+					nextIntent.ExcludeArtists = append(nextIntent.ExcludeArtists, skippedCopy...)
+					more, _, err = r.selectMixTracks(rctx, nextIntent)
+				}
 				if err != nil || len(more) == 0 || ctx.Err() != nil {
 					return
 				}
@@ -1997,11 +2033,9 @@ func (r *Registry) continueMix(ctx context.Context, current musicTrack, remainin
 						added++
 					}
 				}
+				r.setActiveWaveQueue(queue)
 				refillMu.Unlock()
 				if added > 0 {
-					if r.UseYandexMusic() {
-						r.setActiveWaveQueue(queue)
-					}
 					log.Printf("[music] wave refilled: +%d tracks (wave=%d) tracks=[%s]", added, w, formatTracksForLog(addedTracks))
 				}
 			}(waveNum)
@@ -2082,9 +2116,9 @@ func (r *Registry) continueMix(ctx context.Context, current musicTrack, remainin
 			if r.UseYandexMusic() {
 				// Record completed track into yandex_history.json for Taste DNA.
 				r.recordYandexPlay(current, dur/1000, 2)
-				if popped, ok := r.popActiveWaveNext(); ok {
-					next = popped
-				}
+			}
+			if popped, ok := r.popActiveWaveNext(); ok {
+				next = popped
 			}
 			pCtx, pCancel := context.WithTimeout(ctx, 6*time.Second)
 			var pErr error
@@ -2106,10 +2140,10 @@ func (r *Registry) continueMix(ctx context.Context, current musicTrack, remainin
 			refillMu.Lock()
 			if len(queue) > 0 && queue[0].URI == next.URI {
 				queue = queue[1:]
+			} else {
+				queue = r.snapshotActiveWaveQueue()
 			}
-			if r.UseYandexMusic() {
-				r.setActiveWaveQueue(queue)
-			}
+			r.setActiveWaveQueue(queue)
 			refillMu.Unlock()
 			select {
 			case <-ctx.Done():
@@ -2158,6 +2192,13 @@ func (r *Registry) selectMixTracks(ctx context.Context, intent MixIntent) ([]mus
 		r.music.historyMu.Lock()
 		store = r.loadHistoryLocked()
 		r.music.historyMu.Unlock()
+	}
+
+	if isSoundtrackIntent(intent) {
+		tracks, note, err := r.selectSoundtrackTracks(ctx, intent, nil)
+		if note == "kids_blocked" || len(tracks) > 0 || err != nil {
+			return tracks, note, err
+		}
 	}
 
 	if intent.Mode == "top" && !isExplicitPersonalTopIntent(intent) {
