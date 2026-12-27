@@ -1873,7 +1873,7 @@ class RootStandController:
             cand = (ip or "").strip()
             if not self._is_private_lan_ipv4(cand):
                 return
-            if cand == own_ip:
+            if cand == own_ip or cand == "192.168.137.1":
                 return
             target = quasar_ips if priority else other_ips
             if cand not in target:
@@ -2395,6 +2395,7 @@ class RootStandController:
         rdnss_ipv6_dns_seen = any("fd42:7a68:6f72:6100:" in ln.lower() for ln in dns_lines)
         dhcp_ack_seen = bool(re.search(r"\[dhcp\].*\bACK ->", stand_delta))
         l2_dns_active = "[l2-dns] активен для" in stand_delta
+        windivert_active = "[windivert-dns] активен для" in stand_delta
         dhcp_router_faster = bool(re.search(r"\[dhcp\][^\n]*роутер\s+\S+\s+ответил быстрее", stand_delta))
         has_dns = ("DNS сервер слушает" in stand_delta) or (
             sys.platform == "darwin" and "DNS6 ULA-сокеты слушают" in stand_delta
@@ -2440,6 +2441,8 @@ class RootStandController:
             "dhcp_ack_seen": dhcp_ack_seen,
             "dhcp_router_faster": dhcp_router_faster,
             "l2_dns_active": l2_dns_active,
+            "windivert_active": windivert_active,
+            "windivert_bundled": bool(win_caps.get("windivert_bundled", False)),
             "npcap_installed": bool(win_caps.get("npcap_installed", False)),
             "wifi_available": bool(win_caps.get("wifi_available", False)),
             "hotspot_supported": bool(win_caps.get("hotspot_supported", False)),
@@ -2484,6 +2487,15 @@ def _is_windows_platform() -> bool:
     return sys.platform == "win32" or os.name == "nt"
 
 
+def is_windows_windivert_available() -> bool:
+    """Return True if bundled WinDivert.dll and WinDivert64.sys are present."""
+    try:
+        from provisioner.equasar import windivert_dns as _WD
+        return bool(_WD.is_windivert_available())
+    except Exception:
+        return False
+
+
 def is_windows_npcap_installed() -> bool:
     """Return True if Npcap wpcap.dll is present on Windows (never cached)."""
     if not _is_windows_platform():
@@ -2502,17 +2514,20 @@ def detect_windows_network_capabilities(force_refresh: bool = False) -> dict[str
     if not _is_windows_platform():
         return {
             "is_windows": False,
+            "windivert_bundled": False,
             "npcap_installed": False,
             "wifi_available": False,
             "hotspot_supported": False,
         }
 
     npcap_ok = is_windows_npcap_installed()
+    wd_ok = is_windows_windivert_available()
     now = time.monotonic()
     if not force_refresh and _WIN_CAPS_CACHE is not None and (now - _WIN_CAPS_CACHE[0]) < _WIN_CAPS_CACHE_TTL:
         cached = _WIN_CAPS_CACHE[1]
         return {
             "is_windows": True,
+            "windivert_bundled": wd_ok,
             "npcap_installed": npcap_ok,
             "wifi_available": bool(cached.get("wifi_available", False)),
             "hotspot_supported": bool(cached.get("hotspot_supported", False)),
@@ -2573,6 +2588,7 @@ Write-Output ("WIFI=" + ([int]$hasWifi) + "|HOTSPOT=" + ([int]$canHotspot))
     _WIN_CAPS_CACHE = (now, {"wifi_available": wifi_ok, "hotspot_supported": hotspot_ok})
     return {
         "is_windows": True,
+        "windivert_bundled": wd_ok,
         "npcap_installed": npcap_ok,
         "wifi_available": wifi_ok,
         "hotspot_supported": hotspot_ok,
@@ -2657,29 +2673,61 @@ function AwaitOp($op, $type) {
   $netTask.Wait(-1) | Out-Null
   return $netTask.Result
 }
-$profile = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
-if (-not $profile) { throw 'Нет активного интернет-подключения' }
-$mgr = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($profile)
-if ($mgr.TetheringOperationalState -ne 'On') {
-  $res = AwaitOp ($mgr.StartTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
-  if ($res.Status -ne 'Success') { throw "Статус: $($res.Status)" }
+$profiles = @()
+$primary = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
+if ($primary) { $profiles += $primary }
+try {
+  $all = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetConnectionProfiles()
+  foreach ($p in $all) {
+    if ($primary -and $p.ProfileName -eq $primary.ProfileName) { continue }
+    try {
+      if ($p.GetNetworkConnectivityLevel() -ne 'None') { $profiles += $p }
+    } catch {}
+  }
+} catch {}
+if ($profiles.Count -eq 0) { throw 'Нет активного интернет-подключения' }
+$lastErr = 'Не удалось включить точку доступа'
+foreach ($prof in $profiles) {
+  try {
+    $mgr = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($prof)
+    $alreadyOn = ($mgr.TetheringOperationalState -eq 'On')
+    if (-not $alreadyOn) {
+      $res = AwaitOp ($mgr.StartTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
+      if ($res.Status -ne 'Success') {
+        $lastErr = "Статус: $($res.Status)"
+        continue
+      }
+    }
+    $cfg = $mgr.GetCurrentAccessPointConfiguration()
+    $flag = if ($alreadyOn) { '1' } else { '0' }
+    Write-Output ("OK|" + $flag + "|" + $cfg.Ssid + "|" + $cfg.Passphrase)
+    exit 0
+  } catch {
+    $lastErr = $_.Exception.Message
+  }
 }
-$cfg = $mgr.GetCurrentAccessPointConfiguration()
-Write-Output ("OK|" + $cfg.Ssid + "|" + $cfg.Passphrase)
+throw $lastErr
 """
     try:
+        kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "timeout": 25,
+            "check": False,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         r = subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
+            **kwargs,
         )
         out = (r.stdout or "").strip()
         if r.returncode == 0 and "OK|" in out:
             line = [ln for ln in out.splitlines() if ln.startswith("OK|")][-1]
-            _, ssid, password = (line.split("|", 2) + ["", ""])[:3]
-            return {"ok": True, "ssid": ssid, "password": password}
+            parts = (line.split("|", 3) + ["0", "", ""])[:4]
+            already_on = parts[1] == "1"
+            ssid, password = parts[2], parts[3]
+            return {"ok": True, "already_on": already_on, "ssid": ssid, "password": password}
         return {
             "ok": False,
             "fallback_settings": True,
@@ -2687,6 +2735,68 @@ Write-Output ("OK|" + $cfg.Ssid + "|" + $cfg.Passphrase)
         }
     except Exception as exc:
         return {"ok": False, "fallback_settings": True, "error": str(exc)[:240]}
+
+
+def stop_windows_hotspot() -> dict[str, Any]:
+    """Turn off Windows Mobile Hotspot via WinRT if currently active."""
+    if os.name != "nt":
+        return {"ok": False, "platform": sys.platform}
+    ps = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+function AwaitOp($op, $type) {
+  $netTask = $asTask.MakeGenericMethod($type).Invoke($null, @($op))
+  $netTask.Wait(-1) | Out-Null
+  return $netTask.Result
+}
+$profiles = @()
+$primary = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
+if ($primary) { $profiles += $primary }
+try {
+  $all = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetConnectionProfiles()
+  foreach ($p in $all) {
+    if ($primary -and $p.ProfileName -eq $primary.ProfileName) { continue }
+    try {
+      if ($p.GetNetworkConnectivityLevel() -ne 'None') { $profiles += $p }
+    } catch {}
+  }
+} catch {}
+foreach ($prof in $profiles) {
+  try {
+    $mgr = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($prof)
+    if ($mgr.TetheringOperationalState -eq 'On') {
+      $res = AwaitOp ($mgr.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
+      if ($res.Status -eq 'Success') {
+        Write-Output "STOPPED"
+        exit 0
+      }
+    }
+  } catch {}
+}
+Write-Output "ALREADY_OFF"
+"""
+    try:
+        kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "timeout": 20,
+            "check": False,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+            **kwargs,
+        )
+        out = (r.stdout or "").strip()
+        if r.returncode == 0 and ("STOPPED" in out or "ALREADY_OFF" in out):
+            return {"ok": True, "stopped": "STOPPED" in out}
+        return {"ok": False, "error": (r.stderr or out or "Не удалось выключить точку доступа.").strip()[:240]}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:240]}
 
 
 def _ensure_ssh_keypair(cfg: dict) -> tuple[Path, str]:

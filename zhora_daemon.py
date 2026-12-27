@@ -2106,6 +2106,11 @@ def make_handler(manager: ServiceManager, control_token: str):
                     self._send(200, res)
                     return
 
+                if path == "/api/provision/hotspot/stop" and method == "POST":
+                    res = ZPROV.stop_windows_hotspot()
+                    self._send(200, res)
+                    return
+
                 if path == "/api/provision/npcap/install" and method == "POST":
                     res = ZPROV.install_windows_npcap()
                     self._send(200, res)

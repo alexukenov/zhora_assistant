@@ -90,10 +90,11 @@
   let flashResetModelOverride = "";
   let flashRouterFormOpen = false;
   let flashForceResetGuide = false;
-  let flashNpcapState = "";
-  let flashNpcapError = "";
-  let flashNpcapOpenUrl = "";
   let flashHotspotInfo = null;
+  let flashHotspotStarting = false;
+  let flashHotspotError = "";
+  let flashHotspotAutoTried = false;
+  let flashHotspotStopped = false;
   let spotifyOAuthTimer = null;
   let tgPollTimer = null;
   let locSearchTimer = null;
@@ -297,10 +298,11 @@
     flashCleanupDone = false;
     flashForceResetGuide = false;
     flashRouterFormOpen = false;
-    flashNpcapState = "";
-    flashNpcapError = "";
-    flashNpcapOpenUrl = "";
     flashHotspotInfo = null;
+    flashHotspotStarting = false;
+    flashHotspotError = "";
+    flashHotspotAutoTried = false;
+    flashHotspotStopped = false;
     flashLastError = "";
     flashLastJob = null;
     flashLastStand = null;
@@ -3174,10 +3176,11 @@
     flashStarting = true;
     flashCleanupDone = false;
     flashForceResetGuide = false;
-    flashNpcapState = "";
-    flashNpcapError = "";
-    flashNpcapOpenUrl = "";
     flashHotspotInfo = null;
+    flashHotspotStarting = false;
+    flashHotspotError = "";
+    flashHotspotAutoTried = false;
+    flashHotspotStopped = false;
     flashLastError = "";
     flashLastJob = null;
     flashLastStand = null;
@@ -3246,34 +3249,6 @@
         if (standRes.server_ready && !flashStandReadyAt) {
           flashStandReadyAt = Date.now();
         }
-        if (standRes.l2_dns_active && flashNpcapState) {
-          flashNpcapState = "";
-          flashNpcapError = "";
-        }
-        if (
-          br.bootInfo?.platform === "win32" &&
-          flashNpcapState === "installing" &&
-          standRes.npcap_installed &&
-          !standRes.l2_dns_active
-        ) {
-          flashNpcapState = "restarting";
-          renderFlashUI(body);
-          const restartIp = (selectedSpeaker?.ip || br.getConfig()?.station?.ip || "").trim();
-          const restartMac = selectedSpeaker?.mac || br.getConfig()?.station?.mac || "";
-          await br.api("POST", "/api/provision/stand/stop").catch(() => {});
-          const restarted = await br.api("POST", "/api/provision/stand/start", {
-            mode: "activate",
-            ip: restartIp,
-            dhcp_auto: true,
-            mac: restartMac,
-            target_mac: restartMac,
-          }).catch(() => null);
-          if (restarted?.status) flashLastStand = { ok: true, ...restarted.status };
-          flashNpcapState = "";
-          flashNpcapError = "";
-          flashStandReadyAt = Date.now();
-          br.toast("Сетевой компонент установлен — автоперехват включён!", "ok");
-        }
       }
       if (jobRes?.ok) flashLastJob = jobRes;
 
@@ -3300,6 +3275,34 @@
       renderFlashUI(body);
     } catch {
       // silent transient poll issue
+    }
+  }
+
+  async function startHotspotAuto(body) {
+    if (flashHotspotStarting) return;
+    const br = B();
+    flashHotspotAutoTried = true;
+    flashHotspotStarting = true;
+    flashHotspotError = "";
+    if (isOpen && STEPS[curIdx] === "flash_speaker") renderFlashUI(body);
+    try {
+      const res = await br.api("POST", "/api/provision/hotspot/start", {});
+      if (res?.ok) {
+        flashHotspotInfo = {
+          ssid: res.ssid || "Wi-Fi",
+          password: res.password || "",
+          already_on: Boolean(res.already_on),
+        };
+        flashHotspotStopped = false;
+        br.toast(`Временная сеть включена: ${flashHotspotInfo.ssid}`, "ok");
+      } else {
+        flashHotspotError = res?.error || "Не удалось автоматически включить временную Wi-Fi сеть.";
+      }
+    } catch {
+      flashHotspotError = "Не удалось автоматически включить временную Wi-Fi сеть.";
+    } finally {
+      flashHotspotStarting = false;
+      if (isOpen && STEPS[curIdx] === "flash_speaker") renderFlashUI(body);
     }
   }
 
@@ -3375,6 +3378,15 @@
             <div class="wiz-card-title">Один шаг для музыки в Spotify</div>
             <p class="muted small">Открой Spotify на телефоне или ПК (в том же Wi-Fi), нажми значок колонки (Spotify Connect) и выбери свою Станцию.</p>
           </div>` : ""}
+        ${(flashHotspotInfo || String(s.detected_ip || "").startsWith("192.168.137.")) && !flashHotspotStopped ? `
+          <div class="wiz-card">
+            <div class="wiz-card-title">Последний штрих — верни колонку в домашний Wi-Fi</div>
+            <p class="muted small">Открой «Дом с Алисой» и переключи Wi-Fi колонки обратно на твой домашний роутер — Жора и все настройки сохранятся.</p>
+            ${flashHotspotInfo ? `
+              <div class="action-row compact" style="margin-top:8px">
+                <button type="button" class="btn secondary sm" id="wizStopHotspot">Выключить временную сеть</button>
+              </div>` : ""}
+          </div>` : ""}
         ${flashRouterApplied ? `
           <div class="wiz-recovery-box">
             <div class="wiz-recovery-title">Верни DNS роутера в исходное состояние</div>
@@ -3412,7 +3424,6 @@
           <p>${esc(friendly)}</p>
           <div class="action-row compact">
             <button type="button" class="btn primary sm" id="wizFlashRetry">Повторить с места остановки</button>
-            ${errIdx === 0 ? `<button type="button" class="btn secondary sm" id="wizOpenRouterHelp">Через роутер</button>` : ""}
             <button type="button" class="btn secondary sm" id="wizSendDiag">Отправить отчёт</button>
             <button type="button" class="btn ghost sm" id="wizCopyDiag">Скопировать диагностику</button>
           </div>
@@ -3479,56 +3490,48 @@
       stepLabels = ["Жду сброс…", "Ожидание", "Ожидание", "Ожидание"];
 
       const winHasWifi = Boolean(s.wifi_available || s.hotspot_supported);
-      const winNeedsSetup = isWin && !s.npcap_installed && !s.l2_dns_active;
+      if (isWin && winHasWifi && !flashHotspotInfo && !flashHotspotStarting && !flashHotspotAutoTried) {
+        setTimeout(() => startHotspotAuto(body), 0);
+      }
+
       let winBannerHtml = "";
-      if (isWin && flashHotspotInfo) {
-        winBannerHtml = `
-          <div class="notice ok" style="margin-top:12px">
-            <div class="notice-title">Точка доступа компьютера включена</div>
-            <p class="small" style="margin:6px 0 0">
-              Имя сети (Wi-Fi): <strong>${esc(flashHotspotInfo.ssid || "Wi-Fi")}</strong>
-              ${flashHotspotInfo.password ? ` · Пароль: <strong>${esc(flashHotspotInfo.password)}</strong>` : ""}
-            </p>
-            <p class="muted small" style="margin:6px 0 0">На шаге 3 ниже выбери в «Доме с Алисой» именно эту сеть — колонка подключится к Жоре напрямую.</p>
-          </div>`;
-      } else if (winNeedsSetup) {
-        if (flashNpcapState === "downloading") {
+      if (isWin && winHasWifi) {
+        if (flashHotspotStarting) {
           winBannerHtml = `
             <div class="wiz-recovery-box" style="margin-top:12px">
-              <div class="wiz-recovery-title">Скачиваю официальный установщик Npcap…</div>
-              <p>Секунду — загружаю свежий установщик напрямую с npcap.com.</p>
+              <div class="wiz-recovery-title">Включаю временную Wi-Fi сеть для колонки…</div>
+              <p>Секунду — поднимаю защищённое подключение напрямую к компьютеру. Интернет на ПК не отключится.</p>
             </div>`;
-        } else if (flashNpcapState === "installing") {
+        } else if (flashHotspotInfo) {
           winBannerHtml = `
-            <div class="wiz-recovery-box" style="margin-top:12px">
-              <div class="wiz-recovery-title">Заверши установку Npcap</div>
-              <p>В открывшемся окне Npcap просто нажми «I Agree» и «Install». Окно Жоры не закрывай — как только установка закончится, я сам продолжу!</p>
-              <div class="action-row compact">
-                <button type="button" class="btn primary sm" id="wizCheckNpcap">Проверить установку</button>
-                <button type="button" class="btn ghost sm" id="wizOpenNpcapSite">Открыть npcap.com</button>
+            <div class="notice ok" style="margin-top:12px">
+              <div class="notice-title">Временная Wi-Fi сеть готова</div>
+              <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-top:8px">
+                <span class="small">Имя сети: <strong>${esc(flashHotspotInfo.ssid || "Wi-Fi")}</strong>
+                  <button type="button" class="btn ghost sm" id="wizCopyHsSsid" style="margin-left:4px;padding:2px 8px">Копировать</button>
+                </span>
+                ${flashHotspotInfo.password ? `
+                <span class="small">Пароль: <strong>${esc(flashHotspotInfo.password)}</strong>
+                  <button type="button" class="btn ghost sm" id="wizCopyHsPass" style="margin-left:4px;padding:2px 8px">Копировать</button>
+                </span>` : ""}
               </div>
+              <p class="muted small" style="margin:8px 0 0">На шаге 3 выбери в «Доме с Алисой» именно эту сеть — колонка подключится к Жоре напрямую.</p>
+              ${s.windivert_active ? `<p class="small" style="color:var(--ok, #4dc484);margin:6px 0 0">● Защищённый перехват активен</p>` : ""}
             </div>`;
-        } else if (flashNpcapState === "restarting") {
+        } else if (flashHotspotError) {
           winBannerHtml = `
             <div class="wiz-recovery-box" style="margin-top:12px">
-              <div class="wiz-recovery-title">Npcap установлен — включаю автоперехват…</div>
-              <p>Перезапускаю локальный стенд с новым сетевым драйвером.</p>
-            </div>`;
-        } else {
-          winBannerHtml = `
-            <div class="wiz-recovery-box" style="margin-top:12px">
-              <div class="wiz-recovery-title">Быстрая подготовка Windows (1 раз)</div>
-              <p>Чтобы Windows смогла поймать колонку после сброса в твоём обычном Wi-Fi (без настройки роутера), нужен бесплатный сетевой драйвер Npcap (~1 МБ, ставится за 5 секунд).</p>
-              ${flashNpcapError ? `<p class="small" style="color:var(--err, #ff7b72);margin-top:6px">${esc(flashNpcapError)}</p>` : ""}
+              <div class="wiz-recovery-title">Не удалось включить временную Wi-Fi сеть</div>
+              <p>${esc(flashHotspotError)}</p>
               <div class="action-row compact">
-                <button type="button" class="btn primary sm" id="wizInstallNpcap">Установить Npcap</button>
-                ${winHasWifi ? `<button type="button" class="btn secondary sm" id="wizStartHotspot">Без драйвера — через Wi-Fi ПК</button>` : ""}
-                <button type="button" class="btn ghost sm" id="wizOpenNpcapSite">Скачать вручную</button>
+                <button type="button" class="btn primary sm" id="wizStartHotspot">Включить временную сеть</button>
+                <button type="button" class="btn secondary sm" id="wizOpenHotspotSettings">Открыть настройки хот-спота</button>
               </div>
             </div>`;
         }
       }
 
+      const showExpertRouter = readyElapsedSec >= 90 || (isWin && !winHasWifi && readyElapsedSec >= 45);
       extraHtml = `
         ${winBannerHtml}
         <div class="notice warn" style="margin-top:12px">
@@ -3543,17 +3546,17 @@
           </div>
           <div class="reset-steps">${br.getResetStepsHtml(guide.id)}</div>
           <div class="reset-footer"><span class="reset-footer-dot" aria-hidden="true"></span><span>Окно не закрывай — как только подключишь колонку к Wi-Fi, я сам продолжу.</span></div>
-          ${(readyElapsedSec >= 90 || (s.dhcp_router_faster && readyElapsedSec >= 45) || (isWin && !s.l2_dns_active && readyElapsedSec >= 45)) ? `
-            <details class="subtle-details" style="margin-top:10px">
-              <summary>Если после сброса колонка не подхватилась…</summary>
-              <div class="details-body">
-                <div class="action-row compact">
-                  ${isWin && winHasWifi && !flashHotspotInfo ? `<button type="button" class="btn primary sm" id="wizStartHotspot">Через Wi-Fi компьютера</button>` : ""}
-                  <button type="button" class="btn secondary sm" id="wizOpenRouterHelp">Настроить через роутер</button>
-                </div>
+        </div>
+        ${showExpertRouter ? `
+          <details class="subtle-details" style="margin-top:12px">
+            <summary>Для опытных пользователей</summary>
+            <div class="details-body">
+              <p class="muted small" style="margin-bottom:8px">Если временная сеть недоступна или колонка не подхватывается, можно временно прописать DNS на роутере (с автоматическим откатом).</p>
+              <div class="action-row compact">
+                <button type="button" class="btn secondary sm" id="wizOpenRouterHelp">Настроить DNS на роутере</button>
               </div>
-            </details>` : ""}
-        </div>`;
+            </div>
+          </details>` : ""}`;
     } else if (isWin && s.dns_blocked_locally) {
       pct = 6;
       pose = "troubleshoot";
@@ -3568,7 +3571,6 @@
           <p>Happ, Amnezia, Clash или другой VPN блокирует локальный DNS. Выключи его, затем выдерни колонку из розетки на 5 секунд и включи обратно.</p>
           <div class="action-row compact">
             <button type="button" class="btn primary sm" id="wizFlashRetry">Проверить снова</button>
-            <button type="button" class="btn secondary sm" id="wizOpenRouterHelp">Через роутер</button>
           </div>
         </div>`;
     } else if (s.server_ready) {
@@ -3598,9 +3600,7 @@
                 <div class="details-body">
                   <div class="action-row compact">
                     <button type="button" class="btn secondary sm" id="wizShowResetGuide">Уже перезагружал — показать сброс</button>
-                    ${isWin && !s.npcap_installed && !s.l2_dns_active ? `<button type="button" class="btn primary sm" id="wizInstallNpcap">Установить Npcap</button>` : ""}
-                    ${isWin && Boolean(s.wifi_available || s.hotspot_supported) ? `<button type="button" class="btn ghost sm" id="wizStartHotspot">Через Wi-Fi компьютера</button>` : ""}
-                    <button type="button" class="btn ghost sm" id="wizOpenRouterHelp">Через роутер</button>
+                    ${isWin && Boolean(s.wifi_available || s.hotspot_supported) ? `<button type="button" class="btn primary sm" id="wizStartHotspot">Включить временную сеть</button>` : ""}
                   </div>
                 </div>
               </details>` : ""}
@@ -3622,9 +3622,8 @@
                 <summary>Если перезагрузка не помогла больше минуты…</summary>
                 <div class="details-body">
                   <div class="action-row compact">
-                    ${isWin && !s.npcap_installed && !s.l2_dns_active ? `<button type="button" class="btn primary sm" id="wizInstallNpcap">Установить Npcap</button>` : ""}
-                    ${isWin && Boolean(s.wifi_available || s.hotspot_supported) ? `<button type="button" class="btn ghost sm" id="wizStartHotspot">Через Wi-Fi компьютера</button>` : ""}
-                    <button type="button" class="btn secondary sm" id="wizOpenRouterHelp">Настроить через роутер</button>
+                    <button type="button" class="btn secondary sm" id="wizShowResetGuide">Показать сброс колонки</button>
+                    ${isWin && Boolean(s.wifi_available || s.hotspot_supported) ? `<button type="button" class="btn primary sm" id="wizStartHotspot">Включить временную сеть</button>` : ""}
                   </div>
                 </div>
               </details>` : ""}
@@ -3776,58 +3775,38 @@
         btn.disabled = false;
       }
     });
-    $("#wizInstallNpcap", body)?.addEventListener("click", async () => {
-      flashNpcapState = "downloading";
-      flashNpcapError = "";
-      renderFlashUI(body);
+    $("#wizCopyHsSsid", body)?.addEventListener("click", () => {
+      const val = flashHotspotInfo?.ssid || "";
+      if (!val) return;
+      navigator.clipboard?.writeText(val).then(() => br.toast("Имя сети скопировано", "ok")).catch(() => {});
+    });
+    $("#wizCopyHsPass", body)?.addEventListener("click", () => {
+      const val = flashHotspotInfo?.password || "";
+      if (!val) return;
+      navigator.clipboard?.writeText(val).then(() => br.toast("Пароль скопирован", "ok")).catch(() => {});
+    });
+    $("#wizStartHotspot", body)?.addEventListener("click", () => {
+      flashHotspotAutoTried = false;
+      startHotspotAuto(body);
+    });
+    $("#wizOpenHotspotSettings", body)?.addEventListener("click", () => {
+      br.openExternal("ms-settings:network-mobilehotspot");
+    });
+    $("#wizStopHotspot", body)?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
       try {
-        const res = await br.api("POST", "/api/provision/npcap/install", {});
-        if (res?.already_installed) {
-          flashNpcapState = "restarting";
+        const res = await br.api("POST", "/api/provision/hotspot/stop", {});
+        if (res?.ok) {
+          flashHotspotStopped = true;
+          flashHotspotInfo = null;
+          br.toast("Временная сеть выключена", "ok");
           renderFlashUI(body);
-          const restartIp = (selectedSpeaker?.ip || br.getConfig()?.station?.ip || "").trim();
-          const restartMac = selectedSpeaker?.mac || br.getConfig()?.station?.mac || "";
-          await br.api("POST", "/api/provision/stand/stop").catch(() => {});
-          const restarted = await br.api("POST", "/api/provision/stand/start", {
-            mode: "activate",
-            ip: restartIp,
-            dhcp_auto: true,
-            mac: restartMac,
-            target_mac: restartMac,
-          }).catch(() => null);
-          if (restarted?.status) flashLastStand = { ok: true, ...restarted.status };
-          flashNpcapState = "";
-          flashStandReadyAt = Date.now();
-          br.toast("Сетевой компонент уже установлен — автоперехват включён!", "ok");
-        } else if (res?.ok && res?.launched) {
-          flashNpcapState = "installing";
-          br.toast("Откроется окно Npcap — нажми «I Agree» и «Install».", "info");
         } else {
-          flashNpcapState = "error";
-          flashNpcapOpenUrl = res?.open_url || "https://npcap.com/#download";
-          flashNpcapError = res?.error || "Не удалось скачать установщик Npcap автоматически.";
+          br.toast(res?.error || "Не удалось выключить временную сеть.", "warn");
         }
-      } catch {
-        flashNpcapState = "error";
-        flashNpcapOpenUrl = "https://npcap.com/#download";
-        flashNpcapError = "Ошибка загрузки установщика Npcap. Попробуй скачать вручную.";
-      }
-      renderFlashUI(body);
-    });
-    $("#wizOpenNpcapSite", body)?.addEventListener("click", () => {
-      br.openExternal(flashNpcapOpenUrl || "https://npcap.com/#download");
-    });
-    $("#wizCheckNpcap", body)?.addEventListener("click", () => {
-      pollFlashTick(body);
-    });
-    $("#wizStartHotspot", body)?.addEventListener("click", async () => {
-      const res = await br.api("POST", "/api/provision/hotspot/start", {});
-      if (res?.ok) {
-        flashHotspotInfo = { ssid: res.ssid || "Wi-Fi", password: res.password || "" };
-        br.toast(`Точка доступа включена: ${res.ssid || "Wi-Fi"}`, "ok");
-        renderFlashUI(body);
-      } else {
-        br.toast(res?.error || "Открой «Мобильный хот-спот» в настройках Windows", "info");
+      } finally {
+        btn.disabled = false;
       }
     });
     $("#wizCopyDiag", body)?.addEventListener("click", () => br.copyDiag());
@@ -3845,6 +3824,9 @@
         prevVisible: false,
         secText: "Отменить",
         secHandler: async () => {
+          if (flashHotspotInfo && !flashHotspotInfo.already_on) {
+            await br.api("POST", "/api/provision/hotspot/stop", {}).catch(() => {});
+          }
           await br.api("POST", "/api/provision/stand/stop").catch(() => {});
           await br.api("POST", "/api/provision/cancel").catch(() => {});
           flashStarted = false;
@@ -3853,10 +3835,11 @@
           flashStandReadyAt = 0;
           flashForceResetGuide = false;
           flashRouterFormOpen = false;
-          flashNpcapState = "";
-          flashNpcapError = "";
-          flashNpcapOpenUrl = "";
           flashHotspotInfo = null;
+          flashHotspotStarting = false;
+          flashHotspotError = "";
+          flashHotspotAutoTried = false;
+          flashHotspotStopped = false;
           flashLastError = "";
           flashLastJob = null;
           flashLastStand = null;

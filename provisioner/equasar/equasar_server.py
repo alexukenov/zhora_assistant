@@ -1696,6 +1696,9 @@ def _dns_forward(query):
 
 def _best_ips(client_ip=None):
     """Если клиент пришёл из другой подсети (хот-спот, второй Wi-Fi) — отвечаем IP из ЕГО сети."""
+    cip = str(client_ip or "").strip().split("%", 1)[0]
+    if cip.startswith("192.168.137.") and cip != "192.168.137.1":
+        return ["192.168.137.1"]
     ips = local_ips()
     if client_ip and not client_ip.startswith("127."):
         net = client_ip.rsplit(".", 1)[0] + "."
@@ -1711,7 +1714,7 @@ def _dns_dst_tag(dst_ip):
     if not dst_ip:
         return ""
     s = str(dst_ip).strip()
-    if s.startswith("l2:"):
+    if s.startswith(("l2:", "wd:")):
         return f" [{s}]"
     if sys.platform != "darwin":
         return ""
@@ -1896,10 +1899,25 @@ def run_dns(port=53):
                 while True:
                     time.sleep(60)
         else:
-            tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            tcp.bind((BIND_IP, port))
-            tcp.listen(16)
+            tcp = None
+            try:
+                tcp_cand = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                tcp_cand.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if os.name == "nt" and win_bind_ip and not _is_vpn_or_virtual_ip(win_bind_ip):
+                    try:
+                        tcp_cand.bind((win_bind_ip, port))
+                    except OSError:
+                        tcp_cand.bind((BIND_IP, port))
+                else:
+                    tcp_cand.bind((BIND_IP, port))
+                tcp_cand.listen(16)
+                tcp = tcp_cand
+            except OSError as e_tcp:
+                if os.name == "nt":
+                    print(f"[!] IPv4 TCP DNS :{port} недоступен (UDP :{port} активен): {e_tcp}", flush=True)
+                    while True:
+                        time.sleep(60)
+                raise
 
         while True:
             try:
@@ -2029,7 +2047,7 @@ class ReusableServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 request.settimeout(10)
                 request = self.ssl_context.wrap_socket(request, server_side=True)
             except (ssl.SSLError, OSError) as exc:
-                sni = getattr(request, "_zhora_sni", "") if sys.platform == "darwin" else ""
+                sni = getattr(request, "_zhora_sni", "")
                 sni_tag = f" (sni={sni})" if sni else ""
                 print(f"[TLS!] {client_address[0]}: {exc!r}{sni_tag}", flush=True)
                 try:
@@ -2347,9 +2365,13 @@ def main():
     dhcp_srv = None
     rdnss_srv = None
     l2_dns_srv = None
+    wd_dns_srv = None
     ula_dns_socks = []
     wire_diag_proc = None
     wire_diag_file = None
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
     dhcp_ip = (args.dhcp_target_ip or os.environ.get("EQUASAR_DHCP_TARGET_IP") or "").strip()
     dhcp_mac = (args.dhcp_target_mac or os.environ.get("EQUASAR_DHCP_TARGET_MAC") or "").strip()
     gateway_ip = (args.gateway_ip or os.environ.get("EQUASAR_GATEWAY_IP") or "").strip()
@@ -2408,24 +2430,43 @@ def main():
             rdnss_srv = None
 
         try:
-            import targeted_l2_dns as _TL2
+            if os.name != "nt" or os.environ.get("EQUASAR_WIN_L2_ARP") == "1":
+                import targeted_l2_dns as _TL2
 
-            l2_dns_srv = _TL2.TargetedL2DnsInterceptor(
-                target_ip=dhcp_ip,
-                local_ip=local_for_dhcp,
-                gateway_ip=gw_for_dhcp,
-                dns_handler=lambda q, cip, dip: _dns_handle(q, cip, dst_ip=f"l2:{dip}"),
-                target_mac=dhcp_mac,
-                log_fn=lambda msg: print(msg, flush=True),
-                on_ip_learned_fn=_on_l2_ip_learned,
-            )
+                l2_dns_srv = _TL2.TargetedL2DnsInterceptor(
+                    target_ip=dhcp_ip,
+                    local_ip=local_for_dhcp,
+                    gateway_ip=gw_for_dhcp,
+                    dns_handler=lambda q, cip, dip: _dns_handle(q, cip, dst_ip=f"l2:{dip}"),
+                    target_mac=dhcp_mac,
+                    log_fn=lambda msg: print(msg, flush=True),
+                    on_ip_learned_fn=_on_l2_ip_learned,
+                )
         except Exception as exc:
             print(f"[!] [l2-dns] init: {exc}", flush=True)
             l2_dns_srv = None
 
+    if os.name == "nt" and (args.dns or os.environ.get("BUILTIN_DNS") == "1"):
+        try:
+            import windivert_dns as _WD
+
+            wd_dns_srv = _WD.WinDivertHotspotDnsInterceptor(
+                dns_handler=lambda q, cip, dip: _dns_handle(q, cip, dst_ip=f"wd:{dip}"),
+                log_fn=lambda msg: print(msg, flush=True),
+                on_ip_learned_fn=_on_l2_ip_learned,
+            )
+        except Exception as exc:
+            print(f"[!] [windivert-dns] init: {exc}", flush=True)
+            wd_dns_srv = None
+
     def _stop_helpers():
         global ACTIVE_ULA_IPV6, _ACTIVE_DHCP_SRV, _ACTIVE_RDNSS_SRV
         nonlocal wire_diag_proc, wire_diag_file
+        if wd_dns_srv is not None:
+            try:
+                wd_dns_srv.stop()
+            except Exception:
+                pass
         if l2_dns_srv is not None:
             try:
                 l2_dns_srv.stop()
@@ -2467,7 +2508,7 @@ def main():
             except Exception:
                 pass
 
-    _start_stop_watcher(on_stop=_stop_helpers if (dhcp_srv or rdnss_srv or l2_dns_srv) else None)
+    _start_stop_watcher(on_stop=_stop_helpers if (dhcp_srv or rdnss_srv or l2_dns_srv or wd_dns_srv) else None)
     _hp = int(os.environ.get("HTTP_PORT", "80"))
     _sp = int(os.environ.get("HTTPS_PORT", "443"))
     t_http = threading.Thread(target=run_http, args=(_hp,), daemon=True)
@@ -2558,6 +2599,14 @@ def main():
         except Exception as exc:
             print(f"[!] Локальный IPv6 RDNSS: {exc}", flush=True)
             rdnss_srv = None
+
+    if wd_dns_srv is not None:
+        try:
+            if not wd_dns_srv.start():
+                wd_dns_srv = None
+        except Exception as exc:
+            print(f"[!] [windivert-dns]: {exc}", flush=True)
+            wd_dns_srv = None
 
     if l2_dns_srv is not None:
         try:

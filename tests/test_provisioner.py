@@ -4365,7 +4365,10 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
         ):
             self.assertTrue(ZPROV.is_windows_npcap_installed())
 
-        with mock.patch.object(ZPROV.sys, "platform", "darwin"):
+        with (
+            mock.patch.object(ZPROV.sys, "platform", "darwin"),
+            mock.patch.object(ZPROV.os, "name", "posix"),
+        ):
             self.assertFalse(ZPROV.is_windows_npcap_installed())
 
         # 2. fetch_latest_npcap_url parses npcap.com HTML and falls back on error
@@ -4421,22 +4424,26 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
         old_cache = ZPROV._WIN_CAPS_CACHE
         try:
             ZPROV._WIN_CAPS_CACHE = None
-            with mock.patch.object(ZPROV.sys, "platform", "darwin"):
+            with (
+                mock.patch.object(ZPROV.sys, "platform", "darwin"),
+                mock.patch.object(ZPROV.os, "name", "posix"),
+            ):
                 self.assertEqual(
                     ZPROV.detect_windows_network_capabilities(force_refresh=True),
-                    {"is_windows": False, "npcap_installed": False, "wifi_available": False, "hotspot_supported": False},
+                    {"is_windows": False, "windivert_bundled": False, "npcap_installed": False, "wifi_available": False, "hotspot_supported": False},
                 )
 
             fake_proc_no_wifi = mock.MagicMock(stdout="WIFI=0|HOTSPOT=0\n", returncode=0)
             with (
                 mock.patch.object(ZPROV.sys, "platform", "win32"),
                 mock.patch.object(ZPROV, "is_windows_npcap_installed", return_value=False),
+                mock.patch.object(ZPROV, "is_windows_windivert_available", return_value=True),
                 mock.patch.object(ZPROV.subprocess, "run", return_value=fake_proc_no_wifi),
             ):
                 caps_eth = ZPROV.detect_windows_network_capabilities(force_refresh=True)
             self.assertEqual(
                 caps_eth,
-                {"is_windows": True, "npcap_installed": False, "wifi_available": False, "hotspot_supported": False},
+                {"is_windows": True, "windivert_bundled": True, "npcap_installed": False, "wifi_available": False, "hotspot_supported": False},
             )
 
             # npcap_installed is never cached even while Wi-Fi/hotspot stays cached
@@ -4444,17 +4451,19 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
             with (
                 mock.patch.object(ZPROV.sys, "platform", "win32"),
                 mock.patch.object(ZPROV, "is_windows_npcap_installed", return_value=True),
+                mock.patch.object(ZPROV, "is_windows_windivert_available", return_value=True),
                 mock.patch.object(ZPROV.subprocess, "run", return_value=fake_proc_wifi) as m_run,
             ):
                 caps_cached = ZPROV.detect_windows_network_capabilities(force_refresh=False)
                 self.assertTrue(caps_cached["npcap_installed"])
+                self.assertTrue(caps_cached["windivert_bundled"])
                 self.assertFalse(caps_cached["wifi_available"])
                 m_run.assert_not_called()
 
                 caps_wifi = ZPROV.detect_windows_network_capabilities(force_refresh=True)
                 self.assertEqual(
                     caps_wifi,
-                    {"is_windows": True, "npcap_installed": True, "wifi_available": True, "hotspot_supported": True},
+                    {"is_windows": True, "windivert_bundled": True, "npcap_installed": True, "wifi_available": True, "hotspot_supported": True},
                 )
                 m_run.assert_called_once()
         finally:
@@ -4472,6 +4481,189 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
         self.assertFalse(mod._is_speaker_dns_client("192.168.137.1"))
         self.assertTrue(mod._should_spoof_dns(b"quasar.yandex.ru", "192.168.137.42"))
         self.assertFalse(mod._should_spoof_dns(b"quasar.yandex.ru", "192.168.137.1"))
+        self.assertEqual(mod._best_ips("192.168.137.42"), ["192.168.137.1"])
+        self.assertEqual(mod._dns_dst_tag("wd:77.88.8.8"), " [wd:77.88.8.8]")
+
+    def test_windivert_struct_layout_and_packet_helpers(self):
+        import ctypes
+        from provisioner.equasar import windivert_dns as wd
+
+        self.assertEqual(ctypes.sizeof(wd.WinDivertAddress), 80)
+        self.assertEqual(wd.WinDivertAddress.Data.offset, 16)
+
+        wd_dir = wd.find_windivert_dir()
+        self.assertIsNotNone(wd_dir)
+        self.assertTrue((wd_dir / "WinDivert.dll").is_file())
+        self.assertTrue((wd_dir / "WinDivert64.sys").is_file())
+        self.assertTrue((wd_dir / "LICENSE.txt").is_file())
+
+        dns_q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06quasar\x06yandex\x03net\x00\x00\x01\x00\x01"
+        pkt = wd.build_ipv4_udp_packet("192.168.137.42", "77.88.8.8", 54321, 53, dns_q, ip_id=7)
+        parsed = wd.parse_ipv4_udp_dns(pkt)
+        self.assertEqual(parsed, ("192.168.137.42", "77.88.8.8", 54321, 53, dns_q))
+
+        non_dns = wd.build_ipv4_udp_packet("192.168.137.42", "77.88.8.8", 54321, 123, b"ntp")
+        self.assertIsNone(wd.parse_ipv4_udp_dns(non_dns))
+
+    def test_windivert_interceptor_network_and_forward_layers(self):
+        import ctypes
+        import threading
+        import time
+        from unittest import mock
+        from provisioner.equasar import windivert_dns as wd
+
+        dns_q = b"\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06quasar\x06yandex\x03net\x00\x00\x01\x00\x01"
+        pkt_net = wd.build_ipv4_udp_packet("192.168.137.10", "192.168.137.1", 51000, 53, dns_q)
+        pkt_fwd = wd.build_ipv4_udp_packet("192.168.137.11", "77.88.8.8", 52000, 53, dns_q)
+
+        events = {"sent": [], "shutdown": [], "closed": [], "checksums": 0}
+        queues = {1001: [pkt_net], 1002: [pkt_fwd]}
+        done_event = threading.Event()
+        sent_lock = threading.Lock()
+
+        class FakeDll:
+            def WinDivertOpen(self, filt, layer, priority, flags):
+                return 1001 if layer == wd.WINDIVERT_LAYER_NETWORK else 1002
+
+            def WinDivertRecv(self, handle, buf, buf_len, recv_len_ptr, addr_ptr):
+                q = queues.get(handle)
+                if q:
+                    raw = q.pop(0)
+                    ctypes.memmove(buf, raw, len(raw))
+                    recv_len_ptr._obj.value = len(raw)
+                    addr_ptr._obj.Data.Network.IfIdx = 15
+                    addr_ptr._obj.Data.Network.SubIfIdx = 0
+                    return 1
+                time.sleep(0.05)
+                return 0
+
+            def WinDivertHelperCalcChecksums(self, buf, length, addr_ptr, flags):
+                events["checksums"] += 1
+                return 1
+
+            def WinDivertSend(self, handle, buf, length, send_len_ptr, addr_ptr):
+                raw = ctypes.string_at(buf, length)
+                send_len_ptr._obj.value = length
+                with sent_lock:
+                    events["sent"].append((handle, addr_ptr._obj.Layer, addr_ptr._obj.Outbound, addr_ptr._obj.Impostor, raw))
+                    if len(events["sent"]) >= 2:
+                        done_event.set()
+                return 1
+
+            def WinDivertShutdown(self, handle, how):
+                events["shutdown"].append((handle, how))
+                return 1
+
+            def WinDivertClose(self, handle):
+                events["closed"].append(handle)
+                return 1
+
+        learned = []
+        handled = []
+        logs = []
+
+        def fake_dns(q, cip, dip):
+            handled.append((cip, dip))
+            return b"\xab\xcd\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00reply"
+
+        interceptor = wd.WinDivertHotspotDnsInterceptor(
+            dns_handler=fake_dns,
+            log_fn=logs.append,
+            on_ip_learned_fn=learned.append,
+        )
+        with (
+            mock.patch.object(wd, "_is_windows", return_value=True),
+            mock.patch.object(wd, "load_windivert", return_value=FakeDll()),
+            mock.patch.object(wd, "_ensure_hotspot_firewall_rule", return_value=True) as m_fw_add,
+            mock.patch.object(wd, "_remove_hotspot_firewall_rule") as m_fw_del,
+        ):
+            self.assertTrue(interceptor.start())
+            self.assertTrue(done_event.wait(timeout=3.0))
+            interceptor.stop()
+
+        m_fw_add.assert_called_once()
+        m_fw_del.assert_called_once()
+        self.assertEqual(sorted(learned), ["192.168.137.10", "192.168.137.11"])
+        self.assertEqual(sorted(handled), [("192.168.137.10", "192.168.137.1"), ("192.168.137.11", "77.88.8.8")])
+        self.assertEqual(len(events["sent"]), 2)
+        sent_by_handle = {h: (layer, outbound, impostor, raw) for h, layer, outbound, impostor, raw in events["sent"]}
+        self.assertEqual(sent_by_handle[1001][:3], (0, 1, 0))
+        self.assertEqual(sent_by_handle[1002][:3], (1, 1, 1))
+        self.assertEqual(sorted(events["closed"]), [1001, 1002])
+        self.assertEqual(len(events["shutdown"]), 2)
+        self.assertGreaterEqual(events["checksums"], 2)
+        self.assertTrue(any("[windivert-dns] активен для" in ln for ln in logs))
+
+    def test_stand_status_windivert_and_hotspot_gateway_excluded(self):
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            log_dir = work / "log"
+            log_dir.mkdir(parents=True)
+            (log_dir / "stand.log").write_text(
+                "[windivert-dns] активен для хот-спота 192.168.137.0/24 (NETWORK + NETWORK_FORWARD)\n"
+                "[192.168.137.1] GET /check_updates\n"
+                "[192.168.137.42] GET /check_updates\n",
+                encoding="utf-8",
+            )
+            (log_dir / "dns.log").write_text("", encoding="utf-8")
+            (log_dir / "local.log").write_text("", encoding="utf-8")
+
+            ctrl = ZPROV.RootStandController()
+            ctrl._work_dir = work
+            ctrl._running = True
+            ctrl._stand_log_offset = 0
+            ctrl._dns_log_offset = 0
+            ctrl._local_log_offset = 0
+            ctrl._local_ip_override = "192.0.2.10"
+            with mock.patch.object(ZPROV, "detect_windows_network_capabilities", return_value={
+                "is_windows": True,
+                "windivert_bundled": True,
+                "npcap_installed": False,
+                "wifi_available": True,
+                "hotspot_supported": True,
+            }):
+                st = ctrl.status()
+            self.assertTrue(st["windivert_active"])
+            self.assertTrue(st["windivert_bundled"])
+            ips = ctrl._extract_client_ips()
+            self.assertIn("192.168.137.42", ips)
+            self.assertNotIn("192.168.137.1", ips)
+
+        fake_stop = mock.MagicMock(stdout="STOPPED\n", stderr="", returncode=0)
+        with (
+            mock.patch.object(ZPROV.os, "name", "nt"),
+            mock.patch.object(ZPROV.subprocess, "run", return_value=fake_stop) as m_run,
+        ):
+            res = ZPROV.stop_windows_hotspot()
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["stopped"])
+        m_run.assert_called_once()
+
+    def test_l2_dns_read_loop_exit_restores_arp(self):
+        from unittest import mock
+        from provisioner.equasar import targeted_l2_dns as tl2
+
+        logs = []
+        interceptor = tl2.TargetedL2DnsInterceptor(
+            target_ip="192.0.2.50",
+            local_ip="192.0.2.10",
+            gateway_ip="192.0.2.1",
+            dns_handler=lambda q, cip, dip: None,
+            target_mac="3c:0b:4f:00:00:01",
+            log_fn=logs.append,
+        )
+        interceptor._backend = "windows"
+        with (
+            mock.patch.object(interceptor, "_read_loop_windows", return_value=None),
+            mock.patch.object(interceptor, "_send_restore_arp") as m_restore,
+        ):
+            interceptor._read_loop()
+        self.assertTrue(interceptor._stop_event.is_set())
+        m_restore.assert_called_once()
+        self.assertTrue(any("exited unexpectedly" in ln for ln in logs))
 
 
 if __name__ == "__main__":

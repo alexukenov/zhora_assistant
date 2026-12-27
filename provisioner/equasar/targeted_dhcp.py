@@ -495,6 +495,26 @@ class TargetedDhcpServer:
             if ip_changed:
                 self.target_ip = seen_ip
             sid = pkt.get("server_id") or ""
+            is_hotspot_req = sid == "192.168.137.1" or (
+                bool(seen_ip) and seen_ip.startswith("192.168.137.")
+            )
+            if is_hotspot_req:
+                self._log(
+                    f"[dhcp] {ts} IN {tname} src={src_str} xid={pkt['xid']:#x} "
+                    f"req={pkt.get('requested_ip') or '-'} srv={pkt.get('server_id') or '-'} "
+                    f"ciaddr={pkt.get('ciaddr') or '-'}"
+                )
+                if ip_changed:
+                    self._log(f"[dhcp] {ts} target_ip updated -> {seen_ip}")
+                self._log(
+                    f"[dhcp] {ts} колонка в подсети хот-спота ({seen_ip or sid}) — перехват идёт через WinDivert"
+                )
+                if callable(self._on_activity):
+                    try:
+                        self._on_activity(tname)
+                    except Exception:
+                        pass
+                return
             if sid and sid != self.local_ip:
                 self._log(
                     f"[dhcp] {ts} IN {tname} src={src_str} xid={pkt['xid']:#x} "
@@ -577,6 +597,14 @@ class TargetedDhcpServer:
                 self.target_ip = seen_ip
                 self._log(f"[dhcp] {ts} target_ip updated -> {seen_ip}")
             sid = pkt.get("server_id") or ""
+            is_hotspot_req = sid == "192.168.137.1" or (
+                bool(seen_ip) and seen_ip.startswith("192.168.137.")
+            )
+            if is_hotspot_req:
+                self._log(
+                    f"[dhcp] {ts} колонка в подсети хот-спота ({seen_ip or sid}) — перехват идёт через WinDivert"
+                )
+                return
             if sid and sid != self.local_ip:
                 self._log(
                     f"[dhcp] {ts} роутер {sid} ответил быстрее — попробуй перезагрузить колонку ещё раз "

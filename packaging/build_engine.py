@@ -81,8 +81,57 @@ def ensure_standalone_binaries() -> None:
         print(f"Built {dest.name} ({dest.stat().st_size / (1024 * 1024):.1f} MB)", flush=True)
 
 
+def ensure_windivert_binaries() -> None:
+    """Download official signed WinDivert 2.2.2 (LGPLv3) x64 files into provisioner/equasar/windivert/ if missing."""
+    dest_dir = ROOT / "provisioner" / "equasar" / "windivert"
+    dll_path = dest_dir / "WinDivert.dll"
+    sys_path = dest_dir / "WinDivert64.sys"
+    lic_path = dest_dir / "LICENSE.txt"
+    if dll_path.is_file() and sys_path.is_file() and lic_path.is_file():
+        print("WinDivert binaries up to date.", flush=True)
+        return
+    if os.name != "nt":
+        print("Skipping WinDivert download on non-Windows host.", flush=True)
+        return
+
+    import urllib.request
+    import zipfile
+
+    url = "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip"
+    tmp_zip = ROOT / "packaging" / "_windivert_tmp.zip"
+    try:
+        print("Downloading WinDivert 2.2.2 (LGPLv3)...", flush=True)
+        urllib.request.urlretrieve(url, tmp_zip)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(tmp_zip, "r") as zf:
+            names = zf.namelist()
+            dll_member = next((n for n in names if n.endswith("/x64/WinDivert.dll")), "")
+            sys_member = next((n for n in names if n.endswith("/x64/WinDivert64.sys")), "")
+            lic_member = next((n for n in names if n.endswith("/LICENSE")), "")
+            if not dll_member or not sys_member:
+                raise RuntimeError("WinDivert archive missing x64/WinDivert.dll or x64/WinDivert64.sys")
+            dll_bytes = zf.read(dll_member)
+            sys_bytes = zf.read(sys_member)
+            if dll_bytes[:2] != b"MZ" or sys_bytes[:2] != b"MZ":
+                raise RuntimeError("WinDivert binaries failed MZ header check")
+            dll_path.write_bytes(dll_bytes)
+            sys_path.write_bytes(sys_bytes)
+            header = (
+                "WinDivert 2.2.2 (LGPLv3) - Unmodified binaries from official release\r\n"
+                "Source: https://github.com/basil00/WinDivert\r\n"
+                "Release: https://github.com/basil00/WinDivert/releases/tag/v2.2.2\r\n\r\n"
+            )
+            lic_body = zf.read(lic_member).decode("utf-8", errors="replace") if lic_member else ""
+            lic_path.write_text(header + lic_body, encoding="utf-8")
+        print(f"Bundled WinDivert 2.2.2 into {dest_dir}", flush=True)
+    finally:
+        if tmp_zip.exists():
+            tmp_zip.unlink(missing_ok=True)
+
+
 def main() -> int:
     ensure_standalone_binaries()
+    ensure_windivert_binaries()
     cmd = [
         sys.executable,
         "-m",

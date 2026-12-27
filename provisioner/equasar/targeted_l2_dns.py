@@ -824,12 +824,21 @@ class TargetedL2DnsInterceptor:
                 self._log(f"[!] [l2-dns] frame error: {exc}")
 
     def _read_loop(self) -> None:
-        if self._backend == "darwin":
-            self._read_loop_darwin()
-        elif self._backend == "linux":
-            self._read_loop_linux()
-        elif self._backend == "windows":
-            self._read_loop_windows()
+        try:
+            if self._backend == "darwin":
+                self._read_loop_darwin()
+            elif self._backend == "linux":
+                self._read_loop_linux()
+            elif self._backend == "windows":
+                self._read_loop_windows()
+        finally:
+            if not self._stop_event.is_set():
+                self._log(f"[!] [l2-dns] read loop exited unexpectedly ({self._backend}) — stopping ARP & restoring speaker")
+                self._stop_event.set()
+                try:
+                    self._send_restore_arp()
+                except Exception:
+                    pass
 
     def _arp_loop(self) -> None:
         next_send = time.monotonic() + self.arp_interval
