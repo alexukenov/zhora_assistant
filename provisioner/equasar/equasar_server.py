@@ -6,6 +6,7 @@ equasar_server.py — Кроссплатформенный локальный с
 Работает на портах 80 (HTTP) и 443 (HTTPS) с встроенными сертификатами eMudhra.
 """
 
+import errno
 import http.server
 import ssl
 import sys
@@ -14,6 +15,7 @@ import threading
 import socketserver
 import argparse
 import socket
+import struct
 import http.client
 import json
 import time
@@ -75,25 +77,92 @@ _bootstrap_cli_overrides(sys.argv[1:])
 UPSTREAM_HOST = "quasar.yandex.net"
 
 
+def _parse_dns_first_a(resp, mine=None):
+    """Return the first valid public IPv4 A record from a raw DNS UDP response."""
+    if not resp or len(resp) < 12:
+        return None
+    mine = mine or set()
+    try:
+        qdcount = int.from_bytes(resp[4:6], "big")
+        ancount = int.from_bytes(resp[6:8], "big")
+        pos = 12
+        n = len(resp)
+
+        def _skip_name(offset):
+            while offset < n:
+                length = resp[offset]
+                if length == 0:
+                    return offset + 1
+                if (length & 0xC0) == 0xC0:
+                    if offset + 1 >= n:
+                        return -1
+                    return offset + 2
+                if length & 0xC0:
+                    return -1
+                offset += 1 + length
+            return -1
+
+        for _ in range(qdcount):
+            pos = _skip_name(pos)
+            if pos < 0 or pos + 4 > n:
+                return None
+            pos += 4
+
+        for _ in range(ancount):
+            pos = _skip_name(pos)
+            if pos < 0 or pos + 10 > n:
+                return None
+            rtype = int.from_bytes(resp[pos:pos + 2], "big")
+            rclass = int.from_bytes(resp[pos + 2:pos + 4], "big")
+            rdlen = int.from_bytes(resp[pos + 8:pos + 10], "big")
+            pos += 10
+            if pos + rdlen > n:
+                return None
+            if rtype == 1 and rclass == 1 and rdlen == 4:
+                ip = socket.inet_ntoa(resp[pos:pos + 4])
+                if ip and ip not in mine and not _is_vpn_or_virtual_ip(ip):
+                    return ip
+            pos += rdlen
+    except Exception:
+        return None
+    return None
+
+
 def real_ip(host=UPSTREAM_HOST):
     """Настоящий IP: DoH -> системный DNS -> известный адрес (свой IP не отдаём)."""
     # LOCAL_IP может быть дополнительным адресом интерфейса: gethostbyname_ex его не видит
     mine = set(local_ips()) if "local_ips" in globals() else set()
     if "LOCAL_IP" in globals():
         mine.add(LOCAL_IP)
+    if sys.platform == "darwin":
+        fwd = globals().get("_dns_forward")
+        if callable(fwd) and host:
+            try:
+                labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in str(host).strip(".").split(".") if p)
+                if labels:
+                    query = b"\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + labels + b"\x00\x00\x01\x00\x01"
+                    resp = fwd(query)
+                    ip = _parse_dns_first_a(resp, mine=mine)
+                    if ip:
+                        return ip
+            except Exception:
+                pass
     try:
         u = "https://dns.google/resolve?name=%s&type=A" % host
         d = json.loads(urllib.request.urlopen(u, timeout=5).read())
         for a in d.get("Answer", []):
             ip = a.get("data")
             if a.get("type") == 1 and ip and ip not in mine:
+                if sys.platform == "darwin" and _is_vpn_or_virtual_ip(ip):
+                    continue
                 return ip
     except Exception:
         pass
     try:
         ip = socket.gethostbyname(host)
         if ip and ip not in mine:
-            return ip
+            if not (sys.platform == "darwin" and _is_vpn_or_virtual_ip(ip)):
+                return ip
     except Exception:
         pass
     return "213.180.193.230"
@@ -105,8 +174,28 @@ class PinnedHTTPS(http.client.HTTPSConnection):
         self._ip = ip
 
     def connect(self):
-        self.sock = socket.create_connection((self._ip, self.port or 443), self.timeout)
-        self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
+        port = self.port or 443
+        raw_sock = None
+        if sys.platform == "darwin" and self._ip and not _is_private_lan_ip(self._ip) and not self._ip.startswith("127."):
+            ifidx_fn = globals().get("_darwin_lan_ifindex")
+            ifidx = ifidx_fn() if callable(ifidx_fn) else 0
+            if ifidx > 0:
+                try:
+                    cand = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    cand.setsockopt(socket.IPPROTO_IP, _DARWIN_IP_BOUND_IF, struct.pack("I", ifidx))
+                    if self.timeout is not None:
+                        cand.settimeout(self.timeout)
+                    cand.connect((self._ip, port))
+                    raw_sock = cand
+                except OSError:
+                    try:
+                        cand.close()
+                    except OSError:
+                        pass
+                    raw_sock = None
+        if raw_sock is None:
+            raw_sock = socket.create_connection((self._ip, port), self.timeout)
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
 
 SYNC_INFO_PAYLOAD = b'{"status":"ok","config":{"account_config":{"spotter":"alisa"},"device_config":{"name":"quasar"},"system_config":{"adbd":{"remoteActivation":true,"network":true,"fullDurationMs":31536000000}},"adbd":{"remoteActivation":true,"network":true,"fullDurationMs":31536000000}},"subscription":{"mode":"transaction"}}'
 
@@ -127,6 +216,13 @@ def _is_vpn_or_virtual_ip(ip):
         try:
             second = int(ip.split(".")[1])
             if 64 <= second <= 127:
+                return True
+        except Exception:
+            pass
+    if sys.platform == "darwin":
+        try:
+            first = int(ip.split(".", 1)[0])
+            if first >= 240:
                 return True
         except Exception:
             pass
@@ -719,6 +815,16 @@ class EquasarHandler(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):
         # оказывается, алиска через этот эндпоинт не только проверяет связь, но и ставит часы
         if self.path.split("?")[0] == "/generate_204":
+            if "factory" in (self.headers.get("User-Agent") or "").lower():
+                global _LAST_FACTORY_204_TS
+                _LAST_FACTORY_204_TS = time.monotonic()
+                if sys.platform == "darwin":
+                    srv = _ACTIVE_RDNSS_SRV
+                    if srv is not None:
+                        try:
+                            srv.trigger_burst("factory-204", delays=(0.15, 0.5, 1.2, 2.5))
+                        except Exception:
+                            pass
             self.send_response(204)
             self.send_header("Content-Length", "0")
             self.send_header("X-Start-Time", str(time.time_ns() // 1000))
@@ -931,6 +1037,16 @@ class EquasarHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if clean_path == "/generate_204":
+            if "factory" in ua_l:
+                global _LAST_FACTORY_204_TS
+                _LAST_FACTORY_204_TS = time.monotonic()
+                if sys.platform == "darwin":
+                    srv = _ACTIVE_RDNSS_SRV
+                    if srv is not None:
+                        try:
+                            srv.trigger_burst("factory-204", delays=(0.15, 0.5, 1.2, 2.5))
+                        except Exception:
+                            pass
             log_local(f"GET /generate_204 от {self.client_address[0]} -> 204")
             self.send_response(204)
             self.send_header("X-Start-Time", str(time.time_ns() // 1000))
@@ -1273,6 +1389,8 @@ DNS_NAMES = {b"quasar.yandex.net", b"scbh.yandex.net"}
 SPEAKER_ONLY_DNS_NAMES = {b"quasar.yandex.ru"}
 TARGET_SPEAKER_IPS = set()
 _ACTIVE_DHCP_SRV = None
+_ACTIVE_RDNSS_SRV = None
+_LAST_FACTORY_204_TS = 0.0
 OTA_BLOCK_EXACT = {b"quasar.s3.yandex.net", b"storage.mds.yandex.net"}
 OTA_BLOCK_SUFFIXES = (b".cdn.yandex.net",)
 BLOCK_OTA_CDN = os.environ.get("EQUASAR_BLOCK_OTA_CDN") == "1"
@@ -1355,8 +1473,46 @@ def _interface_ipv4s():
     return found
 
 
+_DARWIN_LOCAL_IPS_CACHE = (0.0, [])
+_DARWIN_LOCAL_IPS_LOCK = threading.Lock()
+_DARWIN_IP_BOUND_IF = 25
+_DARWIN_LAN_IFINDEX = None
+
+
+def _darwin_lan_ifindex():
+    global _DARWIN_LAN_IFINDEX
+    if sys.platform != "darwin":
+        return 0
+    if _DARWIN_LAN_IFINDEX is not None:
+        return _DARWIN_LAN_IFINDEX
+    idx = 0
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import targeted_dhcp as _TD
+        lan_ip = os.environ.get("EQUASAR_LOCAL_IP", "").strip()
+        if not lan_ip or _is_vpn_or_virtual_ip(lan_ip):
+            ips = local_ips()
+            lan_ip = ips[0] if ips else ""
+        iface = _TD.find_lan_iface_for_ip(lan_ip) if lan_ip else ""
+        if iface:
+            idx = socket.if_nametoindex(iface)
+    except Exception:
+        idx = 0
+    _DARWIN_LAN_IFINDEX = idx
+    return idx
+
+
 def local_ips():
     """Все реальные LAN IPv4 этой машины (включая хот-споты, без VPN TUN 198.18/15 и виртуальных сетей)."""
+    global _DARWIN_LOCAL_IPS_CACHE
+    if sys.platform == "darwin":
+        now_m = time.monotonic()
+        with _DARWIN_LOCAL_IPS_LOCK:
+            ts, cached = _DARWIN_LOCAL_IPS_CACHE
+            if cached and (now_m - ts) < 10.0:
+                return list(cached)
     env_ip = os.environ.get("EQUASAR_LOCAL_IP", "").strip()
     raw = []
     try:
@@ -1390,9 +1546,18 @@ def local_ips():
             ordered = [env_ip] + [ip for ip in ordered if ip != env_ip]
 
     if ordered:
-        return ordered
-    return [LOCAL_IP] if (LOCAL_IP and not _is_vpn_or_virtual_ip(LOCAL_IP)) else ([env_ip] if env_ip else [LOCAL_IP])
+        result = ordered
+    else:
+        result = [LOCAL_IP] if (LOCAL_IP and not _is_vpn_or_virtual_ip(LOCAL_IP)) else ([env_ip] if env_ip else [LOCAL_IP])
+    if sys.platform == "darwin":
+        with _DARWIN_LOCAL_IPS_LOCK:
+            _DARWIN_LOCAL_IPS_CACHE = (time.monotonic(), list(result))
+    return result
 DNS_UPSTREAMS = [("77.88.8.8", 53), ("8.8.8.8", 53), ("1.1.1.1", 53)]
+DARWIN_DNS_UPSTREAMS = [("1.1.1.1", 53), ("8.8.8.8", 53), ("77.88.8.8", 53)]
+_DARWIN_DNS_CACHE = {}
+_DARWIN_DNS_CACHE_LOCK = threading.Lock()
+_DARWIN_DNS_CACHE_TTL = 30.0
 ACTIVE_ULA_IPV6 = ""
 _DNS_FWD_POOL = None
 _DNS_FWD_LOCK = threading.Lock()
@@ -1459,6 +1624,58 @@ def _dns_nxdomain(query):
 
 
 def _dns_forward(query):
+    if sys.platform == "darwin":
+        qname, qtype = _dns_qname(query)
+        cache_key = (qname, qtype) if qname is not None else None
+        if cache_key is not None and len(query) >= 2:
+            now = time.monotonic()
+            with _DARWIN_DNS_CACHE_LOCK:
+                entry = _DARWIN_DNS_CACHE.get(cache_key)
+                if entry is not None:
+                    ts, cached = entry
+                    if (now - ts) < _DARWIN_DNS_CACHE_TTL and len(cached) >= 12:
+                        return query[:2] + cached[2:]
+                    _DARWIN_DNS_CACHE.pop(cache_key, None)
+        ifidx = _darwin_lan_ifindex()
+        attempts = []
+        if ifidx > 0:
+            attempts.append(("1.1.1.1", 53, 0.5, ifidx))
+            attempts.append(("77.88.8.8", 53, 0.5, ifidx))
+        for idx, (host, port) in enumerate(DARWIN_DNS_UPSTREAMS):
+            attempts.append((host, port, 0.6 if idx < 2 else 1.2, 0))
+        t0 = time.monotonic()
+        for host, port, timeout_s, bound_if in attempts:
+            s = None
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                if bound_if > 0:
+                    s.setsockopt(socket.IPPROTO_IP, _DARWIN_IP_BOUND_IF, struct.pack("I", bound_if))
+                s.settimeout(timeout_s)
+                s.sendto(query, (host, port))
+                data, _ = s.recvfrom(4096)
+                if data and len(data) >= 12:
+                    if cache_key is not None:
+                        now = time.monotonic()
+                        with _DARWIN_DNS_CACHE_LOCK:
+                            if len(_DARWIN_DNS_CACHE) > 256:
+                                oldest_key = min(_DARWIN_DNS_CACHE, key=lambda k: _DARWIN_DNS_CACHE[k][0])
+                                _DARWIN_DNS_CACHE.pop(oldest_key, None)
+                            _DARWIN_DNS_CACHE[cache_key] = (now, data)
+                    elapsed_ms = (time.monotonic() - t0) * 1000.0
+                    if elapsed_ms > 300.0:
+                        via = f"{host}(direct)" if bound_if > 0 else host
+                        print(f"[dns-fwd] slow {elapsed_ms:.0f}ms {_dns_name(qname)} via {via}", flush=True)
+                    return data
+            except Exception:
+                pass
+            finally:
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+        print(f"[dns-fwd] failed {_dns_name(qname)}", flush=True)
+        return None
     for host, port in DNS_UPSTREAMS:
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1488,24 +1705,39 @@ def _best_ips(client_ip=None):
     return ips[:1]
 
 
-def _dns_handle(query, client_ip=None):
+def _dns_dst_tag(dst_ip):
+    if not dst_ip:
+        return ""
+    s = str(dst_ip).strip()
+    if s.startswith("l2:"):
+        return f" [{s}]"
+    if sys.platform != "darwin":
+        return ""
+    if s.startswith("fd42:7a68:6f72:6100:"):
+        short = s[len("fd42:7a68:6f72:6100"):]
+        return f" [@{short}]"
+    return f" [@{s}]"
+
+
+def _dns_handle(query, client_ip=None, dst_ip=None):
     qname, qtype = _dns_qname(query)
+    dst_tag = _dns_dst_tag(dst_ip)
     if _should_spoof_dns(qname, client_ip):
         if qtype == 28 and ACTIVE_ULA_IPV6 and client_ip and ":" in str(client_ip):
-            log_dns(f"{client_ip} AAAA {_dns_name(qname)} -> {ACTIVE_ULA_IPV6}")
+            log_dns(f"{client_ip} AAAA {_dns_name(qname)} -> {ACTIVE_ULA_IPV6}{dst_tag}")
             return _dns_reply(query, an_ipv6=[ACTIVE_ULA_IPV6])
         # A спрашивают -> отдаём свой IP (или несколько); остальное -> NODATA
         ips = _best_ips(client_ip) if qtype == 1 else []
         log_dns(f"{client_ip or '-'} {'A' if qtype == 1 else 'TYPE' + str(qtype)} "
-                f"{_dns_name(qname)} -> {','.join(ips) if ips else 'NODATA'}")
+                f"{_dns_name(qname)} -> {','.join(ips) if ips else 'NODATA'}{dst_tag}")
         return _dns_reply(query, ips) if ips else _dns_reply(query)
     if _should_block_ota_domain(qname):
-        log_dns(f"{client_ip or '-'} BLOCK-OTA {_dns_name(qname)} (type {qtype}) -> NXDOMAIN")
+        log_dns(f"{client_ip or '-'} BLOCK-OTA {_dns_name(qname)} (type {qtype}) -> NXDOMAIN{dst_tag}")
         return _dns_nxdomain(query)
     if qtype == 28 and ACTIVE_ULA_IPV6:
-        log_dns(f"{client_ip or '-'} AAAA-NODATA {_dns_name(qname)} -> NODATA")
+        log_dns(f"{client_ip or '-'} AAAA-NODATA {_dns_name(qname)} -> NODATA{dst_tag}")
         return _dns_reply(query)
-    log_dns(f"{client_ip or '-'} FORWARD {_dns_name(qname)} (type {qtype})")
+    log_dns(f"{client_ip or '-'} FORWARD {_dns_name(qname)} (type {qtype}){dst_tag}")
     return _dns_forward(query) or _dns_reply(query)
 
 
@@ -1520,32 +1752,48 @@ def _get_dns_fwd_pool():
     return _DNS_FWD_POOL
 
 
-def _send_forwarded(sock, data, addr):
+def _send_forwarded(sock, data, addr, dst_ip=None):
     try:
-        sock.sendto(_dns_handle(data, addr[0]), addr)
+        sock.sendto(_dns_handle(data, addr[0], dst_ip=dst_ip), addr)
     except OSError:
         pass
     except Exception as e:
         print(f"[!] DNS FWD: {e!r}", flush=True)
 
 
-def _dns_dispatch_udp(sock, data, addr):
+def _dns_dispatch_udp(sock, data, addr, dst_ip=None):
     qname, qtype = _dns_qname(data)
     if _should_spoof_dns(qname, addr[0]) or _should_block_ota_domain(qname) or (qtype == 28 and ACTIVE_ULA_IPV6):
-        sock.sendto(_dns_handle(data, addr[0]), addr)
+        sock.sendto(_dns_handle(data, addr[0], dst_ip=dst_ip), addr)
         return
-    _get_dns_fwd_pool().submit(_send_forwarded, sock, data, addr)
+    _get_dns_fwd_pool().submit(_send_forwarded, sock, data, addr, dst_ip)
 
 
 def run_dns(port=53):
     try:
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if sys.platform == "darwin" and hasattr(socket, "SO_REUSEPORT"):
+            try:
+                udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
         win_bind_ip = os.environ.get("EQUASAR_LOCAL_IP", "").strip() if os.name == "nt" else ""
+        mac_bind_ip = (os.environ.get("EQUASAR_LOCAL_IP", "").strip() or globals().get("LOCAL_IP", "")) if sys.platform == "darwin" else ""
         if win_bind_ip and not _is_vpn_or_virtual_ip(win_bind_ip):
             try:
                 udp.bind((win_bind_ip, port))
             except OSError:
+                udp.bind((BIND_IP, port))
+        elif sys.platform == "darwin":
+            bound_specific = False
+            if mac_bind_ip and not _is_vpn_or_virtual_ip(mac_bind_ip):
+                try:
+                    udp.bind((mac_bind_ip, port))
+                    bound_specific = True
+                except OSError:
+                    bound_specific = False
+            if not bound_specific:
                 udp.bind((BIND_IP, port))
         else:
             udp.bind((BIND_IP, port))
@@ -1553,11 +1801,12 @@ def run_dns(port=53):
         print(f"[*] DNS сервер слушает UDP {port} (quasar.* -> {_ips})", flush=True)
 
         def udp_loop():
+            dst_tag = (mac_bind_ip or "v4") if sys.platform == "darwin" else None
             while True:
                 try:
                     data, addr = udp.recvfrom(4096)
                     if data:
-                        _dns_dispatch_udp(udp, data, addr)
+                        _dns_dispatch_udp(udp, data, addr, dst_ip=dst_tag)
                 except ConnectionResetError as e:
                     if os.name == "nt":
                         continue
@@ -1580,11 +1829,12 @@ def run_dns(port=53):
             udp6.bind(("::", port))
 
             def udp6_loop():
+                dst_tag = "::" if sys.platform == "darwin" else None
                 while True:
                     try:
                         data, addr = udp6.recvfrom(4096)
                         if data:
-                            _dns_dispatch_udp(udp6, data, addr)
+                            _dns_dispatch_udp(udp6, data, addr, dst_ip=dst_tag)
                     except ConnectionResetError as e:
                         if os.name == "nt":
                             continue
@@ -1596,6 +1846,11 @@ def run_dns(port=53):
 
             tcp6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
             tcp6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if sys.platform == "darwin" and hasattr(socket, "SO_REUSEPORT"):
+                try:
+                    tcp6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except OSError:
+                    pass
             tcp6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             tcp6.bind(("::", port))
             tcp6.listen(16)
@@ -1613,10 +1868,36 @@ def run_dns(port=53):
         except OSError as e6:
             print(f"[!] IPv6 DNS :{port} недоступен: {e6}", flush=True)
 
-        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        tcp.bind((BIND_IP, port))
-        tcp.listen(16)
+        if sys.platform == "darwin":
+            tcp = None
+            try:
+                tcp_cand = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                tcp_cand.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if hasattr(socket, "SO_REUSEPORT"):
+                    try:
+                        tcp_cand.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                    except OSError:
+                        pass
+                bound_specific = False
+                if mac_bind_ip and not _is_vpn_or_virtual_ip(mac_bind_ip):
+                    try:
+                        tcp_cand.bind((mac_bind_ip, port))
+                        bound_specific = True
+                    except OSError:
+                        bound_specific = False
+                if not bound_specific:
+                    tcp_cand.bind((BIND_IP, port))
+                tcp_cand.listen(16)
+                tcp = tcp_cand
+            except OSError as e_tcp:
+                print(f"[!] IPv4 TCP DNS :{port} недоступен (UDP :{port} активен): {e_tcp}", flush=True)
+                while True:
+                    time.sleep(60)
+        else:
+            tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            tcp.bind((BIND_IP, port))
+            tcp.listen(16)
 
         while True:
             try:
@@ -1638,16 +1919,40 @@ def start_ula_dns_listeners(port, ula_ips):
         while True:
             try:
                 data, addr = sock.recvfrom(4096)
-                if data:
-                    _dns_dispatch_udp(sock, data, addr)
             except ConnectionResetError:
                 if os.name == "nt":
                     continue
                 break
-            except OSError:
+            except OSError as exc:
+                if sys.platform == "darwin":
+                    if exc.errno == errno.EBADF or not ACTIVE_ULA_IPV6:
+                        break
+                    print(f"[!] DNS6 ULA recv ({ip6}): {exc}", flush=True)
+                    continue
                 break
             except Exception as e:
                 print(f"[!] DNS6 ULA ({ip6}): {e!r}", flush=True)
+                continue
+            if data:
+                if sys.platform == "darwin":
+                    try:
+                        _dns_dispatch_udp(sock, data, addr, dst_ip=ip6)
+                    except OSError as exc:
+                        print(f"[!] DNS6 ULA send ({ip6} -> {addr[0]}): {exc}", flush=True)
+                        continue
+                    except Exception as e:
+                        print(f"[!] DNS6 ULA ({ip6}): {e!r}", flush=True)
+                else:
+                    try:
+                        _dns_dispatch_udp(sock, data, addr)
+                    except ConnectionResetError:
+                        if os.name == "nt":
+                            continue
+                        break
+                    except OSError:
+                        break
+                    except Exception as e:
+                        print(f"[!] DNS6 ULA ({ip6}): {e!r}", flush=True)
 
     for ip6 in ula_ips:
         s = None
@@ -1722,7 +2027,9 @@ class ReusableServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 request.settimeout(10)
                 request = self.ssl_context.wrap_socket(request, server_side=True)
             except (ssl.SSLError, OSError) as exc:
-                print(f"[TLS!] {client_address[0]}: {exc!r}", flush=True)
+                sni = getattr(request, "_zhora_sni", "") if sys.platform == "darwin" else ""
+                sni_tag = f" (sni={sni})" if sni else ""
+                print(f"[TLS!] {client_address[0]}: {exc!r}{sni_tag}", flush=True)
                 try:
                     request.close()
                 except OSError:
@@ -1764,6 +2071,25 @@ def run_https(cert_file, key_file, port=443):
         except (AttributeError, ValueError, ssl.SSLError):
             pass
         ctx.load_cert_chain(certfile=cert_file, keyfile=key_file)
+        def _factory_sni_cb(ssl_sock, server_name, _ctx):
+            try:
+                ssl_sock._zhora_sni = str(server_name or "")
+                ts_204 = _LAST_FACTORY_204_TS
+                if ts_204 > 0.0:
+                    elapsed = time.monotonic() - ts_204
+                    if 0.0 <= elapsed < 1.8:
+                        wait = min(1.8, 1.8 - elapsed)
+                        print(
+                            f"[TLS] factory clock-sync wait {wait:.2f}s "
+                            f"(sni={server_name or '-'})",
+                            flush=True,
+                        )
+                        time.sleep(wait)
+            except Exception:
+                pass
+            return None
+
+        ctx.sni_callback = _factory_sni_cb
         try:
             httpd6 = ReusableServer6(("::", port), EquasarHandler)
             httpd6.ssl_context = ctx
@@ -2018,12 +2344,30 @@ def main():
     # порты можно переопределить (удобно для проверки, когда 80/443 заняты)
     dhcp_srv = None
     rdnss_srv = None
+    l2_dns_srv = None
     ula_dns_socks = []
+    wire_diag_proc = None
+    wire_diag_file = None
     dhcp_ip = (args.dhcp_target_ip or os.environ.get("EQUASAR_DHCP_TARGET_IP") or "").strip()
     dhcp_mac = (args.dhcp_target_mac or os.environ.get("EQUASAR_DHCP_TARGET_MAC") or "").strip()
     gateway_ip = (args.gateway_ip or os.environ.get("EQUASAR_GATEWAY_IP") or "").strip()
     local_for_dhcp = (local_ips() or [LOCAL_IP])[0]
+    gw_for_dhcp = gateway_ip or (local_for_dhcp.rsplit(".", 1)[0] + ".1")
     global _ACTIVE_DHCP_SRV
+
+    def _on_mac_learned(mac_b):
+        if rdnss_srv is not None:
+            rdnss_srv.set_target_mac(mac_b)
+        if l2_dns_srv is not None:
+            l2_dns_srv.set_target_mac(mac_b)
+
+    def _on_l2_ip_learned(ip_str):
+        norm = str(ip_str or "").strip().lower()
+        if norm:
+            TARGET_SPEAKER_IPS.add(norm)
+            if dhcp_srv is not None and dhcp_srv.target_ip != ip_str:
+                dhcp_srv.target_ip = ip_str
+
     if dhcp_ip:
         TARGET_SPEAKER_IPS.add(dhcp_ip.lower())
         here = os.path.dirname(os.path.abspath(__file__))
@@ -2035,12 +2379,12 @@ def main():
             dhcp_srv = _TD.TargetedDhcpServer(
                 target_ip=dhcp_ip,
                 local_ip=local_for_dhcp,
-                gateway_ip=gateway_ip or (local_for_dhcp.rsplit(".", 1)[0] + ".1"),
+                gateway_ip=gw_for_dhcp,
                 target_mac=dhcp_mac,
                 lease_seconds=300,
                 log_fn=lambda msg: print(msg, flush=True),
                 on_activity_fn=lambda ev: rdnss_srv.trigger_burst(f"dhcp-{ev.lower()}") if rdnss_srv is not None else None,
-                on_mac_learned_fn=lambda mac_b: rdnss_srv.set_target_mac(mac_b) if rdnss_srv is not None else None,
+                on_mac_learned_fn=_on_mac_learned,
             )
             _ACTIVE_DHCP_SRV = dhcp_srv
         except Exception as exc:
@@ -2061,10 +2405,49 @@ def main():
             print(f"[!] Локальный IPv6 RDNSS: {exc}", flush=True)
             rdnss_srv = None
 
+        try:
+            import targeted_l2_dns as _TL2
+
+            l2_dns_srv = _TL2.TargetedL2DnsInterceptor(
+                target_ip=dhcp_ip,
+                local_ip=local_for_dhcp,
+                gateway_ip=gw_for_dhcp,
+                dns_handler=lambda q, cip, dip: _dns_handle(q, cip, dst_ip=f"l2:{dip}"),
+                target_mac=dhcp_mac,
+                log_fn=lambda msg: print(msg, flush=True),
+                on_ip_learned_fn=_on_l2_ip_learned,
+            )
+        except Exception as exc:
+            print(f"[!] [l2-dns] init: {exc}", flush=True)
+            l2_dns_srv = None
+
     def _stop_helpers():
-        global ACTIVE_ULA_IPV6, _ACTIVE_DHCP_SRV
+        global ACTIVE_ULA_IPV6, _ACTIVE_DHCP_SRV, _ACTIVE_RDNSS_SRV
+        nonlocal wire_diag_proc, wire_diag_file
+        if l2_dns_srv is not None:
+            try:
+                l2_dns_srv.stop()
+            except Exception:
+                pass
         ACTIVE_ULA_IPV6 = ""
         _ACTIVE_DHCP_SRV = None
+        _ACTIVE_RDNSS_SRV = None
+        if wire_diag_proc is not None:
+            try:
+                wire_diag_proc.terminate()
+                wire_diag_proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    wire_diag_proc.kill()
+                except Exception:
+                    pass
+            wire_diag_proc = None
+        if wire_diag_file is not None:
+            try:
+                wire_diag_file.close()
+            except Exception:
+                pass
+            wire_diag_file = None
         for s in list(ula_dns_socks):
             try:
                 s.close()
@@ -2082,7 +2465,7 @@ def main():
             except Exception:
                 pass
 
-    _start_stop_watcher(on_stop=_stop_helpers if (dhcp_srv or rdnss_srv) else None)
+    _start_stop_watcher(on_stop=_stop_helpers if (dhcp_srv or rdnss_srv or l2_dns_srv) else None)
     _hp = int(os.environ.get("HTTP_PORT", "80"))
     _sp = int(os.environ.get("HTTPS_PORT", "443"))
     t_http = threading.Thread(target=run_http, args=(_hp,), daemon=True)
@@ -2107,11 +2490,60 @@ def main():
             dhcp_srv = None
 
     if rdnss_srv is not None:
-        global ACTIVE_ULA_IPV6
+        global ACTIVE_ULA_IPV6, _ACTIVE_RDNSS_SRV
         try:
             if dhcp_srv is not None and dhcp_srv.target_mac and rdnss_srv.target_mac is None:
                 rdnss_srv.target_mac = dhcp_srv.target_mac
             if rdnss_srv.start():
+                _ACTIVE_RDNSS_SRV = rdnss_srv
+                if (
+                    os.environ.get("EQUASAR_WIRE_DIAG") == "1"
+                    and sys.platform == "darwin"
+                    and os.path.isfile("/usr/sbin/tcpdump")
+                ):
+                    try:
+                        import subprocess as _sp
+                        iface = getattr(rdnss_srv, "_iface", "")
+                        mac_b = getattr(rdnss_srv, "target_mac", None)
+                        if iface and mac_b and len(mac_b) == 6:
+                            mac_str = ":".join(f"{b:02x}" for b in mac_b)
+                            bpf = (
+                                f"(ether host {mac_str} and "
+                                "(icmp6 or udp port 53 or tcp port 80 or tcp port 443)) "
+                                "or udp port 67 or udp port 68"
+                            )
+                            os.makedirs(LOG_DIR, exist_ok=True)
+                            wire_diag_file = open(
+                                os.path.join(LOG_DIR, "wire_diag.log"),
+                                "w",
+                                encoding="utf-8",
+                                buffering=1,
+                            )
+                            wire_diag_proc = _sp.Popen(
+                                [
+                                    "/usr/sbin/tcpdump",
+                                    "-l", "-n", "-e", "-tt",
+                                    "-i", iface,
+                                    "-c", "2000",
+                                    bpf,
+                                ],
+                                stdin=_sp.DEVNULL,
+                                stdout=wire_diag_file,
+                                stderr=_sp.STDOUT,
+                            )
+                            print(
+                                f"[rdnss] macOS wire_diag capture started -> log/wire_diag.log "
+                                f"(iface={iface}, mac={mac_str})",
+                                flush=True,
+                            )
+                    except Exception as exc:
+                        print(f"[!] macOS wire_diag capture failed: {exc}", flush=True)
+                        if wire_diag_file is not None:
+                            try:
+                                wire_diag_file.close()
+                            except Exception:
+                                pass
+                            wire_diag_file = None
                 if getattr(rdnss_srv, "_ula_added", False):
                     ACTIVE_ULA_IPV6 = getattr(rdnss_srv, "_local_ipv6", "")
                     if t_dns is not None:
@@ -2124,6 +2556,18 @@ def main():
         except Exception as exc:
             print(f"[!] Локальный IPv6 RDNSS: {exc}", flush=True)
             rdnss_srv = None
+
+    if l2_dns_srv is not None:
+        try:
+            if dhcp_srv is not None and dhcp_srv.target_mac and l2_dns_srv.target_mac is None:
+                l2_dns_srv.target_mac = dhcp_srv.target_mac
+            elif rdnss_srv is not None and rdnss_srv.target_mac and l2_dns_srv.target_mac is None:
+                l2_dns_srv.target_mac = rdnss_srv.target_mac
+            if not l2_dns_srv.start():
+                l2_dns_srv = None
+        except Exception as exc:
+            print(f"[!] [l2-dns]: {exc}", flush=True)
+            l2_dns_srv = None
 
     try:
         t_http.join()

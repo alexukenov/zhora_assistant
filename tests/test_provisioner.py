@@ -1626,6 +1626,435 @@ class TestAdbAndProvisioner(unittest.TestCase):
             cands = ctrl._extract_client_ips()
             self.assertEqual(cands[0], "192.168.0.115")
 
+    def test_macos_stand_server_ready_with_tcp53_conflict(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = ZPROV.RootStandController()
+            ctrl._work_dir = Path(tmp)
+            ctrl._local_ip_override = "192.168.0.160"
+            log_dir = ctrl._work_dir / "log"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            stand_log = log_dir / "stand.log"
+
+            stand_log.write_text(
+                "[*] DNS сервер слушает UDP 53 (quasar.* -> 192.168.0.160)\n"
+                "[!] IPv6 DNS :53 недоступен: [Errno 48] Address already in use\n"
+                "[!] Ошибка запуска DNS на порту 53: [Errno 48] Address already in use\n"
+                "[*] DNS6 ULA-сокеты слушают :53 на 80 адресах\n",
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(ZPROV.sys, "platform", "darwin"),
+                mock.patch.object(ZPROV.os, "name", "posix"),
+            ):
+                st = ctrl.status_unlocked()
+            self.assertTrue(st["server_ready"])
+            self.assertEqual(st["port_warnings"], [])
+
+            stand_log.write_text(
+                stand_log.read_text(encoding="utf-8")
+                + "[!] Ошибка запуска HTTPS на порту 443: [Errno 48] Address already in use\n",
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(ZPROV.sys, "platform", "darwin"),
+                mock.patch.object(ZPROV.os, "name", "posix"),
+            ):
+                st2 = ctrl.status_unlocked()
+            self.assertFalse(st2["server_ready"])
+            self.assertTrue(any("443" in w for w in st2["port_warnings"]))
+
+    def test_macos_dns_forward_fast_upstream_and_cache(self):
+        import importlib.util
+        import struct
+        from unittest import mock
+
+        eq_path = Path(__file__).resolve().parent.parent / "provisioner" / "equasar" / "equasar_server.py"
+        spec = importlib.util.spec_from_file_location("test_eq_darwin_fwd", str(eq_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def _query(txid: bytes, name: str, qtype: int = 1) -> bytes:
+            labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in name.split(".")) + b"\x00"
+            return txid + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + labels + struct.pack("!HH", qtype, 1)
+
+        sent_to: list[tuple[str, int]] = []
+        sockopts: list[tuple] = []
+
+        class FakeSock:
+            def __init__(self, *_a, **_kw):
+                self._last_tx = b"\x00\x00"
+
+            def setsockopt(self, *args):
+                sockopts.append(args)
+
+            def settimeout(self, _t):
+                pass
+
+            def sendto(self, data, addr):
+                sent_to.append(addr)
+                self._last_tx = data[:2]
+
+            def recvfrom(self, _n):
+                return self._last_tx + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00ok", ("1.1.1.1", 53)
+
+            def close(self):
+                pass
+
+        old_platform = mod.sys.platform
+        try:
+            mod.sys.platform = "darwin"
+            mod._DARWIN_DNS_CACHE.clear()
+            with (
+                mock.patch.object(mod, "_darwin_lan_ifindex", return_value=15),
+                mock.patch.object(mod.socket, "socket", FakeSock),
+            ):
+                r1 = mod._dns_forward(_query(b"\x11\x22", "3.ru.pool.ntp.org", 1))
+                self.assertIsNotNone(r1)
+                self.assertEqual(r1[:2], b"\x11\x22")
+                self.assertEqual(sent_to, [("1.1.1.1", 53)])
+                self.assertIn((mod.socket.IPPROTO_IP, 25, struct.pack("I", 15)), sockopts)
+
+                # Cached hit returns immediately with new txid and no extra socket call
+                r2 = mod._dns_forward(_query(b"\xaa\xbb", "3.ru.pool.ntp.org", 1))
+                self.assertIsNotNone(r2)
+                self.assertEqual(r2[:2], b"\xaa\xbb")
+                self.assertEqual(r2[2:], r1[2:])
+                self.assertEqual(sent_to, [("1.1.1.1", 53)])
+
+            # If IP_BOUND_IF fails, fall back cleanly to unbound socket
+            mod._DARWIN_DNS_CACHE.clear()
+            fb_sent: list[tuple[tuple[str, int], bool]] = []
+
+            class FallbackSock:
+                def __init__(self, *_a, **_kw):
+                    self._last_tx = b"\x00\x00"
+                    self._bound = False
+
+                def setsockopt(self, *args):
+                    if args[1] == 25:
+                        self._bound = True
+                        raise OSError(22, "Invalid argument")
+
+                def settimeout(self, _t):
+                    pass
+
+                def sendto(self, data, addr):
+                    fb_sent.append((addr, self._bound))
+                    self._last_tx = data[:2]
+
+                def recvfrom(self, _n):
+                    return self._last_tx + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00ok", ("1.1.1.1", 53)
+
+                def close(self):
+                    pass
+
+            with (
+                mock.patch.object(mod, "_darwin_lan_ifindex", return_value=15),
+                mock.patch.object(mod.socket, "socket", FallbackSock),
+            ):
+                r3 = mod._dns_forward(_query(b"\x33\x44", "4.ru.pool.ntp.org", 1))
+                self.assertIsNotNone(r3)
+                self.assertEqual(r3[:2], b"\x33\x44")
+                self.assertTrue(any(addr == ("1.1.1.1", 53) and not is_b for addr, is_b in fb_sent))
+        finally:
+            mod._DARWIN_DNS_CACHE.clear()
+            mod.sys.platform = old_platform
+
+    def test_macos_add_ula_aliases_uses_prefix128_for_secondary(self):
+        from unittest import mock
+        from provisioner.equasar import targeted_rdnss as TR
+
+        cmds: list[list[str]] = []
+
+        def fake_run(cmd, timeout=3.0):
+            cmds.append(cmd)
+            if cmd[0] == "ifconfig" and len(cmd) == 2:
+                return 0, (
+                    "en1: flags=8863<UP>\n"
+                    "\tinet6 fd42:7a68:6f72:6100::1 prefixlen 64\n"
+                    "\tinet6 fd42:7a68:6f72:6100::2 prefixlen 128\n"
+                    "\tinet6 fd42:7a68:6f72:6100::3 prefixlen 128\n"
+                )
+            return 0, ""
+
+        with (
+            mock.patch.object(TR.sys, "platform", "darwin"),
+            mock.patch.object(TR.os, "name", "posix"),
+            mock.patch.object(TR, "_run_cmd", side_effect=fake_run),
+        ):
+            added = TR.add_ula_aliases(
+                "en1",
+                ("fd42:7a68:6f72:6100::1", "fd42:7a68:6f72:6100::2", "fd42:7a68:6f72:6100::3"),
+                prefix_len=64,
+            )
+        self.assertEqual(
+            added,
+            ["fd42:7a68:6f72:6100::1", "fd42:7a68:6f72:6100::2", "fd42:7a68:6f72:6100::3"],
+        )
+        alias_cmds = [c for c in cmds if "alias" in c]
+        self.assertEqual(alias_cmds[0][alias_cmds[0].index("prefixlen") + 1], "64")
+        self.assertEqual(alias_cmds[1][alias_cmds[1].index("prefixlen") + 1], "128")
+        self.assertEqual(alias_cmds[2][alias_cmds[2].index("prefixlen") + 1], "128")
+
+    def test_macos_dhcp_sends_offer_before_on_activity(self):
+        import struct
+        from unittest import mock
+        from provisioner.equasar import targeted_dhcp as TD
+
+        order: list[str] = []
+        srv = TD.TargetedDhcpServer(
+            target_ip="192.168.0.114",
+            local_ip="192.168.0.160",
+            gateway_ip="192.168.0.1",
+            target_mac="3c:0b:4f:dd:51:f2",
+            log_fn=lambda _msg: None,
+            on_activity_fn=lambda _ev: order.append("on_activity"),
+        )
+        mac_b = TD.parse_mac("3c:0b:4f:dd:51:f2")
+        hdr = bytearray(236)
+        struct.pack_into("!BBBBIHH", hdr, 0, 1, 1, 6, 0, 0x12345678, 0, 0x8000)
+        hdr[28:34] = mac_b
+        pkt = bytes(hdr) + b"\x63\x82\x53\x63\x35\x01\x01\xff"
+
+        def fake_send(_reply, _pkt):
+            order.append("send_reply")
+            return ["255.255.255.255"], []
+
+        with (
+            mock.patch.object(TD.sys, "platform", "darwin"),
+            mock.patch.object(srv, "_send_reply", side_effect=fake_send),
+        ):
+            srv._handle_packet(pkt, ("0.0.0.0", 68))
+
+        self.assertEqual(order, ["send_reply", "on_activity"])
+
+    def test_macos_ula_dns_listener_survives_sendto_oserror(self):
+        import errno
+        import importlib.util
+        import threading
+        from unittest import mock
+
+        eq_path = Path(__file__).resolve().parent.parent / "provisioner" / "equasar" / "equasar_server.py"
+        spec = importlib.util.spec_from_file_location("test_eq_darwin_ula", str(eq_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        handled: list[bytes] = []
+        done = threading.Event()
+
+        class FakeUlaSock:
+            def __init__(self, *_a, **_kw):
+                self._step = 0
+
+            def setsockopt(self, *_a, **_kw):
+                pass
+
+            def bind(self, _addr):
+                pass
+
+            def recvfrom(self, _n):
+                self._step += 1
+                if self._step == 1:
+                    return b"pkt1", ("fd42:7a68:6f72:6100::abcd", 55555)
+                if self._step == 2:
+                    return b"pkt2", ("fd42:7a68:6f72:6100::abcd", 55556)
+                done.set()
+                raise OSError(errno.EBADF, "Bad file descriptor")
+
+            def close(self):
+                pass
+
+        def fake_dispatch(_sock, data, _addr, dst_ip=None):
+            if data == b"pkt1":
+                raise OSError(65, "No route to host")
+            handled.append(data)
+
+        old_platform = mod.sys.platform
+        old_ula = mod.ACTIVE_ULA_IPV6
+        try:
+            mod.sys.platform = "darwin"
+            mod.ACTIVE_ULA_IPV6 = "fd42:7a68:6f72:6100::1"
+            with (
+                mock.patch.object(mod.socket, "socket", FakeUlaSock),
+                mock.patch.object(mod, "_dns_dispatch_udp", side_effect=fake_dispatch),
+            ):
+                bound = mod.start_ula_dns_listeners(53, ["fd42:7a68:6f72:6100::1"])
+                self.assertEqual(len(bound), 1)
+                self.assertTrue(done.wait(timeout=2.0))
+                self.assertEqual(handled, [b"pkt2"])
+        finally:
+            mod.sys.platform = old_platform
+            mod.ACTIVE_ULA_IPV6 = old_ula
+
+    def test_macos_darwin_neighbor_probe_learns_link_local(self):
+        import threading
+        from unittest import mock
+        from provisioner.equasar import targeted_rdnss as TR
+
+        adv = TR.TargetedRdnssAdvertiser(
+            target_ip="192.168.0.114",
+            local_ip="192.168.0.160",
+            target_mac="3c:0b:4f:dd:51:f2",
+            log_fn=lambda _msg: None,
+        )
+        sent_to: list[tuple] = []
+        ra_sent: list[str] = []
+        ra_event = threading.Event()
+
+        class FakeSock:
+            def sendto(self, _pkt, addr):
+                sent_to.append(addr)
+
+        adv._started = True
+        adv._sock = FakeSock()
+        adv._ifindex = 15
+        adv._iface = "en1"
+
+        def fake_send_ra(target_ll, *_a, **_kw):
+            ra_sent.append(target_ll)
+            ra_event.set()
+            return True
+
+        with (
+            mock.patch.object(TR.sys, "platform", "darwin"),
+            mock.patch.object(TR, "discover_target_link_local_ipv6", return_value=["fe80::1234:5678:9abc:def0"]),
+            mock.patch.object(adv, "_send_ra", side_effect=fake_send_ra),
+        ):
+            adv._schedule_darwin_neighbor_probe("factory-204")
+            self.assertTrue(ra_event.wait(timeout=2.0))
+        self.assertEqual(sent_to, [("ff02::1", 0, 0, 15)])
+        self.assertIn("fe80::1234:5678:9abc:def0", adv._target_addrs)
+        self.assertEqual(ra_sent, ["fe80::1234:5678:9abc:def0"])
+
+    def test_macos_rdnss_omits_redacted_slla_mac(self):
+        from unittest import mock
+        from provisioner.equasar import targeted_rdnss as TR
+
+        real_mac = bytes.fromhex("2237719bddda")
+        redacted_mac = b"\x02\x00\x00\x00\x00\x00"
+
+        ra_with = TR.build_router_advertisement(
+            real_mac,
+            TR.ULA_SERVER_IP,
+            router_lifetime=0,
+            rdnss_lifetime=120,
+            prefix=TR.ULA_PREFIX,
+            prefix_len=TR.ULA_PREFIX_LEN,
+            include_slla=True,
+        )
+        ra_without = TR.build_router_advertisement(
+            redacted_mac,
+            TR.ULA_SERVER_IP,
+            router_lifetime=0,
+            rdnss_lifetime=120,
+            prefix=TR.ULA_PREFIX,
+            prefix_len=TR.ULA_PREFIX_LEN,
+            include_slla=False,
+        )
+        self.assertEqual(len(ra_with) - len(ra_without), 8)
+        self.assertEqual(ra_with[16], 1)  # Option 1 SLLA present
+        self.assertEqual(ra_without[16], 3)  # Option 3 PIO immediately after 16-byte RA header
+
+        sent: list[bytes] = []
+
+        class FakeSock:
+            def sendto(self, data, _addr):
+                sent.append(data)
+
+        adv = TR.TargetedRdnssAdvertiser(
+            target_ip="192.168.0.115",
+            local_ip="192.168.0.160",
+            target_mac="3c:0b:4f:dd:51:f2",
+            log_fn=lambda _msg: None,
+        )
+        adv._sock = FakeSock()
+        adv._local_ipv6 = TR.ULA_SERVER_IP
+        adv._dns_ipv6_list = [TR.ULA_SERVER_IP]
+        adv._prefix = TR.ULA_PREFIX
+        adv._ifindex = 15
+
+        with mock.patch.object(TR.sys, "platform", "darwin"):
+            adv._src_mac = redacted_mac
+            self.assertTrue(adv._send_ra("fe80::3e0b:4fff:fedd:51f2", 0, 120, log_ok=False))
+            adv._src_mac = real_mac
+            self.assertTrue(adv._send_ra("fe80::3e0b:4fff:fedd:51f2", 0, 120, log_ok=False))
+
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0][16], 3)  # redacted MAC -> SLLA omitted
+        self.assertEqual(sent[1][16], 1)  # real MAC -> SLLA included
+        self.assertEqual(sent[1][18:24], real_mac)
+
+    def test_macos_real_ip_uses_direct_dns_and_filters_240_fake_ip(self):
+        import importlib.util
+        import struct
+        from unittest import mock
+
+        eq_path = Path(__file__).resolve().parent.parent / "provisioner" / "equasar" / "equasar_server.py"
+        spec = importlib.util.spec_from_file_location("test_eq_real_ip_mod", str(eq_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Build a raw DNS response with compression pointer 0xc00c pointing to query qname -> 213.180.193.230
+        qname = b"\x06quasar\x06yandex\x03net\x00"
+        header = b"\x00\x01\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00"
+        question = qname + struct.pack("!HH", 1, 1)
+        answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("213.180.193.230")
+        raw_resp = header + question + answer
+
+        with mock.patch.object(mod.sys, "platform", "darwin"):
+            self.assertTrue(mod._is_vpn_or_virtual_ip("240.0.0.44"))
+            self.assertEqual(mod._parse_dns_first_a(raw_resp, mine={"192.168.0.160"}), "213.180.193.230")
+
+            # Fake-IP 240.0.0.44 inside DNS answer must be ignored
+            answer_fake = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("240.0.0.44")
+            self.assertIsNone(mod._parse_dns_first_a(header + question + answer_fake))
+
+            with (
+                mock.patch.object(mod, "_dns_forward", return_value=raw_resp) as m_fwd,
+                mock.patch.object(mod.urllib.request, "urlopen", side_effect=AssertionError("dns.google should not be called")),
+                mock.patch.object(mod.socket, "gethostbyname", return_value="240.0.0.44") as m_ghbn,
+            ):
+                ip = mod.real_ip("quasar.yandex.net")
+            self.assertEqual(ip, "213.180.193.230")
+            m_fwd.assert_called_once()
+            m_ghbn.assert_not_called()
+
+            # Fallback gethostbyname returning 240.0.0.44 is rejected on darwin
+            with (
+                mock.patch.object(mod, "_dns_forward", return_value=None),
+                mock.patch.object(mod.urllib.request, "urlopen", side_effect=OSError("no doh")),
+                mock.patch.object(mod.socket, "gethostbyname", return_value="240.0.0.44"),
+            ):
+                self.assertEqual(mod.real_ip("quasar.yandex.net"), "213.180.193.230")
+
+    def test_macos_dns_log_includes_destination_tag(self):
+        import importlib.util
+        import struct
+        from unittest import mock
+
+        eq_path = Path(__file__).resolve().parent.parent / "provisioner" / "equasar" / "equasar_server.py"
+        spec = importlib.util.spec_from_file_location("test_eq_dns_dst_mod", str(eq_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        qname = b"\x06quasar\x06yandex\x03net\x00"
+        query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + qname + struct.pack("!HH", 1, 1)
+        logs: list[str] = []
+        client_ip = "fd42:7a68:6f72:6100:1c56:ba5a:5f68:82f4"
+
+        with (
+            mock.patch.object(mod.sys, "platform", "darwin"),
+            mock.patch.object(mod, "log_dns", side_effect=logs.append),
+            mock.patch.object(mod, "_best_ips", return_value=["192.168.0.160"]),
+        ):
+            mod._dns_handle(query, client_ip, dst_ip="fd42:7a68:6f72:6100::2a")
+
+        self.assertEqual(len(logs), 1)
+        self.assertTrue(logs[0].endswith("[@::2a]"), logs[0])
+        self.assertEqual(logs[0].split()[0], client_ip)
+
     def test_stand_status_tls_cert_rejection_and_dhcp_warning_filter(self):
         with tempfile.TemporaryDirectory() as tmp:
             ctrl = ZPROV.RootStandController()
@@ -3422,6 +3851,504 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
             "/tmp/soloist-run",
         ):
             self.assertIn(token, rm_cmd)
+
+    def test_macos_rdnss_sends_consistent_80_without_delay_or_rotation(self):
+        from unittest import mock
+        from provisioner.equasar import targeted_rdnss as TR
+
+        sent_pkts: list[bytes] = []
+
+        class _FakeSock:
+            def sendto(self, data: bytes, addr):
+                sent_pkts.append(data)
+
+        def _rdnss_info(pkt: bytes) -> tuple[int, str]:
+            i = 16  # RA fixed header
+            while i + 2 <= len(pkt):
+                opt_type = pkt[i]
+                opt_len = pkt[i + 1] * 8
+                if opt_type == 25:
+                    cnt = (opt_len - 8) // 16
+                    first = socket.inet_ntop(socket.AF_INET6, pkt[i + 8 : i + 24]) if cnt else ""
+                    return cnt, first
+                i += opt_len
+            return 0, ""
+
+        head1 = TR.ULA_SERVER_IPS[0]
+        adv = TR.TargetedRdnssAdvertiser("192.168.0.114", "192.168.0.160", log_fn=lambda _m: None)
+        adv._sock = _FakeSock()
+        adv._src_mac = b"\x22\x37\x71\x9b\xdd\xda"
+        adv._ifindex = 15
+        adv._prefix = TR.ULA_PREFIX
+        adv._dns_ipv6_list = list(TR.ULA_SERVER_IPS)
+        adv._local_ipv6 = head1
+        adv._target_addrs = ["fe80::3e0b:4fff:fedd:51f2"]
+        adv._target_addr_set = {"fe80::3e0b:4fff:fedd:51f2"}
+        adv._started = True
+
+        with mock.patch.object(TR.sys, "platform", "darwin"), \
+             mock.patch.object(TR.os, "name", "posix"), \
+             mock.patch.object(TR.time, "monotonic", return_value=100.0), \
+             mock.patch.object(adv, "_ensure_darwin_ndp_pinned") as m_pin, \
+             mock.patch.object(adv, "_schedule_darwin_neighbor_probe") as m_probe:
+            # IN RS pins NDP and immediately sends full x80 RA (head=::1)
+            self.assertTrue(adv._handle_rs_packet(b"\x85\x00\x00\x00\x00\x00\x00\x00", "fe80::3e0b:4fff:fedd:51f2"))
+            m_pin.assert_called_once_with("fe80::3e0b:4fff:fedd:51f2", "rs")
+            # dhcp-discover & dhcp-request send immediately without deferral
+            adv.trigger_burst("dhcp-discover")
+            adv.trigger_burst("dhcp-request")
+
+        self.assertEqual([_rdnss_info(p) for p in sent_pkts], [(80, head1), (80, head1), (80, head1)])
+        self.assertEqual(sent_pkts[0], sent_pkts[1])
+        self.assertEqual(sent_pkts[1], sent_pkts[2])
+        self.assertEqual(m_probe.call_count, 3)
+
+    def test_dhcp_router_faster_detects_timestamped_line(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = ZPROV.RootStandController()
+            ctrl._work_dir = Path(td)
+            ctrl._local_ip_override = "192.168.0.160"
+            ctrl._target_ip = "192.168.0.114"
+            log_dir = Path(td) / "log"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            (log_dir / "stand.log").write_text(
+                "[*] DNS сервер слушает UDP 53 (quasar.* -> 192.168.0.160)\n"
+                "[dhcp] 14:09:21.858 роутер 192.168.0.1 ответил быстрее — попробуй перезагрузить колонку ещё раз\n",
+                encoding="utf-8",
+            )
+            st = ctrl.status_unlocked()
+            self.assertTrue(st["dhcp_router_faster"])
+
+    def test_macos_ndp_pin_and_unpin_lifecycle(self):
+        from unittest import mock
+        from provisioner.equasar import targeted_rdnss as TR
+
+        mac = bytes.fromhex("3c0b4fdd51f2")
+        ll = "fe80::3e0b:4fff:fedd:51f2"
+
+        # macOS: first ndp -s succeeds
+        with mock.patch.object(TR.sys, "platform", "darwin"), \
+             mock.patch.object(TR, "_run_cmd", return_value=(0, "")) as m_cmd:
+            self.assertTrue(TR.pin_darwin_ndp_neighbor(ll, mac, "en1"))
+        m_cmd.assert_called_once_with(["ndp", "-s", f"{ll}%en1", "3c:0b:4f:dd:51:f2"])
+
+        # macOS: first ndp -s fails -> deletes stale entry and retries ndp -s
+        with mock.patch.object(TR.sys, "platform", "darwin"), \
+             mock.patch.object(TR, "_run_cmd", side_effect=[(1, ""), (0, ""), (0, "")]) as m_cmd:
+            self.assertTrue(TR.pin_darwin_ndp_neighbor(ll, mac, "en1"))
+        self.assertEqual(
+            [c.args[0] for c in m_cmd.call_args_list],
+            [
+                ["ndp", "-s", f"{ll}%en1", "3c:0b:4f:dd:51:f2"],
+                ["ndp", "-d", f"{ll}%en1"],
+                ["ndp", "-s", f"{ll}%en1", "3c:0b:4f:dd:51:f2"],
+            ],
+        )
+
+        # Windows: strict no-op
+        with mock.patch.object(TR.sys, "platform", "win32"), \
+             mock.patch.object(TR, "_run_cmd") as m_cmd:
+            self.assertFalse(TR.pin_darwin_ndp_neighbor(ll, mac, "Wi-Fi"))
+            TR.unpin_darwin_ndp_neighbor(ll, "Wi-Fi")
+        m_cmd.assert_not_called()
+
+        # macOS unpin helper
+        with mock.patch.object(TR.sys, "platform", "darwin"), \
+             mock.patch.object(TR, "_run_cmd", return_value=(0, "")) as m_cmd:
+            TR.unpin_darwin_ndp_neighbor(ll, "en1")
+        m_cmd.assert_called_once_with(["ndp", "-d", f"{ll}%en1"])
+
+        # TargetedRdnssAdvertiser.stop() unpins all pinned entries on darwin
+        adv = TR.TargetedRdnssAdvertiser("192.168.0.114", "192.168.0.160", log_fn=lambda _m: None)
+        adv._started = True
+        adv._iface = "en1"
+        adv._darwin_pinned_ndp.add(ll)
+        with mock.patch.object(TR.sys, "platform", "darwin"), \
+             mock.patch.object(TR, "unpin_darwin_ndp_neighbor") as m_unpin:
+            adv.stop()
+        m_unpin.assert_called_once_with(ll, "en1")
+        self.assertEqual(adv._darwin_pinned_ndp, set())
+
+    def test_l2_dns_arp_and_udp_reply_packet_builders(self):
+        import struct
+        from provisioner.equasar import targeted_l2_dns as TL2
+
+        pc_mac = bytes.fromhex("2237719bddda")
+        sp_mac = bytes.fromhex("3c0b4fdd51f2")
+
+        arp = TL2.build_arp_reply(sp_mac, pc_mac, pc_mac, "192.168.0.1", sp_mac, "192.168.0.114")
+        self.assertEqual(len(arp), 42)
+        self.assertEqual(arp[0:6], sp_mac)
+        self.assertEqual(arp[6:12], pc_mac)
+        self.assertEqual(struct.unpack("!H", arp[12:14])[0], 0x0806)
+        htype, ptype, hlen, plen, oper = struct.unpack("!HHBBH", arp[14:22])
+        self.assertEqual((htype, ptype, hlen, plen, oper), (1, 0x0800, 6, 4, 2))
+        self.assertEqual(arp[22:28], pc_mac)
+        self.assertEqual(socket.inet_ntoa(arp[28:32]), "192.168.0.1")
+        self.assertEqual(arp[32:38], sp_mac)
+        self.assertEqual(socket.inet_ntoa(arp[38:42]), "192.168.0.114")
+
+        for spoof_src in ("192.168.0.1", "77.88.8.8"):
+            payload = b"\xab\xcd\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00quasar"
+            frame = TL2.build_l2_udp_reply(sp_mac, pc_mac, spoof_src, "192.168.0.114", 53, 54321, payload, ip_id=42)
+            self.assertEqual(frame[0:6], sp_mac)
+            self.assertEqual(frame[6:12], pc_mac)
+            self.assertEqual(struct.unpack("!H", frame[12:14])[0], 0x0800)
+            ip_hdr = frame[14:34]
+            self.assertEqual(TL2._inet_checksum(ip_hdr), 0)
+            self.assertEqual(socket.inet_ntoa(ip_hdr[12:16]), spoof_src)
+            self.assertEqual(socket.inet_ntoa(ip_hdr[16:20]), "192.168.0.114")
+            udp_pkt = frame[34:]
+            pseudo = ip_hdr[12:20] + struct.pack("!BBH", 0, 17, len(udp_pkt))
+            self.assertEqual(TL2._inet_checksum(pseudo + udp_pkt), 0)
+            self.assertEqual(udp_pkt[8:], payload)
+
+        # parse_bpf_packets with 4-byte BPF_WORDALIGN padding
+        f1 = b"A" * 42  # 18 + 42 = 60 (aligned to 4)
+        f2 = b"B" * 43  # 18 + 43 = 61 -> pad 3 -> 64
+        f3 = b"C" * 14
+        buf = (
+            struct.pack("=IIIIH", 1, 2, len(f1), len(f1), 18) + f1
+            + struct.pack("=IIIIH", 3, 4, len(f2), len(f2), 18) + f2 + b"\x00\x00\x00"
+            + struct.pack("=IIIIH", 5, 6, len(f3), len(f3), 18) + f3
+        )
+        self.assertEqual(TL2.parse_bpf_packets(buf), [f1, f2, f3])
+
+        prog = TL2.build_bpf_src_mac_filter(sp_mac)
+        self.assertEqual(len(prog), 48)  # 6 instructions * 8 bytes
+        insns = [struct.unpack_from("HBBI", prog, i * 8) for i in range(6)]
+        self.assertEqual(insns[0], (0x20, 0, 0, 6))
+        self.assertEqual(insns[1][3], struct.unpack("!I", sp_mac[0:4])[0])
+        self.assertEqual(insns[2], (0x28, 0, 0, 10))
+        self.assertEqual(insns[3][3], struct.unpack("!H", sp_mac[4:6])[0])
+        self.assertEqual(insns[4], (0x06, 0, 0, 65535))
+        self.assertEqual(insns[5], (0x06, 0, 0, 0))
+
+    def test_l2_dns_interceptor_frame_routing_and_restore(self):
+        import struct
+        from unittest import mock
+        from provisioner.equasar import targeted_l2_dns as TL2
+
+        pc_mac = bytes.fromhex("2237719bddda")
+        sp_mac = bytes.fromhex("3c0b4fdd51f2")
+        gw_mac = bytes.fromhex("04bad64be6fe")
+
+        written: list[bytes] = []
+        dns_calls: list[tuple[bytes, str, str]] = []
+        learned_ips: list[str] = []
+
+        def _dns_handler(q: bytes, cip: str, dip: str) -> bytes:
+            dns_calls.append((q, cip, dip))
+            return q[:2] + b"\x81\x80" + q[4:]
+
+        srv = TL2.TargetedL2DnsInterceptor(
+            target_ip="192.168.0.114",
+            local_ip="192.168.0.160",
+            gateway_ip="192.168.0.1",
+            dns_handler=_dns_handler,
+            target_mac="3c:0b:4f:dd:51:f2",
+            log_fn=lambda _m: None,
+            on_ip_learned_fn=learned_ips.append,
+        )
+        srv._pc_mac = pc_mac
+        srv._gateway_mac = gw_mac
+        srv._pc_ip_bytes = socket.inet_aton("192.168.0.160")
+        srv._gateway_ip_bytes = socket.inet_aton("192.168.0.1")
+        srv._started = True
+        srv._write_frame = lambda f: (written.append(f) or True)
+
+        def _make_ipv4_pkt(dst_mac: bytes, src_ip: str, dst_ip: str, proto: int, l4: bytes) -> bytes:
+            total = 20 + len(l4)
+            hdr = struct.pack(
+                "!BBHHHBBH4s4s",
+                0x45, 0, total, 1, 0, 64, proto, 0,
+                socket.inet_aton(src_ip), socket.inet_aton(dst_ip),
+            )
+            return dst_mac + sp_mac + struct.pack("!H", 0x0800) + hdr + l4
+
+        # 1. ARP Request for gateway_ip from speaker updates IP, replies spoofed ARP, schedules burst
+        arp_req = (
+            b"\xff\xff\xff\xff\xff\xff" + sp_mac + struct.pack("!H", 0x0806)
+            + struct.pack("!HHBBH", 1, 0x0800, 6, 4, 1)
+            + sp_mac + socket.inet_aton("192.168.0.115")
+            + b"\x00" * 6 + socket.inet_aton("192.168.0.1")
+        )
+        srv._handle_frame(arp_req)
+        self.assertEqual(srv.target_ip, "192.168.0.115")
+        self.assertEqual(learned_ips, ["192.168.0.115"])
+        self.assertEqual(len(written), 1)
+        self.assertEqual(written[0][0:6], sp_mac)
+        self.assertEqual(written[0][22:28], pc_mac)
+        self.assertEqual(socket.inet_ntoa(written[0][28:32]), "192.168.0.1")
+        self.assertEqual(len(srv._burst_times), 3)
+
+        # 2. UDP:53 to gateway (192.168.0.1) and external DNS (77.88.8.8) intercepted & spoofed, NOT forwarded
+        written.clear()
+        for dst_dns in ("192.168.0.1", "77.88.8.8"):
+            q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06quasar\x06yandex\x03net\x00\x00\x01\x00\x01"
+            udp = struct.pack("!HHHH", 40000, 53, 8 + len(q), 0) + q
+            srv._handle_frame(_make_ipv4_pkt(pc_mac, "192.168.0.115", dst_dns, 17, udp))
+        self.assertEqual([c[2] for c in dns_calls], ["192.168.0.1", "77.88.8.8"])
+        self.assertEqual(len(written), 2)
+        for frame, dst_dns in zip(written, ("192.168.0.1", "77.88.8.8")):
+            self.assertEqual(frame[0:6], sp_mac)
+            self.assertEqual(socket.inet_ntoa(frame[26:30]), dst_dns)
+            self.assertEqual(socket.inet_ntoa(frame[30:34]), "192.168.0.115")
+            self.assertEqual(struct.unpack("!HH", frame[34:38]), (53, 40000))
+
+        # 3. Non-DNS IPv4 (TCP:443 CDN and UDP:123 NTP) forwarded to gateway_mac with untouched IPv4
+        written.clear()
+        cdn_pkt = _make_ipv4_pkt(pc_mac, "192.168.0.115", "93.158.134.32", 6, b"\xaa\xbb\x01\xbb" + b"\x00" * 16)
+        ntp_pkt = _make_ipv4_pkt(pc_mac, "192.168.0.115", "195.210.189.106", 17, struct.pack("!HHHH", 12345, 123, 20, 0) + b"\x1b" * 12)
+        srv._handle_frame(cdn_pkt)
+        srv._handle_frame(ntp_pkt)
+        self.assertEqual(len(written), 2)
+        for orig, fwd in zip((cdn_pkt, ntp_pkt), written):
+            self.assertEqual(fwd[0:6], gw_mac)
+            self.assertEqual(fwd[6:12], pc_mac)
+            self.assertEqual(fwd[12:], orig[12:])
+
+        # 4. Packets addressed to PC IP or broadcast DHCP are NOT forwarded
+        written.clear()
+        srv._handle_frame(_make_ipv4_pkt(pc_mac, "192.168.0.115", "192.168.0.160", 6, b"\xaa\xbb\x01\xbb" + b"\x00" * 16))
+        srv._handle_frame(_make_ipv4_pkt(b"\xff\xff\xff\xff\xff\xff", "0.0.0.0", "255.255.255.255", 17, struct.pack("!HHHH", 68, 67, 16, 0) + b"\x00" * 8))
+        self.assertEqual(written, [])
+
+        # 5. stop() sends 3 real-gateway ARP restore frames
+        written.clear()
+        with mock.patch.object(TL2.time, "sleep"):
+            srv.stop()
+        self.assertEqual(len(written), 3)
+        for f in written:
+            self.assertEqual(f[0:6], sp_mac)
+            self.assertEqual(f[6:12], gw_mac)
+            self.assertEqual(f[22:28], gw_mac)
+            self.assertEqual(socket.inet_ntoa(f[28:32]), "192.168.0.1")
+
+        # 6. Windows without Npcap: start() returns False gracefully
+        win_srv = TL2.TargetedL2DnsInterceptor("192.168.0.114", "192.168.0.160", "192.168.0.1", _dns_handler, log_fn=lambda _m: None)
+        with mock.patch.object(TL2.sys, "platform", "win32"), \
+             mock.patch.object(TL2, "_load_wpcap", return_value=None):
+            self.assertFalse(win_srv.start())
+
+    def test_l2_dns_linux_af_packet_backend(self):
+        import struct
+        import threading
+        from unittest import mock
+        from provisioner.equasar import targeted_l2_dns as TL2
+
+        pc_mac = bytes.fromhex("aa1122334455")
+        sp_mac = bytes.fromhex("3c0b4fdd51f2")
+        sp_mac2 = bytes.fromhex("3c0b4fdd51f3")
+        gw_mac = bytes.fromhex("04bad64be6fe")
+
+        q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06quasar\x06yandex\x03net\x00\x00\x01\x00\x01"
+        udp = struct.pack("!HHHH", 41234, 53, 8 + len(q), 0) + q
+        ip_hdr = struct.pack(
+            "!BBHHHBBH4s4s",
+            0x45, 0, 20 + len(udp), 7, 0, 64, 17, 0,
+            socket.inet_aton("192.168.0.114"), socket.inet_aton("77.88.8.8"),
+        )
+        dns_frame = pc_mac + sp_mac + struct.pack("!H", 0x0800) + ip_hdr + udp
+        sent_frames: list[bytes] = []
+        dns_reply_ev = threading.Event()
+
+        class FakeLinuxSock:
+            def __init__(self):
+                self._idx = 0
+                self.closed = False
+                self.sockopts: list[tuple[int, int, bytes]] = []
+
+            def setsockopt(self, level, opt, val):
+                self.sockopts.append((level, opt, val))
+
+            def recvfrom(self, _n):
+                self._idx += 1
+                if self._idx == 1:
+                    # Outgoing frame must be skipped (PACKET_OUTGOING == 4)
+                    return dns_frame, ("eth0", 0x0800, TL2.PACKET_OUTGOING, 0, b"")
+                if self._idx == 2:
+                    return dns_frame, ("eth0", 0x0800, 0, 0, sp_mac)
+                return b"", ("eth0", 0, 0, 0, b"")
+
+            def send(self, frame: bytes):
+                sent_frames.append(frame)
+                if len(frame) > 42 and frame[23] == 17:
+                    dns_reply_ev.set()
+                return len(frame)
+
+            def close(self):
+                self.closed = True
+
+        fake_sock = FakeLinuxSock()
+        srv = TL2.TargetedL2DnsInterceptor(
+            target_ip="192.168.0.114",
+            local_ip="192.168.0.160",
+            gateway_ip="192.168.0.1",
+            dns_handler=lambda query, _cip, _dip: query[:2] + b"\x81\x80" + query[4:],
+            target_mac="3c:0b:4f:dd:51:f2",
+            log_fn=lambda _m: None,
+        )
+
+        def _fake_select(fds, *_a):
+            if fake_sock._idx < 2:
+                return fds, [], []
+            srv._stop_event.wait(0.05)
+            return [], [], []
+
+        with (
+            mock.patch.object(TL2.sys, "platform", "linux"),
+            mock.patch.object(TL2, "_find_lan_iface_and_mac", return_value=("eth0", pc_mac, "")),
+            mock.patch.object(TL2._TD, "resolve_mac_from_arp", return_value=gw_mac),
+            mock.patch.object(TL2, "_open_linux_packet_socket", return_value=fake_sock),
+            mock.patch.object(TL2, "_install_linux_bpf_filter") as m_bpf,
+            mock.patch.object(TL2.select, "select", side_effect=_fake_select),
+            mock.patch.object(TL2.time, "sleep"),
+        ):
+            self.assertTrue(srv.start())
+            self.assertTrue(dns_reply_ev.wait(timeout=2.0))
+            m_bpf.assert_called_once()
+            self.assertTrue(srv.set_target_mac(sp_mac2))
+            self.assertEqual(m_bpf.call_count, 2)
+            srv.stop()
+
+        self.assertTrue(fake_sock.closed)
+        # First frame: spoof ARP; at least one spoofed UDP:53 reply; last 3 frames: restore ARP
+        udp_replies = [f for f in sent_frames if len(f) > 42 and f[23] == 17 and socket.inet_ntoa(f[26:30]) == "77.88.8.8"]
+        self.assertEqual(len(udp_replies), 1)
+        self.assertEqual(sent_frames[-1][0:6], sp_mac2)
+        self.assertEqual(sent_frames[-1][22:28], gw_mac)
+
+    def test_l2_dns_windows_wpcap_backend_and_missing_npcap_fallback(self):
+        import ctypes
+        import struct
+        import threading
+        import time
+        from unittest import mock
+        from provisioner.equasar import targeted_l2_dns as TL2
+
+        logs: list[str] = []
+        srv_missing = TL2.TargetedL2DnsInterceptor(
+            target_ip="192.168.0.114",
+            local_ip="192.168.0.160",
+            gateway_ip="192.168.0.1",
+            dns_handler=lambda q, _c, _d: q,
+            log_fn=logs.append,
+        )
+        with (
+            mock.patch.object(TL2.sys, "platform", "win32"),
+            mock.patch.object(TL2, "_load_wpcap", return_value=None),
+        ):
+            self.assertFalse(srv_missing.start())
+        self.assertTrue(any("Npcap не установлен" in ln for ln in logs), logs)
+
+        pc_mac = bytes.fromhex("2237719bddda")
+        sp_mac = bytes.fromhex("3c0b4fdd51f2")
+        sp_mac2 = bytes.fromhex("3c0b4fdd51f3")
+        gw_mac = bytes.fromhex("04bad64be6fe")
+        npf_dev = r"\Device\NPF_{11111111-2222-3333-4444-555555555555}"
+
+        q = b"\x56\x78\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06quasar\x06yandex\x03net\x00\x00\x01\x00\x01"
+        udp = struct.pack("!HHHH", 42000, 53, 8 + len(q), 0) + q
+        ip_hdr = struct.pack(
+            "!BBHHHBBH4s4s",
+            0x45, 0, 20 + len(udp), 9, 0, 64, 17, 0,
+            socket.inet_aton("192.168.0.114"), socket.inet_aton("192.168.0.1"),
+        )
+        pkt_bytes = pc_mac + sp_mac + struct.pack("!H", 0x0800) + ip_hdr + udp
+        raw_buf = (ctypes.c_ubyte * len(pkt_bytes)).from_buffer_copy(pkt_bytes)
+        hdr = TL2._WinPcapPkthdr(0, 0, len(pkt_bytes), len(pkt_bytes))
+
+        sent_frames: list[bytes] = []
+        opened_devs: list[str] = []
+        filters: list[bytes] = []
+        closed_handles: list[int] = []
+        dns_reply_ev = threading.Event()
+        next_calls = {"n": 0}
+
+        class FakeWpcap:
+            def pcap_open_live(self, dev_b, _snap, _promisc, _to_ms, _errbuf):
+                opened_devs.append(dev_b.decode("ascii"))
+                return 0x1234
+
+            def pcap_compile(self, _handle, _fp, expr_b, _opt, _mask):
+                filters.append(expr_b)
+                return 0
+
+            def pcap_setfilter(self, _handle, _fp):
+                return 0
+
+            def pcap_freecode(self, _fp):
+                pass
+
+            def pcap_next_ex(self, _handle, hdr_ptr_ref, data_ptr_ref):
+                next_calls["n"] += 1
+                if next_calls["n"] == 1:
+                    ctypes.cast(hdr_ptr_ref, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(hdr)
+                    ctypes.cast(data_ptr_ref, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(raw_buf)
+                    return 1
+                time.sleep(0.02)
+                return 0
+
+            def pcap_sendpacket(self, _handle, frame, _length):
+                b = bytes(frame)
+                sent_frames.append(b)
+                if len(b) > 42 and b[23] == 17:
+                    dns_reply_ev.set()
+                return 0
+
+            def pcap_close(self, handle):
+                closed_handles.append(handle)
+
+        fake_wpcap = FakeWpcap()
+        srv = TL2.TargetedL2DnsInterceptor(
+            target_ip="192.168.0.114",
+            local_ip="192.168.0.160",
+            gateway_ip="192.168.0.1",
+            dns_handler=lambda query, _cip, _dip: query[:2] + b"\x81\x80" + query[4:],
+            target_mac="3c:0b:4f:dd:51:f2",
+            log_fn=lambda _m: None,
+        )
+        with (
+            mock.patch.object(TL2.sys, "platform", "win32"),
+            mock.patch.object(TL2, "_load_wpcap", return_value=fake_wpcap),
+            mock.patch.object(TL2, "_find_lan_iface_and_mac", return_value=("Wi-Fi", pc_mac, npf_dev)),
+            mock.patch.object(TL2._TD, "resolve_mac_from_arp", return_value=gw_mac),
+            mock.patch.object(TL2.time, "sleep"),
+        ):
+            self.assertTrue(srv.start())
+            self.assertTrue(dns_reply_ev.wait(timeout=2.0))
+            self.assertTrue(srv.set_target_mac(sp_mac2))
+            srv.stop()
+
+        self.assertEqual(opened_devs, [npf_dev])
+        self.assertEqual(filters, [b"ether src 3c:0b:4f:dd:51:f2", b"ether src 3c:0b:4f:dd:51:f3"])
+        self.assertEqual(closed_handles, [0x1234])
+        udp_replies = [f for f in sent_frames if len(f) > 42 and f[23] == 17 and socket.inet_ntoa(f[26:30]) == "192.168.0.1"]
+        self.assertEqual(len(udp_replies), 1)
+        self.assertEqual(sent_frames[-1][0:6], sp_mac2)
+        self.assertEqual(sent_frames[-1][22:28], gw_mac)
+
+    def test_stand_status_exposes_l2_dns_active(self):
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = ZPROV.RootStandController()
+            ctrl._work_dir = Path(td)
+            ctrl._local_ip_override = "192.168.0.160"
+            ctrl._target_ip = "192.168.0.114"
+            log_dir = Path(td) / "log"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            stand_log = log_dir / "stand.log"
+
+            stand_log.write_text("[*] DNS сервер слушает UDP 53\n", encoding="utf-8")
+            self.assertFalse(ctrl.status_unlocked()["l2_dns_active"])
+
+            stand_log.write_text(
+                "[*] DNS сервер слушает UDP 53\n"
+                "[l2-dns] активен для 3c:0b:4f:dd:51:f2 (192.168.0.114) на Wi-Fi [windows]\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(ctrl.status_unlocked()["l2_dns_active"])
 
 
 if __name__ == "__main__":

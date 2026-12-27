@@ -26,11 +26,15 @@ except ImportError:  # pragma: no cover - script-dir import fallback
 
 ICMPV6_ROUTER_SOLICITATION = 133
 ICMPV6_ROUTER_ADVERTISEMENT = 134
+ICMPV6_NEIGHBOR_SOLICITATION = 135
 
 ULA_PREFIX = "fd42:7a68:6f72:6100::"
 ULA_SERVER_IPS: tuple[str, ...] = tuple(f"fd42:7a68:6f72:6100::{i:x}" for i in range(1, 81))
 ULA_SERVER_IP = ULA_SERVER_IPS[0]
 ULA_PREFIX_LEN = 64
+
+_DARWIN_REDACTED_MAC = b"\x02\x00\x00\x00\x00\x00"
+_DARWIN_IPV6_BOUND_IF = 125
 
 _LINK_LOCAL_RE = re.compile(r"\b(fe80:[0-9a-fA-F:]+)(?:%[A-Za-z0-9_.-]+)?\b")
 _MAC_RE = re.compile(r"\b([0-9a-fA-F]{1,2}(?:[:-][0-9a-fA-F]{1,2}){5})\b")
@@ -145,7 +149,8 @@ def add_ula_aliases(
         if not norm:
             continue
         if sys.platform == "darwin":
-            rc, _ = _run_cmd(["ifconfig", iface, "inet6", norm, "prefixlen", str(int(prefix_len)), "alias"])
+            pfx = int(prefix_len) if not added else 128
+            rc, _ = _run_cmd(["ifconfig", iface, "inet6", norm, "prefixlen", str(pfx), "alias"])
             if rc == 0:
                 added.append(norm)
         elif sys.platform.startswith("linux"):
@@ -216,6 +221,32 @@ def remove_ula_alias(iface: str, ula_ip: str = ULA_SERVER_IP, prefix_len: int = 
     remove_ula_aliases(iface, (ula_ip,), prefix_len=prefix_len)
 
 
+def pin_darwin_ndp_neighbor(ipv6_addr: str, mac: bytes, iface: str) -> bool:
+    """macOS-only: pin a static NDP entry so BSD nd6 never drops unicast RAs while the speaker resets."""
+    if sys.platform != "darwin" or not iface or not mac or len(mac) != 6:
+        return False
+    norm = _normalize_ipv6(ipv6_addr)
+    if not norm or not _is_link_local_ipv6(norm):
+        return False
+    target = f"{norm}%{iface}"
+    mac_str = _TD.format_mac(mac)
+    rc, _ = _run_cmd(["ndp", "-s", target, mac_str])
+    if rc != 0:
+        _run_cmd(["ndp", "-d", target])
+        rc, _ = _run_cmd(["ndp", "-s", target, mac_str])
+    return rc == 0
+
+
+def unpin_darwin_ndp_neighbor(ipv6_addr: str, iface: str) -> None:
+    """macOS-only: remove a previously pinned static NDP entry."""
+    if sys.platform != "darwin" or not iface:
+        return
+    norm = _normalize_ipv6(ipv6_addr)
+    if not norm:
+        return
+    _run_cmd(["ndp", "-d", f"{norm}%{iface}"])
+
+
 def discover_target_link_local_ipv6(mac: bytes, iface: str = "") -> list[str]:
     """Return unique link-local IPv6 addresses for MAC (EUI-64 first, then neighbor cache)."""
     addrs: list[str] = []
@@ -234,6 +265,8 @@ def discover_target_link_local_ipv6(mac: bytes, iface: str = "") -> list[str]:
         rc, out = _run_cmd(["ndp", "-an"])
         if rc == 0:
             for line in out.splitlines():
+                if "(incomplete)" in line:
+                    continue
                 if iface and iface not in line.split():
                     continue
                 m_ip = _LINK_LOCAL_RE.search(line)
@@ -403,9 +436,10 @@ def build_router_advertisement(
     prefix_len: int = ULA_PREFIX_LEN,
     valid_lifetime: int = 120,
     preferred_lifetime: int = 60,
+    include_slla: bool = True,
 ) -> bytes:
     """Build ICMPv6 Router Advertisement with SLLA, optional ULA PIO (L=1, A=1), and RDNSS."""
-    if not src_mac or len(src_mac) != 6:
+    if include_slla and (not src_mac or len(src_mac) != 6):
         raise ValueError("src_mac must be 6 bytes")
 
     raw_list = [dns_ipv6] if isinstance(dns_ipv6, str) else list(dns_ipv6)
@@ -434,7 +468,7 @@ def build_router_advertisement(
         0,  # reachable time
         0,  # retrans timer
     )
-    opt_slla = b"\x01\x01" + src_mac
+    opt_slla = (b"\x01\x01" + src_mac) if include_slla else b""
     opt_pio = b""
     if prefix:
         norm_prefix = _normalize_ipv6(prefix)
@@ -507,6 +541,10 @@ class TargetedRdnssAdvertiser:
         self._sock: socket.socket | None = None
         self._recv_sock: socket.socket | None = None
         self._last_win_probe: float = 0.0
+        self._last_darwin_probe: float = 0.0
+        self._last_darwin_ndp_diag: str = ""
+        self._darwin_pinned_ndp: set[str] = set()
+        self._darwin_ns_seen: set[tuple[str, str]] = set()
         self._stop_event = threading.Event()
         self._lock = threading.RLock() if os.name == "nt" else threading.Lock()
         self._thread: threading.Thread | None = None
@@ -531,6 +569,7 @@ class TargetedRdnssAdvertiser:
         v_lt = router_lifetime if valid_lifetime is None else valid_lifetime
         p_lt = (router_lifetime // 2) if preferred_lifetime is None else preferred_lifetime
         dns_targets: list[str] | str = self._dns_ipv6_list or self._local_ipv6
+        include_slla = not (sys.platform == "darwin" and self._src_mac == _DARWIN_REDACTED_MAC)
         pkt = build_router_advertisement(
             self._src_mac,
             dns_targets,
@@ -540,6 +579,7 @@ class TargetedRdnssAdvertiser:
             prefix_len=ULA_PREFIX_LEN,
             valid_lifetime=v_lt,
             preferred_lifetime=p_lt,
+            include_slla=include_slla,
         )
         if os.name == "nt" and self._manual_checksum and self._src_link_local:
             csum = _icmpv6_checksum(self._src_link_local, target_ll, pkt)
@@ -548,12 +588,17 @@ class TargetedRdnssAdvertiser:
             sock.sendto(pkt, (target_ll, 0, 0, self._ifindex))
             if log_ok:
                 ts = self._ts()
-                count = len(self._dns_ipv6_list) or 1
+                count = len(dns_targets) if isinstance(dns_targets, (list, tuple)) else 1
+                first_dns = (
+                    dns_targets[0]
+                    if isinstance(dns_targets, (list, tuple)) and dns_targets
+                    else self._local_ipv6
+                )
                 cnt_tag = f" x{count}" if count > 1 else ""
                 pio_tag = f", PIO={self._prefix}/{ULA_PREFIX_LEN}" if self._prefix else ""
                 self._log(
                     f"[rdnss] {ts} RA -> {target_ll} "
-                    f"(DNS={self._local_ipv6}{cnt_tag}{pio_tag}, ttl={rdnss_lifetime}s)"
+                    f"(DNS={first_dns}{cnt_tag}{pio_tag}, ttl={rdnss_lifetime}s)"
                 )
             return True
         except OSError as exc:
@@ -602,6 +647,8 @@ class TargetedRdnssAdvertiser:
         self._log(f"[rdnss] {self._ts()} burst scheduled ({reason}: +{delays_str})")
         if os.name == "nt":
             self._schedule_win_neighbor_probe(reason)
+        elif sys.platform == "darwin":
+            self._schedule_darwin_neighbor_probe(reason)
 
     def _schedule_win_neighbor_probe(self, reason: str = "dhcp") -> None:
         """Windows-only: send ff02::1 ICMPv6 Echo Request to refresh neighbor cache and learn private fe80::."""
@@ -658,6 +705,116 @@ class TargetedRdnssAdvertiser:
 
         threading.Thread(target=_probe, daemon=True, name="zhora-rdnss-win-probe").start()
 
+    def _ensure_darwin_ndp_pinned(self, addr: str, reason: str = "") -> None:
+        if sys.platform != "darwin":
+            return
+        if not self._iface or not self.target_mac or len(self.target_mac) != 6:
+            return
+        norm = _normalize_ipv6(addr)
+        if not norm or not _is_link_local_ipv6(norm):
+            return
+        if reason != "repin" and norm in self._darwin_pinned_ndp:
+            return
+        ok = pin_darwin_ndp_neighbor(norm, self.target_mac, self._iface)
+        if ok:
+            self._darwin_pinned_ndp.add(norm)
+            self._log(
+                f"[rdnss] {self._ts()} macOS static NDP pinned ({reason}): "
+                f"{norm}%{self._iface} -> {_TD.format_mac(self.target_mac)}"
+            )
+        else:
+            self._log(f"[rdnss] {self._ts()} macOS static NDP pin failed ({reason}): {norm}%{self._iface}")
+
+    def _schedule_darwin_neighbor_probe(self, reason: str = "dhcp") -> None:
+        """macOS-only: send ff02::1 ICMPv6 Echo Request to refresh ndp cache and learn private fe80::."""
+        if sys.platform != "darwin":
+            return
+        if not self._started or self._stop_event.is_set():
+            return
+        if self.target_mac is None or self._sock is None or self._ifindex <= 0:
+            return
+        now = time.monotonic()
+        with self._lock:
+            if reason != "rs" and (now - self._last_darwin_probe) < 2.5:
+                return
+            self._last_darwin_probe = now
+
+        def _probe() -> None:
+            sock = self._sock
+            ifindex = self._ifindex
+            mac = self.target_mac
+            iface = self._iface
+            if sock is None or mac is None or ifindex <= 0:
+                return
+            pkt = _build_icmpv6_echo_request(1)
+            try:
+                sock.sendto(pkt, ("ff02::1", 0, 0, ifindex))
+            except OSError:
+                pass
+            if self._stop_event.wait(0.35):
+                return
+            try:
+                candidates = discover_target_link_local_ipv6(mac, iface)
+            except Exception:
+                return
+            try:
+                rc_n, out_n = _run_cmd(["ndp", "-an"])
+                if rc_n == 0 and out_n:
+                    mac_str = _TD.format_mac(mac)
+                    fe80_hits: list[str] = []
+                    fd42_hits: list[str] = []
+                    for line in out_n.splitlines():
+                        if iface and iface not in line.split():
+                            continue
+                        m_mac = _MAC_RE.search(line)
+                        if not m_mac:
+                            continue
+                        try:
+                            entry_mac = _TD.parse_mac(m_mac.group(1))
+                        except ValueError:
+                            continue
+                        if entry_mac != mac:
+                            continue
+                        parts_n = line.split()
+                        ip_tok = parts_n[0].split("%", 1)[0].lower() if parts_n else ""
+                        state_tok = parts_n[4] if len(parts_n) >= 5 else "?"
+                        if ip_tok.startswith("fe80:"):
+                            fe80_hits.append(f"{ip_tok}({state_tok})")
+                        elif ip_tok.startswith("fd42:7a68:6f72:6100:"):
+                            fd42_hits.append(f"{ip_tok}({state_tok})")
+                    summary = (
+                        f"ndp({mac_str}): "
+                        f"fe80={','.join(sorted(set(fe80_hits))) or '-'}; "
+                        f"fd42={','.join(sorted(set(fd42_hits))) or '-'}"
+                    )
+                    if summary != self._last_darwin_ndp_diag:
+                        self._last_darwin_ndp_diag = summary
+                        self._log(f"[rdnss] {self._ts()} macOS ndp probe ({reason}): {summary}")
+                    if not fe80_hits and self._target_addrs and self.target_mac is not None:
+                        for a in list(self._target_addrs):
+                            self._ensure_darwin_ndp_pinned(a, "repin")
+            except Exception:
+                pass
+            for cand in candidates:
+                with self._lock:
+                    if self._stop_event.is_set():
+                        return
+                    is_new = self._add_target_addr(cand)
+                if is_new:
+                    self._log(
+                        f"[rdnss] {self._ts()} learned link-local via macOS neighbor probe ({reason}): {cand}"
+                    )
+                    self._send_ra(
+                        cand,
+                        self.router_lifetime,
+                        self.lease_seconds,
+                        valid_lifetime=self.lease_seconds,
+                        preferred_lifetime=self.lease_seconds // 2,
+                        log_ok=True,
+                    )
+
+        threading.Thread(target=_probe, daemon=True, name="zhora-rdnss-darwin-probe").start()
+
     def _add_target_addr(self, candidate: str) -> bool:
         norm = _normalize_ipv6(candidate)
         if not norm or not _is_link_local_ipv6(norm):
@@ -686,6 +843,9 @@ class TargetedRdnssAdvertiser:
             started = self._started and not self._stop_event.is_set()
         if added or started:
             self._log(f"[rdnss] {self._ts()} target MAC bound -> {_TD.format_mac(mac_b)} ({','.join(self._target_addrs) or 'waiting RS'})")
+            if sys.platform == "darwin" and self._iface:
+                for addr in list(self._target_addrs):
+                    self._ensure_darwin_ndp_pinned(addr, "mac-bound")
             if started:
                 self._broadcast_targets(self.router_lifetime, self.lease_seconds, valid_lifetime=self.lease_seconds, preferred_lifetime=self.lease_seconds // 2, log_ok=True)
                 self.trigger_burst("mac-bound", delays=(0.25, 0.75, 1.5, 2.5), immediate=False)
@@ -715,6 +875,8 @@ class TargetedRdnssAdvertiser:
         if not matched:
             return False
         self._log(f"[rdnss] {self._ts()} IN RS src={src}")
+        if sys.platform == "darwin":
+            self._ensure_darwin_ndp_pinned(src, "rs")
         self._send_ra(
             src,
             self.router_lifetime,
@@ -731,12 +893,30 @@ class TargetedRdnssAdvertiser:
         if recv_sock is None:
             return
         recv_sock.settimeout(0.15)
-        next_send = time.monotonic() + self.repeat_seconds
+        periodic_interval = self.repeat_seconds
+        next_send = time.monotonic() + periodic_interval
         while not self._stop_event.is_set():
             try:
                 data, addr = recv_sock.recvfrom(2048)
                 if data and data[0] == ICMPV6_ROUTER_SOLICITATION and addr:
                     self._handle_rs_packet(data, addr[0])
+                elif (
+                    sys.platform == "darwin"
+                    and data
+                    and len(data) >= 24
+                    and data[0] == ICMPV6_NEIGHBOR_SOLICITATION
+                    and addr
+                ):
+                    try:
+                        src = _normalize_ipv6(addr[0])
+                        target = _normalize_ipv6(socket.inet_ntop(socket.AF_INET6, data[8:24]))
+                        if target.startswith("fd42:7a68:6f72:6100:"):
+                            pair = (src, target)
+                            if pair not in self._darwin_ns_seen and len(self._darwin_ns_seen) < 12:
+                                self._darwin_ns_seen.add(pair)
+                                self._log(f"[rdnss] {self._ts()} IN NS src={src} target={target}")
+                    except Exception:
+                        pass
             except socket.timeout:
                 pass
             except OSError:
@@ -767,7 +947,7 @@ class TargetedRdnssAdvertiser:
                 )
                 if should_log:
                     self._last_periodic_log = now
-                next_send = now + self.repeat_seconds
+                next_send = now + periodic_interval
 
     def start(self) -> bool:
         with self._lock:
@@ -801,6 +981,11 @@ class TargetedRdnssAdvertiser:
                 sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_UNICAST_HOPS, 255)
                 sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 255)
                 sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, struct.pack("I", ifindex))
+                if sys.platform == "darwin":
+                    try:
+                        sock.setsockopt(socket.IPPROTO_IPV6, _DARWIN_IPV6_BOUND_IF, struct.pack("I", ifindex))
+                    except OSError:
+                        pass
                 if os.name == "nt":
                     self._src_link_local = link_local_ipv6
                     self._manual_checksum = False
@@ -859,11 +1044,21 @@ class TargetedRdnssAdvertiser:
                 if ula_added
                 else f"{dns_ipv6}%{iface}"
             )
+            slla_tag = ""
+            if sys.platform == "darwin":
+                slla_tag = (
+                    ", slla=omitted(redacted)"
+                    if src_mac == _DARWIN_REDACTED_MAC
+                    else f", slla={_TD.format_mac(src_mac)}"
+                )
             self._log(
                 f"[*] Локальный IPv6 RDNSS активен для {targets_label} "
-                f"(DNS -> {mode_label}, rlt={self.router_lifetime}s, ttl={self.lease_seconds}s)"
+                f"(DNS -> {mode_label}, rlt={self.router_lifetime}s, ttl={self.lease_seconds}s{slla_tag})"
             )
             if self._target_addrs:
+                if sys.platform == "darwin":
+                    for addr in list(self._target_addrs):
+                        self._ensure_darwin_ndp_pinned(addr, "start")
                 self._broadcast_targets(
                     self.router_lifetime,
                     self.lease_seconds,
@@ -875,6 +1070,8 @@ class TargetedRdnssAdvertiser:
             self._thread.start()
         if os.name == "nt" and self.target_mac is not None:
             self._schedule_win_neighbor_probe("start")
+        elif sys.platform == "darwin" and self.target_mac is not None:
+            self._schedule_darwin_neighbor_probe("start")
         return True
 
     def stop(self) -> None:
@@ -902,6 +1099,10 @@ class TargetedRdnssAdvertiser:
             except OSError:
                 pass
             self._sock = None
+        if sys.platform == "darwin" and self._iface and self._darwin_pinned_ndp:
+            for addr in list(self._darwin_pinned_ndp):
+                unpin_darwin_ndp_neighbor(addr, self._iface)
+            self._darwin_pinned_ndp.clear()
         if self._ula_added:
             remove_ula_aliases(self._iface, self._ula_ips or ULA_SERVER_IPS, ULA_PREFIX_LEN)
             self._ula_added = False

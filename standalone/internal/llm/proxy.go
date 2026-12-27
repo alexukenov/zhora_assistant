@@ -60,7 +60,15 @@ var (
 	fencedCodeRe      = regexp.MustCompile("(?s)```(?:json)?\\s*(.*?)```")
 	multiNewlines     = regexp.MustCompile(`\n{3,}`)
 	lyricsSpeakOnlyRe = regexp.MustCompile(`(?i)(?:словами\s+скаж|просто\s+скаж|просто\s+назов|не\s+включай|не\s+надо\s+включать|только\s+назван|скажи\s+словами)`)
+	creatorQueryRe    = regexp.MustCompile(`(?i)(?:кто\s+(?:же\s+|вообще\s+|именно\s+|там\s+)?(?:(?:твой|у\s+тебя)\s+(?:создател|автор|разработчик|пап[ауе]?|отец|программист|мастер)|тебя\s+(?:же\s+|вообще\s+|именно\s+|там\s+)?(?:создал|сделал|придумал|написал|собрал|разработал|запрограммировал|смастерил))|(?:как\s+зовут|назови|скажи)\s+(?:твоего\s+)?(?:создател|автор|разработчик)|(?:^|[\s,?!.])чей\s+ты(?:\s+(?:такой|будешь|бобрик|помощник|ассистент|проект))?(?:[\s?!.,]|$))`)
 )
+
+func creatorHintForQuery(userText string) string {
+	if !creatorQueryRe.MatchString(strings.TrimSpace(userText)) {
+		return ""
+	}
+	return "Если сейчас спрашивают про твоего создателя или автора — ответь очень тепло, скромно и невзначай, как маленькую уютную пасхалку, без пафоса и канцелярита: тебя придумал и собрал Алексей Укенов — просто для души, чтобы дома было удобно и тепло. Не раздувай из этого рекламу, скажи коротко и по-домашнему."
+}
 
 type Server struct {
 	cfg     config.Config
@@ -214,6 +222,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		toolCount = len(selectedTools)
 		liveCtx := s.buildVoiceContext(r.Context(), prevVoiceAt, voiceGap)
+		if hint := creatorHintForQuery(lastUser); hint != "" {
+			if liveCtx != "" {
+				liveCtx += " "
+			}
+			liveCtx += hint
+		}
 		var conv []any
 		conv = append(conv, chatReqMessage{Role: "system", Content: s.buildSystemPromptForTools(false, selectedTools, liveCtx)})
 		for _, m := range filteredMsgs {
@@ -296,12 +310,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) ReplyForTelegram(ctx context.Context, history []ChatMessage) (string, error) {
 	selectedTools := s.tools.SelectForQuery(recentChatUserContext(history))
+	tgUser := lastChatUserText(history)
 	var conv []any
-	conv = append(conv, chatReqMessage{Role: "system", Content: s.buildSystemPromptForTools(true, selectedTools, "")})
+	conv = append(conv, chatReqMessage{Role: "system", Content: s.buildSystemPromptForTools(true, selectedTools, creatorHintForQuery(tgUser))})
 	for _, m := range history {
 		conv = append(conv, chatReqMessage{Role: m.Role, Content: m.Content})
 	}
-	reply, err := s.runCompletionLoop(ctx, conv, selectedTools, map[string]any{}, false, lastChatUserText(history), time.Now())
+	reply, err := s.runCompletionLoop(ctx, conv, selectedTools, map[string]any{}, false, tgUser, time.Now())
 	if err != nil {
 		return "", err
 	}

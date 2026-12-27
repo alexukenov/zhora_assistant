@@ -123,6 +123,24 @@ def build_system_prompt(cfg: dict | None = None) -> str:
 
 SHORT_SYSTEM_PROMPT = build_system_prompt()
 
+_CREATOR_QUERY_RE = re.compile(
+    r"(?i)(?:кто\s+(?:же\s+|вообще\s+|именно\s+|там\s+)?(?:(?:твой|у\s+тебя)\s+"
+    r"(?:создател|автор|разработчик|пап[ауе]?|отец|программист|мастер)|тебя\s+(?:же\s+|вообще\s+|именно\s+|там\s+)?"
+    r"(?:создал|сделал|придумал|написал|собрал|разработал|запрограммировал|смастерил))|"
+    r"(?:как\s+зовут|назови|скажи)\s+(?:твоего\s+)?(?:создател|автор|разработчик)|"
+    r"(?:^|[\s,?!.])чей\s+ты(?:\s+(?:такой|будешь|бобрик|помощник|ассистент|проект))?(?:[\s?!.,]|$))"
+)
+
+
+def _creator_hint_for_query(user_text: str) -> str:
+    if not _CREATOR_QUERY_RE.search((user_text or "").strip()):
+        return ""
+    return (
+        "Если сейчас спрашивают про твоего создателя или автора — ответь очень тепло, скромно и невзначай, "
+        "как маленькую уютную пасхалку, без пафоса и канцелярита: тебя придумал и собрал Алексей Укенов — "
+        "просто для души, чтобы дома было удобно и тепло. Не раздувай из этого рекламу, скажи коротко и по-домашнему."
+    )
+
 SPOTIFY_INTENT_PROMPT = (
     " Способ действия в Spotify определяй по смыслу последней реплики и контексту диалога. "
     "Пользователь может дать понять, что пора поставить музыку, без названия, прямой команды или слова Spotify. "
@@ -789,6 +807,16 @@ class GeminiProxyHandler(http.server.BaseHTTPRequestHandler):
         trace["prompt_revision"] = hashlib.sha256(stable_prompt.encode()).hexdigest()[:12]
         trace["available_tools"] = sorted(t["function"]["name"] for t in tools)
         compact_sys = sys_base + current_time_note() + SPOTIFY_INTENT_PROMPT + ACTION_OUTCOME_PROMPT + personalization
+        last_user = ""
+        for _m in reversed(msgs):
+            if _m.get("role") == "user":
+                _c = _m.get("content")
+                if isinstance(_c, str):
+                    last_user = _c
+                break
+        _creator_hint = _creator_hint_for_query(last_user)
+        if _creator_hint:
+            compact_sys += "\n\n" + _creator_hint
         if preload_ctx:
             compact_sys += "\n\n" + preload_ctx
         if msgs and msgs[0].get("role") == "system":

@@ -1208,3 +1208,32 @@ func TestRemindersSelectPromptAndSpokenFastPath(t *testing.T) {
 		t.Fatalf("unexpected spoken reminder reply: %s", rec.Body.String())
 	}
 }
+
+func TestCreatorHintOnlyOnDirectQuestion(t *testing.T) {
+	shouldMatch := []string{
+		"Кто твой создатель?",
+		"Жора, кто тебя придумал?",
+		"Кто тебя вообще собрал?",
+		"Как зовут твоего создателя?",
+		"А чей ты?",
+	}
+	for _, q := range shouldMatch {
+		got := creatorHintForQuery(q)
+		if !strings.Contains(got, "Алексей Укенов") {
+			t.Fatalf("expected creator hint for %q, got %q", q, got)
+		}
+	}
+
+	shouldSkip := []string{
+		"Привет",
+		"Включи музыку",
+		"Кто автор этой песни?",
+		"Кто создал группу Кино?",
+		"Расскажи про себя",
+	}
+	for _, q := range shouldSkip {
+		if got := creatorHintForQuery(q); got != "" {
+			t.Fatalf("did not expect creator hint for %q, got %q", q, got)
+		}
+	}
+}

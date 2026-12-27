@@ -461,6 +461,88 @@ class TargetedDhcpServer:
         tname = type_names.get(msg_type, f"TYPE{msg_type}")
         src_str = f"{src_addr[0]}:{src_addr[1]}" if src_addr else "-"
         ts = self._ts()
+        if sys.platform == "darwin" and msg_type in (DHCP_DISCOVER, DHCP_REQUEST):
+            if msg_type == DHCP_DISCOVER:
+                reply = build_dhcp_reply(
+                    pkt,
+                    DHCP_OFFER,
+                    offer_ip=self.target_ip,
+                    server_ip=self.local_ip,
+                    gateway_ip=self.gateway_ip,
+                    dns_ip=self.local_ip,
+                    lease_seconds=self.lease_seconds,
+                )
+                sent, errs = self._send_reply(reply, pkt)
+                self._log(
+                    f"[dhcp] {ts} IN {tname} src={src_str} xid={pkt['xid']:#x} "
+                    f"req={pkt.get('requested_ip') or '-'} srv={pkt.get('server_id') or '-'} "
+                    f"ciaddr={pkt.get('ciaddr') or '-'}"
+                )
+                self._log_send_result(ts, f"OFFER -> {self.target_ip} (DNS={self.local_ip})", sent, errs)
+                if callable(self._on_activity):
+                    try:
+                        self._on_activity(tname)
+                    except Exception:
+                        pass
+                return
+
+            req_ip = str(pkt.get("requested_ip") or "").strip()
+            ciaddr = str(pkt.get("ciaddr") or "").strip()
+            seen_ip = req_ip if _is_ipv4(req_ip) else (ciaddr if _is_ipv4(ciaddr) else "")
+            if seen_ip:
+                self._last_dhcp_ip_update = _time.monotonic()
+            ip_changed = bool(seen_ip and seen_ip != self.target_ip)
+            if ip_changed:
+                self.target_ip = seen_ip
+            sid = pkt.get("server_id") or ""
+            if sid and sid != self.local_ip:
+                self._log(
+                    f"[dhcp] {ts} IN {tname} src={src_str} xid={pkt['xid']:#x} "
+                    f"req={pkt.get('requested_ip') or '-'} srv={pkt.get('server_id') or '-'} "
+                    f"ciaddr={pkt.get('ciaddr') or '-'}"
+                )
+                if ip_changed:
+                    self._log(f"[dhcp] {ts} target_ip updated -> {seen_ip}")
+                self._log(
+                    f"[dhcp] {ts} роутер {sid} ответил быстрее — попробуй перезагрузить колонку ещё раз "
+                    "или используй «Через роутер (DNS)»"
+                )
+                if callable(self._on_activity):
+                    try:
+                        self._on_activity(tname)
+                    except Exception:
+                        pass
+                return
+            reply = build_dhcp_reply(
+                pkt,
+                DHCP_ACK,
+                offer_ip=self.target_ip,
+                server_ip=self.local_ip,
+                gateway_ip=self.gateway_ip,
+                dns_ip=self.local_ip,
+                lease_seconds=self.lease_seconds,
+            )
+            sent, errs = self._send_reply(reply, pkt)
+            self._log(
+                f"[dhcp] {ts} IN {tname} src={src_str} xid={pkt['xid']:#x} "
+                f"req={pkt.get('requested_ip') or '-'} srv={pkt.get('server_id') or '-'} "
+                f"ciaddr={pkt.get('ciaddr') or '-'}"
+            )
+            if ip_changed:
+                self._log(f"[dhcp] {ts} target_ip updated -> {seen_ip}")
+            self._log_send_result(
+                ts,
+                f"ACK -> {self.target_ip} (DNS={self.local_ip}, lease={self.lease_seconds}s)",
+                sent,
+                errs,
+            )
+            if callable(self._on_activity):
+                try:
+                    self._on_activity(tname)
+                except Exception:
+                    pass
+            return
+
         self._log(
             f"[dhcp] {ts} IN {tname} src={src_str} xid={pkt['xid']:#x} "
             f"req={pkt.get('requested_ip') or '-'} srv={pkt.get('server_id') or '-'} "

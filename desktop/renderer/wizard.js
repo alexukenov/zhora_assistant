@@ -3451,6 +3451,17 @@
           </div>
           <div class="reset-steps">${br.getResetStepsHtml(guide.id)}</div>
           <div class="reset-footer"><span class="reset-footer-dot" aria-hidden="true"></span><span>Окно не закрывай — как только подключишь колонку к Wi-Fi, я сам продолжу.</span></div>
+          ${(readyElapsedSec >= 90 || (s.dhcp_router_faster && readyElapsedSec >= 45) || (isWin && !s.l2_dns_active && readyElapsedSec >= 45)) ? `
+            <details class="subtle-details" style="margin-top:10px">
+              <summary>Если после сброса колонка не подхватилась…</summary>
+              <div class="details-body">
+                ${isWin && !s.l2_dns_active ? `<p class="muted sm" style="margin:0 0 8px">На Windows без драйвера Npcap (npcap.com) надёжнее всего подключить колонку напрямую к Wi-Fi компьютера.</p>` : ""}
+                <div class="action-row compact">
+                  ${isWin ? `<button type="button" class="btn primary sm" id="wizStartHotspot">Через Wi-Fi компьютера</button>` : ""}
+                  <button type="button" class="btn secondary sm" id="wizOpenRouterHelp">Настроить через роутер</button>
+                </div>
+              </div>
+            </details>` : ""}
         </div>`;
     } else if (isWin && s.dns_blocked_locally) {
       pct = 6;
@@ -3688,8 +3699,7 @@
     } else {
       updateChaptersLockState();
       setFooter({
-        prevVisible: !isFlashLocked(),
-        prevText: "← К поиску",
+        prevVisible: false,
         secText: "Отменить",
         secHandler: async () => {
           await br.api("POST", "/api/provision/stand/stop").catch(() => {});

@@ -2394,8 +2394,18 @@ class RootStandController:
         rdnss_ra_sent = len(re.findall(r"\[rdnss\].*\b(?:RA|burst)\b", stand_delta, re.I))
         rdnss_ipv6_dns_seen = any("fd42:7a68:6f72:6100:" in ln.lower() for ln in dns_lines)
         dhcp_ack_seen = bool(re.search(r"\[dhcp\].*\bACK ->", stand_delta))
-        dhcp_router_faster = "[dhcp] роутер" in stand_delta
-        server_ready = ("DNS сервер слушает" in stand_delta) and not bind_errors
+        l2_dns_active = "[l2-dns] активен для" in stand_delta
+        dhcp_router_faster = bool(re.search(r"\[dhcp\][^\n]*роутер\s+\S+\s+ответил быстрее", stand_delta))
+        has_dns = ("DNS сервер слушает" in stand_delta) or (
+            sys.platform == "darwin" and "DNS6 ULA-сокеты слушают" in stand_delta
+        )
+        if sys.platform == "darwin" and has_dns:
+            fatal_bind_errors = [ln for ln in bind_errors if "Ошибка запуска DNS" not in ln]
+            server_ready = has_dns and not fatal_bind_errors
+            bind_errors_for_warnings = fatal_bind_errors
+        else:
+            server_ready = ("DNS сервер слушает" in stand_delta) and not bind_errors
+            bind_errors_for_warnings = bind_errors
 
         dns_blocked_locally = False
         if os.name == "nt" and self._running and server_ready and not self._adb_detected and own_ip:
@@ -2411,7 +2421,7 @@ class RootStandController:
             dns_blocked_locally = self._dns_blocked_locally
 
         warnings = list(self._port_warnings)
-        for be in bind_errors + dhcp_errors:
+        for be in bind_errors_for_warnings + dhcp_errors:
             if be not in warnings:
                 warnings.append(be)
 
@@ -2428,6 +2438,7 @@ class RootStandController:
             "rdnss_ipv6_dns_seen": rdnss_ipv6_dns_seen,
             "dhcp_ack_seen": dhcp_ack_seen,
             "dhcp_router_faster": dhcp_router_faster,
+            "l2_dns_active": l2_dns_active,
             "dns_blocked_locally": dns_blocked_locally,
             "tls_cert_rejected": tls_cert_rejected,
             "tls_cert_reason": tls_cert_reason,
