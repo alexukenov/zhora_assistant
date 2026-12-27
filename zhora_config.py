@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 APP_NAME = "StationZhora"
 APP_TITLE = "Станция Жора"
 _DEFAULT_APP_VERSION = "1.0.0-beta.1"
-_DEFAULT_APP_VERSION_CODE = 10001
+_DEFAULT_APP_VERSION_CODE = 10002
 _DEFAULT_APP_CHANNEL = "beta"
 
 
