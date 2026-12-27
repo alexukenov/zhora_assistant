@@ -1829,6 +1829,7 @@ class RootStandController:
         dhcp_target_ip: str = "",
         dhcp_target_mac: str = "",
         gateway_ip: str = "",
+        win_l2_arp: bool = False,
     ) -> list[str]:
         if getattr(sys, "frozen", False):
             cmd = [sys.executable, "--run-equasar", "--dns"]
@@ -1837,6 +1838,8 @@ class RootStandController:
             cmd = [sys.executable, str(script), "--dns"]
         if mode == "downgrade":
             cmd.append("--downgrade")
+        if win_l2_arp:
+            cmd.append("--win-l2-arp")
         if dhcp_target_ip:
             cmd.extend(["--dhcp-target-ip", dhcp_target_ip])
             if dhcp_target_mac:
@@ -2064,11 +2067,17 @@ class RootStandController:
             self._stop_event.clear()
             self._running = True
 
+        use_win_l2_arp = False
+        if _is_windows_platform():
+            win_caps = detect_windows_network_capabilities()
+            use_win_l2_arp = not bool(win_caps.get("wifi_available") or win_caps.get("hotspot_supported"))
+
         cmd = self._equasar_cmd(
             norm_mode,
             dhcp_target_ip=target_ip if use_dhcp else "",
             dhcp_target_mac=target_mac if use_dhcp else "",
             gateway_ip=gateway_ip if use_dhcp else "",
+            win_l2_arp=use_win_l2_arp,
         )
         mode_note = f" (DHCP :67 для {target_ip})" if use_dhcp else ""
         self._log(f"Запуск стенда eQuasar (режим: {norm_mode}){mode_note}...")
@@ -2596,16 +2605,29 @@ Write-Output ("WIFI=" + ([int]$hasWifi) + "|HOTSPOT=" + ([int]$canHotspot))
 
 
 def fetch_latest_npcap_url() -> str:
-    """Resolve latest official Npcap installer URL from npcap.com, with pinned fallback."""
+    """Resolve latest official Npcap installer URL from npcap.com, with VPN fallback."""
+    def _parse(raw_bytes: bytes) -> str:
+        html = raw_bytes.decode("utf-8", "ignore")
+        m = _NPCAP_EXE_URL_RE.search(html)
+        return ("https://npcap.com" + m.group(1)) if m else ""
+
     try:
         req = urllib.request.Request(_NPCAP_DOWNLOAD_PAGE, headers={"User-Agent": "StationZhora/1.0"})
         with urllib.request.urlopen(req, timeout=6) as resp:
-            html = resp.read(256_000).decode("utf-8", "ignore")
-        m = _NPCAP_EXE_URL_RE.search(html)
-        if m:
-            return "https://npcap.com" + m.group(1)
+            found = _parse(resp.read(256_000))
+            if found:
+                return found
     except Exception:
         pass
+    if ZAPPVPN.APP_VPN.get_proxy_url():
+        try:
+            req_fb = urllib.request.Request(_NPCAP_DOWNLOAD_PAGE, headers={"User-Agent": "StationZhora/1.0"})
+            with ZAPPVPN.open_url(req_fb, timeout=8, prefer_proxy=True) as resp:
+                found = _parse(resp.read(256_000))
+                if found:
+                    return found
+        except Exception:
+            pass
     return _NPCAP_FALLBACK_URLS[0]
 
 
@@ -2624,17 +2646,25 @@ def install_windows_npcap() -> dict[str, Any]:
     exe_path = Path(tempfile.gettempdir()) / "zhora-npcap-setup.exe"
     used_url = ""
     for url in candidates:
+        data = b""
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "StationZhora/1.0"})
             with urllib.request.urlopen(req, timeout=25) as resp:
                 data = resp.read(16 * 1024 * 1024)
-            if len(data) < 100_000 or data[:2] != b"MZ":
-                continue
-            exe_path.write_bytes(data)
-            used_url = url
-            break
         except Exception:
+            data = b""
+        if (len(data) < 100_000 or data[:2] != b"MZ") and ZAPPVPN.APP_VPN.get_proxy_url():
+            try:
+                req_fb = urllib.request.Request(url, headers={"User-Agent": "StationZhora/1.0"})
+                with ZAPPVPN.open_url(req_fb, timeout=25, prefer_proxy=True) as resp:
+                    data = resp.read(16 * 1024 * 1024)
+            except Exception:
+                data = b""
+        if len(data) < 100_000 or data[:2] != b"MZ":
             continue
+        exe_path.write_bytes(data)
+        used_url = url
+        break
 
     if not used_url:
         return {

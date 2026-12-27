@@ -95,6 +95,13 @@
   let flashHotspotError = "";
   let flashHotspotAutoTried = false;
   let flashHotspotStopped = false;
+  let flashEthNpcapState = "";
+  let flashEthNpcapError = "";
+  let flashEthNpcapOpenUrl = "";
+  let flashExpertOpen = false;
+  let flashStuckOpen = false;
+  let flashRtrUserDraft = "admin";
+  let flashRtrPassDraft = "";
   let spotifyOAuthTimer = null;
   let tgPollTimer = null;
   let locSearchTimer = null;
@@ -303,6 +310,13 @@
     flashHotspotError = "";
     flashHotspotAutoTried = false;
     flashHotspotStopped = false;
+    flashEthNpcapState = "";
+    flashEthNpcapError = "";
+    flashEthNpcapOpenUrl = "";
+    flashExpertOpen = false;
+    flashStuckOpen = false;
+    flashRtrUserDraft = "admin";
+    flashRtrPassDraft = "";
     flashLastError = "";
     flashLastJob = null;
     flashLastStand = null;
@@ -3181,6 +3195,13 @@
     flashHotspotError = "";
     flashHotspotAutoTried = false;
     flashHotspotStopped = false;
+    flashEthNpcapState = "";
+    flashEthNpcapError = "";
+    flashEthNpcapOpenUrl = "";
+    flashExpertOpen = false;
+    flashStuckOpen = false;
+    flashRtrUserDraft = "admin";
+    flashRtrPassDraft = "";
     flashLastError = "";
     flashLastJob = null;
     flashLastStand = null;
@@ -3249,6 +3270,38 @@
         if (standRes.server_ready && !flashStandReadyAt) {
           flashStandReadyAt = Date.now();
         }
+        if (standRes.l2_dns_active && flashEthNpcapState) {
+          flashEthNpcapState = "";
+          flashEthNpcapError = "";
+        }
+        const ethOnlyWin =
+          br.bootInfo?.platform === "win32" &&
+          !Boolean(standRes.wifi_available || standRes.hotspot_supported);
+        if (
+          ethOnlyWin &&
+          flashEthNpcapState === "installing" &&
+          standRes.npcap_installed &&
+          !standRes.l2_dns_active
+        ) {
+          flashForceResetGuide = true;
+          flashEthNpcapState = "restarting";
+          renderFlashUI(body);
+          const restartIp = (selectedSpeaker?.ip || br.getConfig()?.station?.ip || "").trim();
+          const restartMac = selectedSpeaker?.mac || br.getConfig()?.station?.mac || "";
+          await br.api("POST", "/api/provision/stand/stop").catch(() => {});
+          const restarted = await br.api("POST", "/api/provision/stand/start", {
+            mode: "activate",
+            ip: restartIp,
+            dhcp_auto: true,
+            mac: restartMac,
+            target_mac: restartMac,
+          }).catch(() => null);
+          if (restarted?.status) flashLastStand = { ok: true, ...restarted.status };
+          flashEthNpcapState = "";
+          flashEthNpcapError = "";
+          flashStandReadyAt = Date.now();
+          br.toast("Драйвер установлен — автоперехват включён!", "ok");
+        }
       }
       if (jobRes?.ok) flashLastJob = jobRes;
 
@@ -3272,10 +3325,68 @@
           await br.api("POST", "/api/provision/stand/stop").catch(() => {});
         }
       }
-      renderFlashUI(body);
+      renderFlashUI(body, { fromPoll: true });
     } catch {
       // silent transient poll issue
     }
+  }
+
+  function getNpcapInstallStepsHtml() {
+    return `<div class="reset-steps" style="margin-top:10px;margin-bottom:12px">
+      <div class="reset-step-card">
+        <div class="reset-step-art">
+          <span class="reset-step-num">1</span>
+          <svg viewBox="0 0 180 78" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <rect x="28" y="10" width="124" height="58" rx="6" fill="#1e1b18" stroke="rgba(255,240,222,0.18)" stroke-width="1.2"/>
+            <rect x="28" y="10" width="124" height="14" rx="6" fill="#2c2620"/>
+            <text x="38" y="20" font-size="7.5" fill="#d6cbbd" font-family="sans-serif">Npcap Setup</text>
+            <rect x="38" y="30" width="84" height="4" rx="2" fill="rgba(255,240,222,0.2)"/>
+            <rect x="38" y="38" width="68" height="4" rx="2" fill="rgba(255,240,222,0.12)"/>
+            <rect x="92" y="49" width="48" height="13" rx="4" fill="#eb953e"/>
+            <text x="116" y="58" font-size="7.5" font-weight="700" text-anchor="middle" fill="#18130e" font-family="sans-serif">I Agree</text>
+            <path d="M138 18 l5 2.2 v4.5 c0 3.2 -2.1 5.4 -5 6.8 c-2.9 -1.4 -5 -3.6 -5 -6.8 v-4.5 z" fill="#4dc484"/>
+            <text x="138" y="28" font-size="7" font-weight="700" text-anchor="middle" fill="#141815" font-family="sans-serif">✓</text>
+          </svg>
+        </div>
+        <div class="reset-step-title">Разреши запуск и прими условия</div>
+        <div class="reset-step-desc">Жора сам скачает и откроет установщик. В окне Windows нажми «Да», а затем «I Agree».</div>
+      </div>
+      <div class="reset-step-card">
+        <div class="reset-step-art">
+          <span class="reset-step-num">2</span>
+          <svg viewBox="0 0 180 78" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <rect x="28" y="10" width="124" height="58" rx="6" fill="#1e1b18" stroke="rgba(255,240,222,0.18)" stroke-width="1.2"/>
+            <rect x="28" y="10" width="124" height="14" rx="6" fill="#2c2620"/>
+            <text x="38" y="20" font-size="7.5" fill="#d6cbbd" font-family="sans-serif">Installation Options</text>
+            <rect x="38" y="29" width="7" height="7" rx="1.5" fill="#2c2620" stroke="rgba(255,240,222,0.28)"/>
+            <rect x="49" y="31" width="60" height="3.5" rx="1.5" fill="rgba(255,240,222,0.18)"/>
+            <rect x="38" y="39" width="7" height="7" rx="1.5" fill="#4dc484"/>
+            <text x="41.5" y="44.8" font-size="6.5" font-weight="700" text-anchor="middle" fill="#141815" font-family="sans-serif">✓</text>
+            <rect x="49" y="41" width="74" height="3.5" rx="1.5" fill="rgba(255,240,222,0.22)"/>
+            <rect x="92" y="50" width="48" height="13" rx="4" fill="#eb953e"/>
+            <text x="116" y="59" font-size="7.5" font-weight="700" text-anchor="middle" fill="#18130e" font-family="sans-serif">Install</text>
+          </svg>
+        </div>
+        <div class="reset-step-title">Галочки не меняй — жми Install</div>
+        <div class="reset-step-desc">Все нужные пункты уже выбраны по умолчанию. Просто нажми «Install».</div>
+      </div>
+      <div class="reset-step-card">
+        <div class="reset-step-art">
+          <span class="reset-step-num">3</span>
+          <svg viewBox="0 0 180 78" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <rect x="28" y="10" width="124" height="58" rx="6" fill="#1e1b18" stroke="rgba(255,240,222,0.18)" stroke-width="1.2"/>
+            <rect x="28" y="10" width="124" height="14" rx="6" fill="#2c2620"/>
+            <text x="38" y="20" font-size="7.5" fill="#d6cbbd" font-family="sans-serif">Completed</text>
+            <rect x="38" y="33" width="104" height="8" rx="4" fill="rgba(255,240,222,0.1)"/>
+            <rect x="38" y="33" width="104" height="8" rx="4" fill="#4dc484"/>
+            <rect x="84" y="49" width="58" height="13" rx="4" fill="#4dc484"/>
+            <text x="113" y="58" font-size="7" font-weight="700" text-anchor="middle" fill="#141815" font-family="sans-serif">Next → Finish</text>
+          </svg>
+        </div>
+        <div class="reset-step-title">Дождись конца и нажми Finish</div>
+        <div class="reset-step-desc">После «Next» и «Finish» Жора сам увидит драйвер и сразу включит автоперехват.</div>
+      </div>
+    </div>`;
   }
 
   async function startHotspotAuto(body) {
@@ -3318,7 +3429,13 @@
     renderFlashUI(body);
   }
 
-  function renderFlashUI(body) {
+  function renderFlashUI(body, opts = {}) {
+    if (opts?.fromPoll) {
+      const activeId = document.activeElement?.id || "";
+      if (["wizRtrUser", "wizRtrPass", "wizResetModelSel"].includes(activeId)) {
+        return;
+      }
+    }
     const br = B();
     const s = flashLastStand || {};
     const j = flashLastJob || {};
@@ -3529,9 +3646,53 @@
               </div>
             </div>`;
         }
+      } else if (isWin && !winHasWifi) {
+        if (s.l2_dns_active) {
+          winBannerHtml = `
+            <div class="notice ok" style="margin-top:12px">
+              <div class="notice-title">Готово! Автоперехват включён</div>
+              <p class="muted small" style="margin:6px 0 0">Теперь заверши сброс и подключи колонку к Wi-Fi в «Доме с Алисой».</p>
+            </div>`;
+        } else if (flashEthNpcapState === "downloading") {
+          winBannerHtml = `
+            <div class="wiz-recovery-box" style="margin-top:12px">
+              <div class="wiz-recovery-title">Скачиваю компонент Npcap…</div>
+              <p>Секунду — загружаю установщик автоматически, на сайт заходить не нужно.</p>
+              ${getNpcapInstallStepsHtml()}
+            </div>`;
+        } else if (flashEthNpcapState === "installing") {
+          winBannerHtml = `
+            <div class="wiz-recovery-box" style="margin-top:12px">
+              <div class="wiz-recovery-title">Заверши установку Npcap</div>
+              <p>Окно Жоры не закрывай — как только нажмёшь «Finish», я сам продолжу.</p>
+              ${getNpcapInstallStepsHtml()}
+              <div class="action-row compact">
+                <button type="button" class="btn primary sm" id="wizEthCheckNpcap">Проверить установку</button>
+              </div>
+            </div>`;
+        } else if (flashEthNpcapState === "restarting") {
+          winBannerHtml = `
+            <div class="wiz-recovery-box" style="margin-top:12px">
+              <div class="wiz-recovery-title">Автоперехват включается…</div>
+              <p>Перезапускаю локальный стенд. Через пару секунд можно завершать сброс колонки.</p>
+            </div>`;
+        } else {
+          winBannerHtml = `
+            <div class="wiz-recovery-box" style="margin-top:12px">
+              <div class="wiz-recovery-title">Сначала установи компонент Npcap (1 раз)</div>
+              <p>Установи небольшой сетевой компонент (~1 МБ) — Жора сам откроет установщик и продолжит настройку:</p>
+              ${getNpcapInstallStepsHtml()}
+              ${flashEthNpcapError ? `<p class="small" style="color:var(--err, #ff7b72);margin-top:2px">${esc(flashEthNpcapError)}</p>` : ""}
+              <div class="action-row compact">
+                <button type="button" class="btn primary sm" id="wizEthInstallNpcap">Установить Npcap</button>
+                ${flashEthNpcapState === "error" ? `<button type="button" class="btn ghost sm" id="wizEthOpenNpcap">Скачать вручную</button>` : ""}
+              </div>
+              <p class="muted small" style="margin:10px 0 0">💡 Или настрой колонку один раз с ноутбука с Wi-Fi — там это не понадобится.</p>
+            </div>`;
+        }
       }
 
-      const showExpertRouter = readyElapsedSec >= 90 || (isWin && !winHasWifi && readyElapsedSec >= 45);
+      const showExpertRouter = readyElapsedSec >= 90 || (isWin && !winHasWifi && (s.dhcp_router_faster || readyElapsedSec >= 45));
       extraHtml = `
         ${winBannerHtml}
         <div class="notice warn" style="margin-top:12px">
@@ -3548,7 +3709,7 @@
           <div class="reset-footer"><span class="reset-footer-dot" aria-hidden="true"></span><span>Окно не закрывай — как только подключишь колонку к Wi-Fi, я сам продолжу.</span></div>
         </div>
         ${showExpertRouter ? `
-          <details class="subtle-details" style="margin-top:12px">
+          <details id="wizExpertDetails" class="subtle-details" style="margin-top:12px" ${flashExpertOpen ? "open" : ""}>
             <summary>Для опытных пользователей</summary>
             <div class="details-body">
               <p class="muted small" style="margin-bottom:8px">Если временная сеть недоступна или колонка не подхватывается, можно временно прописать DNS на роутере (с автоматическим откатом).</p>
@@ -3595,7 +3756,7 @@
             <div class="wiz-recovery-title">Выдерни питание колонки на 5 секунд и включи обратно</div>
             <p>Колонка уже видит наш сервер, но обращается за настройкой только при включении. Окно не закрывай — после включения всё продолжится само.</p>
             ${readyElapsedSec >= 75 ? `
-              <details class="subtle-details" style="margin-top:10px">
+              <details id="wizStuckDetails" class="subtle-details" style="margin-top:10px" ${flashStuckOpen ? "open" : ""}>
                 <summary>Если перезагрузка не помогла больше минуты…</summary>
                 <div class="details-body">
                   <div class="action-row compact">
@@ -3618,7 +3779,7 @@
             <div class="wiz-recovery-title">Выдерни питание колонки на 5 секунд и включи обратно</div>
             <p>Окно не закрывай — как только колонка загрузится, я автоматически продолжу настройку.</p>
             ${readyElapsedSec >= 75 ? `
-              <details class="subtle-details" style="margin-top:10px">
+              <details id="wizStuckDetails" class="subtle-details" style="margin-top:10px" ${flashStuckOpen ? "open" : ""}>
                 <summary>Если перезагрузка не помогла больше минуты…</summary>
                 <div class="details-body">
                   <div class="action-row compact">
@@ -3653,8 +3814,8 @@
           <div class="wiz-card-title">Автонастройка роутера (с откатом в 1 клик)</div>
           <p class="muted small" style="margin-bottom:10px">Введи пароль с наклейки снизу роутера. После установки колонки я сам верну исходный DNS.</p>
           <div class="field-grid">
-            <div class="field"><label for="wizRtrUser">Логин</label><input type="text" id="wizRtrUser" value="admin" /></div>
-            <div class="field"><label for="wizRtrPass">Пароль</label>${secretInputHtml({ id: "wizRtrPass", placeholder: "С наклейки роутера" })}</div>
+            <div class="field"><label for="wizRtrUser">Логин</label><input type="text" id="wizRtrUser" value="${esc(flashRtrUserDraft || "admin")}" /></div>
+            <div class="field"><label for="wizRtrPass">Пароль</label>${secretInputHtml({ id: "wizRtrPass", placeholder: "С наклейки роутера", value: flashRtrPassDraft || "" })}</div>
           </div>
           <div class="action-row compact">
             <button type="button" class="btn primary sm" id="wizApplyRouter">Настроить роутер</button>
@@ -3701,6 +3862,18 @@
     body.scrollTop = prevScroll;
 
     // Bind dynamic handlers
+    $("#wizExpertDetails", body)?.addEventListener("toggle", (e) => {
+      flashExpertOpen = Boolean(e.currentTarget.open);
+    });
+    $("#wizStuckDetails", body)?.addEventListener("toggle", (e) => {
+      flashStuckOpen = Boolean(e.currentTarget.open);
+    });
+    $("#wizRtrUser", body)?.addEventListener("input", (e) => {
+      flashRtrUserDraft = e.target.value;
+    });
+    $("#wizRtrPass", body)?.addEventListener("input", (e) => {
+      flashRtrPassDraft = e.target.value;
+    });
     $("#wizResetModelSel", body)?.addEventListener("change", (e) => {
       flashResetModelOverride = e.target.value;
       renderFlashUI(body);
@@ -3792,6 +3965,51 @@
     $("#wizOpenHotspotSettings", body)?.addEventListener("click", () => {
       br.openExternal("ms-settings:network-mobilehotspot");
     });
+    $("#wizEthInstallNpcap", body)?.addEventListener("click", async () => {
+      flashEthNpcapState = "downloading";
+      flashEthNpcapError = "";
+      renderFlashUI(body);
+      try {
+        const res = await br.api("POST", "/api/provision/npcap/install", {});
+        if (res?.already_installed) {
+          flashForceResetGuide = true;
+          flashEthNpcapState = "restarting";
+          renderFlashUI(body);
+          const restartIp = (selectedSpeaker?.ip || br.getConfig()?.station?.ip || "").trim();
+          const restartMac = selectedSpeaker?.mac || br.getConfig()?.station?.mac || "";
+          await br.api("POST", "/api/provision/stand/stop").catch(() => {});
+          const restarted = await br.api("POST", "/api/provision/stand/start", {
+            mode: "activate",
+            ip: restartIp,
+            dhcp_auto: true,
+            mac: restartMac,
+            target_mac: restartMac,
+          }).catch(() => null);
+          if (restarted?.status) flashLastStand = { ok: true, ...restarted.status };
+          flashEthNpcapState = "";
+          flashStandReadyAt = Date.now();
+          br.toast("Драйвер уже установлен — автоперехват включён!", "ok");
+        } else if (res?.ok && res?.launched) {
+          flashEthNpcapState = "installing";
+          br.toast("Откроется окно Npcap — следуй 3 шагам на экране.", "info");
+        } else {
+          flashEthNpcapState = "error";
+          flashEthNpcapOpenUrl = res?.open_url || "https://npcap.com/#download";
+          flashEthNpcapError = res?.error || "Не удалось скачать установщик Npcap автоматически.";
+        }
+      } catch {
+        flashEthNpcapState = "error";
+        flashEthNpcapOpenUrl = "https://npcap.com/#download";
+        flashEthNpcapError = "Ошибка загрузки установщика Npcap. Попробуй скачать вручную.";
+      }
+      renderFlashUI(body);
+    });
+    $("#wizEthCheckNpcap", body)?.addEventListener("click", () => {
+      pollFlashTick(body);
+    });
+    $("#wizEthOpenNpcap", body)?.addEventListener("click", () => {
+      br.openExternal(flashEthNpcapOpenUrl || "https://npcap.com/#download");
+    });
     $("#wizStopHotspot", body)?.addEventListener("click", async (e) => {
       const btn = e.currentTarget;
       btn.disabled = true;
@@ -3840,6 +4058,13 @@
           flashHotspotError = "";
           flashHotspotAutoTried = false;
           flashHotspotStopped = false;
+          flashEthNpcapState = "";
+          flashEthNpcapError = "";
+          flashEthNpcapOpenUrl = "";
+          flashExpertOpen = false;
+          flashStuckOpen = false;
+          flashRtrUserDraft = "admin";
+          flashRtrPassDraft = "";
           flashLastError = "";
           flashLastJob = null;
           flashLastStand = null;

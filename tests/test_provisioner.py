@@ -4665,6 +4665,406 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
         m_restore.assert_called_once()
         self.assertTrue(any("exited unexpectedly" in ln for ln in logs))
 
+    def test_ethernet_only_windows_enables_win_l2_arp_flag_wifi_keeps_it_off(self):
+        from unittest import mock
+
+        ctrl = ZPROV.RootStandController()
+        self.assertIn("--win-l2-arp", ctrl._equasar_cmd("activate", win_l2_arp=True))
+        self.assertNotIn("--win-l2-arp", ctrl._equasar_cmd("activate", win_l2_arp=False))
+
+        for has_wifi, expected_flag in ((False, True), (True, False)):
+            captured_cmds = []
+            with (
+                tempfile.TemporaryDirectory() as td,
+                mock.patch.object(ZPROV, "_is_windows_platform", return_value=True),
+                mock.patch.object(ZPROV, "detect_windows_network_capabilities", return_value={
+                    "is_windows": True,
+                    "windivert_bundled": True,
+                    "npcap_installed": True,
+                    "wifi_available": has_wifi,
+                    "hotspot_supported": has_wifi,
+                }),
+                mock.patch.object(ZPROV, "ensure_equasar_certs"),
+                mock.patch.object(ZPROV.ZC, "get_data_dir", return_value=Path(td)),
+                mock.patch.object(ZPROV.ZC, "detect_lan_ip", return_value="192.0.2.10"),
+                mock.patch.object(ZPROV.ZC, "detect_gateway_ip", return_value="192.0.2.1"),
+                mock.patch.object(ctrl, "_check_ports", return_value=[]),
+                mock.patch.object(ctrl, "_run_elevated", side_effect=lambda cmd: captured_cmds.append(cmd)),
+                mock.patch.object(ctrl, "_poll_adb", return_value=None),
+            ):
+                ctrl_run = ZPROV.RootStandController()
+                with (
+                    mock.patch.object(ctrl_run, "_check_ports", return_value=[]),
+                    mock.patch.object(ctrl_run, "_run_elevated", side_effect=lambda cmd: captured_cmds.append(cmd)),
+                    mock.patch.object(ctrl_run, "_poll_adb", return_value=None),
+                ):
+                    res = ctrl_run.start(mode="activate", ip="192.0.2.50", dhcp_auto=True, target_mac="3c:0b:4f:00:00:01")
+                    self.assertTrue(res["ok"])
+            self.assertEqual(len(captured_cmds), 1)
+            self.assertEqual("--win-l2-arp" in captured_cmds[0], expected_flag)
+
+    def test_l2_dns_windows_pads_short_arp_frame_to_60_bytes(self):
+        import ctypes
+        from provisioner.equasar import targeted_l2_dns as tl2
+
+        sent = []
+
+        class FakeWpcap:
+            def pcap_sendpacket(self, handle, frame, length):
+                sent.append((frame, length))
+                return 0
+
+        interceptor = tl2.TargetedL2DnsInterceptor(
+            target_ip="192.0.2.50",
+            local_ip="192.0.2.10",
+            gateway_ip="192.0.2.1",
+            dns_handler=lambda q, cip, dip: None,
+            target_mac="3c:0b:4f:00:00:01",
+        )
+        interceptor._backend = "windows"
+        interceptor._wpcap = FakeWpcap()
+        interceptor._pcap_handle = ctypes.c_void_p(1234)
+        short_arp = tl2.build_arp_reply(
+            dst_mac=b"\x3c\x0b\x4f\x00\x00\x01",
+            src_mac=b"\x02\x11\x22\x33\x44\x55",
+            sender_mac=b"\x02\x11\x22\x33\x44\x55",
+            sender_ip="192.0.2.1",
+            target_mac=b"\x3c\x0b\x4f\x00\x00\x01",
+            target_ip="192.0.2.50",
+        )
+        self.assertEqual(len(short_arp), 42)
+        self.assertTrue(interceptor._write_frame(short_arp))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][1], 60)
+        self.assertEqual(len(sent[0][0]), 60)
+        self.assertEqual(sent[0][0][:42], short_arp)
+        self.assertEqual(sent[0][0][42:], b"\x00" * 18)
+
+    def test_dhcp_notifies_l2_immediately_on_router_faster_new_ip(self):
+        import socket
+        import struct
+        from unittest import mock
+        from provisioner.equasar import targeted_dhcp as td
+        from provisioner.equasar import targeted_l2_dns as tl2
+
+        learned = []
+        srv = td.TargetedDhcpServer(
+            target_ip="192.0.2.50",
+            local_ip="192.0.2.10",
+            gateway_ip="192.0.2.1",
+            target_mac="3c:0b:4f:00:00:01",
+            on_ip_learned_fn=learned.append,
+            log_fn=lambda _m: None,
+        )
+        # Build DHCPREQUEST where router (192.0.2.1) won with new IP 192.0.2.51
+        pkt_hdr = bytearray(236)
+        struct.pack_into("!BBBBIHH", pkt_hdr, 0, 1, 1, 6, 0, 0x12345678, 0, 0x8000)
+        pkt_hdr[28:34] = b"\x3c\x0b\x4f\x00\x00\x01"
+        opts = (
+            b"\x63\x82\x53\x63"
+            + bytes([53, 1, td.DHCP_REQUEST])
+            + bytes([50, 4]) + socket.inet_aton("192.0.2.51")
+            + bytes([54, 4]) + socket.inet_aton("192.0.2.1")
+            + b"\xff"
+        )
+        raw_req = bytes(pkt_hdr) + opts
+        srv._handle_packet(raw_req, ("0.0.0.0", 68))
+        self.assertEqual(learned, ["192.0.2.51"])
+        self.assertEqual(srv.target_ip, "192.0.2.51")
+
+        # Verify L2 set_target_ip immediately spoofs both old and new IPs and restores both
+        frames = []
+        l2 = tl2.TargetedL2DnsInterceptor(
+            target_ip="192.0.2.50",
+            local_ip="192.0.2.10",
+            gateway_ip="192.0.2.1",
+            dns_handler=lambda q, cip, dip: None,
+            target_mac="3c:0b:4f:00:00:01",
+            log_fn=lambda _m: None,
+        )
+        l2._pc_mac = b"\x02\x11\x22\x33\x44\x55"
+        l2._gateway_mac = b"\x02\xaa\xbb\xcc\xdd\xee"
+        l2._gateway_ip_bytes = socket.inet_aton("192.0.2.1")
+        l2._pc_ip_bytes = socket.inet_aton("192.0.2.10")
+        l2._started = True
+        l2._recent_target_ips = ["192.0.2.50"]
+        with mock.patch.object(l2, "_write_frame", side_effect=lambda f: (frames.append(f), True)[1]):
+            self.assertTrue(l2.set_target_ip("192.0.2.51"))
+            spoof_targets = {socket.inet_ntoa(f[38:42]) for f in frames}
+            self.assertEqual(spoof_targets, {"192.0.2.50", "192.0.2.51"})
+            frames.clear()
+            l2._send_restore_arp()
+            restore_targets = {socket.inet_ntoa(f[38:42]) for f in frames}
+            self.assertEqual(restore_targets, {"192.0.2.50", "192.0.2.51"})
+
+    def test_l2_dns_learns_ip_from_rfc5227_arp_probe(self):
+        import socket
+        import struct
+        from unittest import mock
+        from provisioner.equasar import targeted_l2_dns as tl2
+
+        l2 = tl2.TargetedL2DnsInterceptor(
+            target_ip="192.0.2.50",
+            local_ip="192.0.2.10",
+            gateway_ip="192.0.2.1",
+            dns_handler=lambda q, cip, dip: None,
+            target_mac="3c:0b:4f:00:00:01",
+            log_fn=lambda _m: None,
+        )
+        l2._pc_mac = b"\x02\x11\x22\x33\x44\x55"
+        l2._gateway_mac = b"\x02\xaa\xbb\xcc\xdd\xee"
+        l2._gateway_ip_bytes = socket.inet_aton("192.0.2.1")
+        l2._pc_ip_bytes = socket.inet_aton("192.0.2.10")
+
+        # Broadcast RFC 5227 ARP Probe from speaker: spa=0.0.0.0, tpa=192.0.2.52
+        eth = b"\xff\xff\xff\xff\xff\xff" + b"\x3c\x0b\x4f\x00\x00\x01" + struct.pack("!H", tl2.ETHERTYPE_ARP)
+        arp = struct.pack("!HHBBH", 1, tl2.ETHERTYPE_IPV4, 6, 4, 1)
+        arp += b"\x3c\x0b\x4f\x00\x00\x01" + b"\x00\x00\x00\x00" + (b"\x00" * 6) + socket.inet_aton("192.0.2.52")
+        probe_frame = eth + arp
+
+        frames = []
+        with mock.patch.object(l2, "_write_frame", side_effect=lambda f: (frames.append(f), True)[1]):
+            l2._handle_frame(probe_frame)
+        self.assertEqual(l2.target_ip, "192.0.2.52")
+        self.assertIn("192.0.2.52", l2._recent_target_ips)
+        self.assertTrue(any(socket.inet_ntoa(f[38:42]) == "192.0.2.52" for f in frames))
+
+    def test_l2_dns_windows_accepts_gateway_mac_rewritten_speaker_ipv4(self):
+        import socket
+        import struct
+        from unittest import mock
+        from provisioner.equasar import targeted_l2_dns as tl2
+
+        dns_queries = []
+
+        def fake_dns(q, cip, dip):
+            dns_queries.append((q, cip, dip))
+            return b"\x12\x34\x81\x80\x00\x01\x00\x00\x00\x00\x00\x00"
+
+        speaker_mac = b"\x3c\x0b\x4f\x00\x00\x01"
+        pc_mac = b"\x02\x11\x22\x33\x44\x55"
+        gw_mac = b"\x02\xaa\xbb\xcc\xdd\xee"
+
+        l2 = tl2.TargetedL2DnsInterceptor(
+            target_ip="192.0.2.50",
+            local_ip="192.0.2.10",
+            gateway_ip="192.0.2.1",
+            dns_handler=fake_dns,
+            target_mac="3c:0b:4f:00:00:01",
+            log_fn=lambda _m: None,
+        )
+        l2._backend = "windows"
+        l2._pc_mac = pc_mac
+        l2._gateway_mac = gw_mac
+        l2._pc_ip_bytes = socket.inet_aton("192.0.2.10")
+        l2._gateway_ip_bytes = socket.inet_aton("192.0.2.1")
+
+        def build_udp_frame(eth_src, eth_dst, src_ip, dst_ip, src_port, dst_port, payload):
+            udp = struct.pack("!HHHH", src_port, dst_port, 8 + len(payload), 0) + payload
+            ip = struct.pack(
+                "!BBHHHBBH4s4s",
+                0x45, 0, 20 + len(udp), 1, 0, 64, 17, 0,
+                socket.inet_aton(src_ip), socket.inet_aton(dst_ip),
+            )
+            return eth_dst + eth_src + struct.pack("!H", tl2.ETHERTYPE_IPV4) + ip + udp
+
+        sent = []
+        with mock.patch.object(l2, "_write_frame", side_effect=lambda f: (sent.append(f), True)[1]):
+            # Gateway-rewritten speaker DNS frame MUST be accepted; reply dst_mac MUST be speaker_mac
+            f_speaker = build_udp_frame(gw_mac, pc_mac, "192.0.2.50", "192.0.2.1", 55000, 53, b"\x12\x34dns")
+            l2._handle_frame(f_speaker)
+            self.assertEqual(len(dns_queries), 1)
+            self.assertEqual(dns_queries[0][1:], ("192.0.2.50", "192.0.2.1"))
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0][0:6], speaker_mac)
+            self.assertEqual(sent[0][6:12], pc_mac)
+
+            # Gateway-rewritten frame from ANOTHER LAN host MUST be ignored
+            f_other = build_udp_frame(gw_mac, pc_mac, "192.0.2.99", "192.0.2.1", 55001, 53, b"\x56\x78dns")
+            l2._handle_frame(f_other)
+            self.assertEqual(len(dns_queries), 1)
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(l2.target_ip, "192.0.2.50")
+
+    def test_l2_dns_windows_nat_rewrites_tcp_udp_icmp_roundtrip(self):
+        import socket
+        import struct
+        from provisioner.equasar import targeted_l2_dns as tl2
+
+        speaker_ip = socket.inet_aton("192.0.2.50")
+        pc_ip = socket.inet_aton("192.0.2.10")
+        remote_ip = socket.inet_aton("198.51.100.20")
+        speaker_mac = b"\x3c\x0b\x4f\x00\x00\x01"
+        pc_mac = b"\x02\x11\x22\x33\x44\x55"
+        gw_mac = b"\x02\xaa\xbb\xcc\xdd\xee"
+
+        sent = []
+        nat = tl2._WindowsSpeakerNat(
+            pc_ip_bytes=pc_ip,
+            pc_mac=pc_mac,
+            gw_mac=gw_mac,
+            get_target_mac_fn=lambda: speaker_mac,
+            write_frame_fn=lambda f: (sent.append(f), True)[1],
+            log_fn=lambda _m: None,
+        )
+
+        # TCP outbound -> inbound roundtrip
+        tcp_hdr = struct.pack("!HHIIBBHHH", 51234, 443, 100, 0, 0x50, 0x02, 65535, 0, 0)
+        ip_tcp = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp_hdr), 1, 0, 64, 6, 0, speaker_ip, remote_ip) + tcp_hdr
+        out_tcp = nat._translate_outbound(ip_tcp, now=10.0)
+        self.assertIsNotNone(out_tcp)
+        self.assertEqual(out_tcp[12:16], pc_ip)
+        self.assertEqual(out_tcp[16:20], remote_ip)
+        self.assertEqual(tl2._inet_checksum(out_tcp[:20]), 0)
+        mapped_tcp_port, out_dst_port = struct.unpack_from("!HH", out_tcp, 20)
+        self.assertTrue(40000 <= mapped_tcp_port <= 47999)
+        self.assertEqual(out_dst_port, 443)
+        pseudo_out = out_tcp[12:16] + out_tcp[16:20] + struct.pack("!BBH", 0, 6, len(out_tcp) - 20)
+        self.assertEqual(tl2._inet_checksum(pseudo_out + out_tcp[20:]), 0)
+
+        # Inbound reply for mapped port
+        tcp_rep = struct.pack("!HHIIBBHHH", 443, mapped_tcp_port, 200, 101, 0x50, 0x12, 65535, 0, 0)
+        ip_tcp_rep = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp_rep), 2, 0, 55, 6, 0, remote_ip, pc_ip) + tcp_rep
+        in_tcp = nat._translate_inbound(ip_tcp_rep, now=11.0)
+        self.assertIsNotNone(in_tcp)
+        self.assertEqual(in_tcp[16:20], speaker_ip)
+        self.assertEqual(struct.unpack_from("!HH", in_tcp, 20), (443, 51234))
+        self.assertEqual(tl2._inet_checksum(in_tcp[:20]), 0)
+        pseudo_in = in_tcp[12:16] + in_tcp[16:20] + struct.pack("!BBH", 0, 6, len(in_tcp) - 20)
+        self.assertEqual(tl2._inet_checksum(pseudo_in + in_tcp[20:]), 0)
+
+        # Non-NATed inbound packet MUST return None (passed through untouched)
+        tcp_other = struct.pack("!HHIIBBHHH", 443, 47998, 1, 1, 0x50, 0x10, 65535, 0, 0)
+        ip_tcp_other = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp_other), 3, 0, 55, 6, 0, remote_ip, pc_ip) + tcp_other
+        self.assertIsNone(nat._translate_inbound(ip_tcp_other, now=11.0))
+
+        # UDP outbound -> inbound roundtrip (NTP 123)
+        udp_payload = b"\x1b" + b"\x00" * 47
+        udp_hdr = struct.pack("!HHHH", 40123, 123, 8 + len(udp_payload), 0) + udp_payload
+        ip_udp = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp_hdr), 4, 0, 64, 17, 0, speaker_ip, remote_ip) + udp_hdr
+        out_udp = nat._translate_outbound(ip_udp, now=12.0)
+        self.assertIsNotNone(out_udp)
+        mapped_udp_port = struct.unpack_from("!H", out_udp, 20)[0]
+        self.assertTrue(40000 <= mapped_udp_port <= 47999)
+        pseudo_u_out = out_udp[12:16] + out_udp[16:20] + struct.pack("!BBH", 0, 17, len(out_udp) - 20)
+        self.assertEqual(tl2._inet_checksum(pseudo_u_out + out_udp[20:]), 0)
+
+        udp_rep = struct.pack("!HHHH", 123, mapped_udp_port, 8 + len(udp_payload), 0) + udp_payload
+        ip_udp_rep = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp_rep), 5, 0, 55, 17, 0, remote_ip, pc_ip) + udp_rep
+        in_udp = nat._translate_inbound(ip_udp_rep, now=12.5)
+        self.assertIsNotNone(in_udp)
+        self.assertEqual(in_udp[16:20], speaker_ip)
+        self.assertEqual(struct.unpack_from("!HH", in_udp, 20), (123, 40123))
+        pseudo_u_in = in_udp[12:16] + in_udp[16:20] + struct.pack("!BBH", 0, 17, len(in_udp) - 20)
+        self.assertEqual(tl2._inet_checksum(pseudo_u_in + in_udp[20:]), 0)
+
+        # ICMP echo request -> echo reply roundtrip
+        ic_req = struct.pack("!BBHHH", 8, 0, 0, 0x1234, 1) + b"ping"
+        ip_ic = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(ic_req), 6, 0, 64, 1, 0, speaker_ip, remote_ip) + ic_req
+        out_ic = nat._translate_outbound(ip_ic, now=13.0)
+        self.assertIsNotNone(out_ic)
+        mapped_ic_id = struct.unpack_from("!H", out_ic, 24)[0]
+        self.assertTrue(0xA000 <= mapped_ic_id <= 0xAFFF)
+        self.assertEqual(tl2._inet_checksum(out_ic[20:]), 0)
+
+        ic_rep = struct.pack("!BBHHH", 0, 0, 0, mapped_ic_id, 1) + b"ping"
+        ip_ic_rep = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(ic_rep), 7, 0, 55, 1, 0, remote_ip, pc_ip) + ic_rep
+        in_ic = nat._translate_inbound(ip_ic_rep, now=13.5)
+        self.assertIsNotNone(in_ic)
+        self.assertEqual(in_ic[16:20], speaker_ip)
+        self.assertEqual(struct.unpack_from("!H", in_ic, 24)[0], 0x1234)
+        self.assertEqual(tl2._inet_checksum(in_ic[20:]), 0)
+        self.assertEqual(tl2._inet_checksum(in_ic[:20]), 0)
+
+    def test_l2_dns_spoof_sends_arp_request_and_blocks_real_quasar_tcp(self):
+        import socket
+        import struct
+        from unittest import mock
+        from provisioner.equasar import targeted_l2_dns as tl2
+
+        speaker_mac = b"\x3c\x0b\x4f\x00\x00\x01"
+        pc_mac = b"\x02\x11\x22\x33\x44\x55"
+        gw_mac = b"\x02\xaa\xbb\xcc\xdd\xee"
+        speaker_ip = "192.0.2.50"
+        pc_ip = "192.0.2.10"
+        gw_ip = "192.0.2.1"
+        real_quasar_ip = "198.51.100.230"
+        cdn_ip = "198.51.100.55"
+
+        l2 = tl2.TargetedL2DnsInterceptor(
+            target_ip=speaker_ip,
+            local_ip=pc_ip,
+            gateway_ip=gw_ip,
+            dns_handler=lambda q, cip, dip: None,
+            target_mac="3c:0b:4f:00:00:01",
+            log_fn=lambda _m: None,
+        )
+        l2._backend = "windows"
+        l2._pc_mac = pc_mac
+        l2._gateway_mac = gw_mac
+        l2._pc_ip_bytes = socket.inet_aton(pc_ip)
+        l2._gateway_ip_bytes = socket.inet_aton(gw_ip)
+        l2._blocked_quasar_ip_bytes = {socket.inet_aton(real_quasar_ip)}
+
+        # 1. Spoof emits BOTH ARP Request (oper=1) and ARP Reply (oper=2)
+        sent = []
+        with mock.patch.object(l2, "_write_frame", side_effect=lambda f: (sent.append(f), True)[1]):
+            self.assertTrue(l2._send_spoof_arp())
+        self.assertEqual(len(sent), 2)
+        ops = {struct.unpack_from("!H", f, 20)[0] for f in sent}
+        self.assertEqual(ops, {1, 2})
+        for f in sent:
+            self.assertEqual(f[0:6], speaker_mac)
+            self.assertEqual(f[6:12], pc_mac)
+            self.assertEqual(f[22:28], pc_mac)
+            self.assertEqual(socket.inet_ntoa(f[28:32]), gw_ip)
+            self.assertEqual(socket.inet_ntoa(f[38:42]), speaker_ip)
+
+        # 2. Restore ARP on Windows uses eth.src=pc_mac and arp.sha=gw_mac
+        sent.clear()
+        with mock.patch.object(l2, "_write_frame", side_effect=lambda f: (sent.append(f), True)[1]), mock.patch.object(
+            tl2.time, "sleep"
+        ):
+            l2._send_restore_arp()
+        self.assertEqual(len(sent), 3)
+        for f in sent:
+            self.assertEqual(f[0:6], speaker_mac)
+            self.assertEqual(f[6:12], pc_mac)
+            self.assertEqual(f[22:28], gw_mac)
+            self.assertEqual(socket.inet_ntoa(f[28:32]), gw_ip)
+
+        # 3. Direct TCP SYN to real quasar IP:443 is blocked with RST|ACK; CDN IP:443 is forwarded
+        def build_tcp_syn(dst_ip_str, sport, dport, seq):
+            tcp = struct.pack("!HHIIBBHHH", sport, dport, seq, 0, 0x50, 0x02, 65535, 0, 0)
+            ip = struct.pack(
+                "!BBHHHBBH4s4s",
+                0x45, 0, 20 + len(tcp), 10, 0, 64, 6, 0,
+                socket.inet_aton(speaker_ip), socket.inet_aton(dst_ip_str),
+            )
+            return pc_mac + speaker_mac + struct.pack("!H", tl2.ETHERTYPE_IPV4) + ip + tcp
+
+        nat_forwarded = []
+        fake_nat = mock.Mock()
+        fake_nat.forward_outbound.side_effect = lambda p: (nat_forwarded.append(p), True)[1]
+        l2._win_nat = fake_nat
+        sent.clear()
+        with mock.patch.object(l2, "_write_frame", side_effect=lambda f: (sent.append(f), True)[1]):
+            l2._handle_frame(build_tcp_syn(real_quasar_ip, 50123, 443, 12345))
+            l2._handle_frame(build_tcp_syn(cdn_ip, 50124, 443, 67890))
+
+        self.assertEqual(len(sent), 1)
+        rst = sent[0]
+        self.assertEqual(rst[0:6], speaker_mac)
+        self.assertEqual(rst[6:12], pc_mac)
+        self.assertEqual(tl2._inet_checksum(rst[14:34]), 0)
+        rst_sp, rst_dp, rst_seq, rst_ack, _off, rst_fl = struct.unpack_from("!HHIIBB", rst, 34)
+        self.assertEqual((rst_sp, rst_dp, rst_seq, rst_ack, rst_fl), (443, 50123, 0, 12346, 0x14))
+        pseudo_rst = rst[26:30] + rst[30:34] + struct.pack("!BBH", 0, 6, 20)
+        self.assertEqual(tl2._inet_checksum(pseudo_rst + rst[34:54]), 0)
+
+        self.assertEqual(len(nat_forwarded), 1)
+        self.assertEqual(socket.inet_ntoa(nat_forwarded[0][16:20]), cdn_ip)
+
 
 if __name__ == "__main__":
     unittest.main()

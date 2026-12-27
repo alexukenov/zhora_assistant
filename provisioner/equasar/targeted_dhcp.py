@@ -397,6 +397,7 @@ class TargetedDhcpServer:
         log_fn=print,
         on_activity_fn=None,
         on_mac_learned_fn=None,
+        on_ip_learned_fn=None,
     ):
         self.target_ip = str(target_ip or "").strip()
         self.local_ip = str(local_ip or "").strip()
@@ -405,6 +406,7 @@ class TargetedDhcpServer:
         self._log = log_fn
         self._on_activity = on_activity_fn
         self._on_mac_learned = on_mac_learned_fn
+        self._on_ip_learned = on_ip_learned_fn
 
         self.target_mac: bytes | None = None
         if target_mac:
@@ -498,6 +500,11 @@ class TargetedDhcpServer:
             is_hotspot_req = sid == "192.168.137.1" or (
                 bool(seen_ip) and seen_ip.startswith("192.168.137.")
             )
+            if seen_ip and not is_hotspot_req and callable(self._on_ip_learned):
+                try:
+                    self._on_ip_learned(seen_ip)
+                except Exception:
+                    pass
             if is_hotspot_req:
                 self._log(
                     f"[dhcp] {ts} IN {tname} src={src_str} xid={pkt['xid']:#x} "
@@ -600,6 +607,11 @@ class TargetedDhcpServer:
             is_hotspot_req = sid == "192.168.137.1" or (
                 bool(seen_ip) and seen_ip.startswith("192.168.137.")
             )
+            if seen_ip and not is_hotspot_req and callable(self._on_ip_learned):
+                try:
+                    self._on_ip_learned(seen_ip)
+                except Exception:
+                    pass
             if is_hotspot_req:
                 self._log(
                     f"[dhcp] {ts} колонка в подсети хот-спота ({seen_ip or sid}) — перехват идёт через WinDivert"

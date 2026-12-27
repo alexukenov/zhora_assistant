@@ -2247,6 +2247,8 @@ def main():
                         help="MAC-адрес колонки для локального DHCP :67")
     parser.add_argument("--gateway-ip", default="",
                         help="IP домашнего роутера (шлюза) для локального DHCP :67")
+    parser.add_argument("--win-l2-arp", action="store_true",
+                        help="Включить L2 ARP/DNS перехват на Windows без Wi-Fi (если установлен Npcap)")
     parser.add_argument("--work-dir", default="", help="Рабочий каталог данных стенда")
     parser.add_argument("--local-ip", default="", help="Локальный IPv4 LAN для DNS/HTTP")
     parser.add_argument("--run-id", default="", help="Идентификатор запуска стенда")
@@ -2392,6 +2394,13 @@ def main():
             if dhcp_srv is not None and dhcp_srv.target_ip != ip_str:
                 dhcp_srv.target_ip = ip_str
 
+    def _on_dhcp_ip_learned(ip_str):
+        norm = str(ip_str or "").strip().lower()
+        if norm:
+            TARGET_SPEAKER_IPS.add(norm)
+            if l2_dns_srv is not None:
+                l2_dns_srv.set_target_ip(ip_str)
+
     if dhcp_ip:
         TARGET_SPEAKER_IPS.add(dhcp_ip.lower())
         here = os.path.dirname(os.path.abspath(__file__))
@@ -2409,6 +2418,7 @@ def main():
                 log_fn=lambda msg: print(msg, flush=True),
                 on_activity_fn=lambda ev: rdnss_srv.trigger_burst(f"dhcp-{ev.lower()}") if rdnss_srv is not None else None,
                 on_mac_learned_fn=_on_mac_learned,
+                on_ip_learned_fn=_on_dhcp_ip_learned,
             )
             _ACTIVE_DHCP_SRV = dhcp_srv
         except Exception as exc:
@@ -2430,7 +2440,7 @@ def main():
             rdnss_srv = None
 
         try:
-            if os.name != "nt" or os.environ.get("EQUASAR_WIN_L2_ARP") == "1":
+            if os.name != "nt" or args.win_l2_arp or os.environ.get("EQUASAR_WIN_L2_ARP") == "1":
                 import targeted_l2_dns as _TL2
 
                 l2_dns_srv = _TL2.TargetedL2DnsInterceptor(
