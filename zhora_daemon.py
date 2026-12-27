@@ -2106,6 +2106,15 @@ def make_handler(manager: ServiceManager, control_token: str):
                     self._send(200, res)
                     return
 
+                if path == "/api/provision/npcap/install" and method == "POST":
+                    res = ZPROV.install_windows_npcap()
+                    self._send(200, res)
+                    return
+
+                if path == "/api/provision/windows/caps" and method == "GET":
+                    self._send(200, {"ok": True, **ZPROV.detect_windows_network_capabilities(force_refresh=True)})
+                    return
+
                 if path == "/api/provision/router/status" and method == "GET":
                     station_ip = str((ZC.load_config().get("station") or {}).get("ip") or "").strip()
                     router_ip = ZC.detect_gateway_ip(station_ip)

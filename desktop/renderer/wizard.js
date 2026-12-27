@@ -90,6 +90,10 @@
   let flashResetModelOverride = "";
   let flashRouterFormOpen = false;
   let flashForceResetGuide = false;
+  let flashNpcapState = "";
+  let flashNpcapError = "";
+  let flashNpcapOpenUrl = "";
+  let flashHotspotInfo = null;
   let spotifyOAuthTimer = null;
   let tgPollTimer = null;
   let locSearchTimer = null;
@@ -293,6 +297,10 @@
     flashCleanupDone = false;
     flashForceResetGuide = false;
     flashRouterFormOpen = false;
+    flashNpcapState = "";
+    flashNpcapError = "";
+    flashNpcapOpenUrl = "";
+    flashHotspotInfo = null;
     flashLastError = "";
     flashLastJob = null;
     flashLastStand = null;
@@ -3166,6 +3174,10 @@
     flashStarting = true;
     flashCleanupDone = false;
     flashForceResetGuide = false;
+    flashNpcapState = "";
+    flashNpcapError = "";
+    flashNpcapOpenUrl = "";
+    flashHotspotInfo = null;
     flashLastError = "";
     flashLastJob = null;
     flashLastStand = null;
@@ -3233,6 +3245,34 @@
         flashLastStand = standRes;
         if (standRes.server_ready && !flashStandReadyAt) {
           flashStandReadyAt = Date.now();
+        }
+        if (standRes.l2_dns_active && flashNpcapState) {
+          flashNpcapState = "";
+          flashNpcapError = "";
+        }
+        if (
+          br.bootInfo?.platform === "win32" &&
+          flashNpcapState === "installing" &&
+          standRes.npcap_installed &&
+          !standRes.l2_dns_active
+        ) {
+          flashNpcapState = "restarting";
+          renderFlashUI(body);
+          const restartIp = (selectedSpeaker?.ip || br.getConfig()?.station?.ip || "").trim();
+          const restartMac = selectedSpeaker?.mac || br.getConfig()?.station?.mac || "";
+          await br.api("POST", "/api/provision/stand/stop").catch(() => {});
+          const restarted = await br.api("POST", "/api/provision/stand/start", {
+            mode: "activate",
+            ip: restartIp,
+            dhcp_auto: true,
+            mac: restartMac,
+            target_mac: restartMac,
+          }).catch(() => null);
+          if (restarted?.status) flashLastStand = { ok: true, ...restarted.status };
+          flashNpcapState = "";
+          flashNpcapError = "";
+          flashStandReadyAt = Date.now();
+          br.toast("Сетевой компонент установлен — автоперехват включён!", "ok");
         }
       }
       if (jobRes?.ok) flashLastJob = jobRes;
@@ -3438,7 +3478,59 @@
       subtitle = "Три простых шага — после подключения к Wi-Fi Жора подхватит колонку сам.";
       stepLabels = ["Жду сброс…", "Ожидание", "Ожидание", "Ожидание"];
 
+      const winHasWifi = Boolean(s.wifi_available || s.hotspot_supported);
+      const winNeedsSetup = isWin && !s.npcap_installed && !s.l2_dns_active;
+      let winBannerHtml = "";
+      if (isWin && flashHotspotInfo) {
+        winBannerHtml = `
+          <div class="notice ok" style="margin-top:12px">
+            <div class="notice-title">Точка доступа компьютера включена</div>
+            <p class="small" style="margin:6px 0 0">
+              Имя сети (Wi-Fi): <strong>${esc(flashHotspotInfo.ssid || "Wi-Fi")}</strong>
+              ${flashHotspotInfo.password ? ` · Пароль: <strong>${esc(flashHotspotInfo.password)}</strong>` : ""}
+            </p>
+            <p class="muted small" style="margin:6px 0 0">На шаге 3 ниже выбери в «Доме с Алисой» именно эту сеть — колонка подключится к Жоре напрямую.</p>
+          </div>`;
+      } else if (winNeedsSetup) {
+        if (flashNpcapState === "downloading") {
+          winBannerHtml = `
+            <div class="wiz-recovery-box" style="margin-top:12px">
+              <div class="wiz-recovery-title">Скачиваю официальный установщик Npcap…</div>
+              <p>Секунду — загружаю свежий установщик напрямую с npcap.com.</p>
+            </div>`;
+        } else if (flashNpcapState === "installing") {
+          winBannerHtml = `
+            <div class="wiz-recovery-box" style="margin-top:12px">
+              <div class="wiz-recovery-title">Заверши установку Npcap</div>
+              <p>В открывшемся окне Npcap просто нажми «I Agree» и «Install». Окно Жоры не закрывай — как только установка закончится, я сам продолжу!</p>
+              <div class="action-row compact">
+                <button type="button" class="btn primary sm" id="wizCheckNpcap">Проверить установку</button>
+                <button type="button" class="btn ghost sm" id="wizOpenNpcapSite">Открыть npcap.com</button>
+              </div>
+            </div>`;
+        } else if (flashNpcapState === "restarting") {
+          winBannerHtml = `
+            <div class="wiz-recovery-box" style="margin-top:12px">
+              <div class="wiz-recovery-title">Npcap установлен — включаю автоперехват…</div>
+              <p>Перезапускаю локальный стенд с новым сетевым драйвером.</p>
+            </div>`;
+        } else {
+          winBannerHtml = `
+            <div class="wiz-recovery-box" style="margin-top:12px">
+              <div class="wiz-recovery-title">Быстрая подготовка Windows (1 раз)</div>
+              <p>Чтобы Windows смогла поймать колонку после сброса в твоём обычном Wi-Fi (без настройки роутера), нужен бесплатный сетевой драйвер Npcap (~1 МБ, ставится за 5 секунд).</p>
+              ${flashNpcapError ? `<p class="small" style="color:var(--err, #ff7b72);margin-top:6px">${esc(flashNpcapError)}</p>` : ""}
+              <div class="action-row compact">
+                <button type="button" class="btn primary sm" id="wizInstallNpcap">Установить Npcap</button>
+                ${winHasWifi ? `<button type="button" class="btn secondary sm" id="wizStartHotspot">Без драйвера — через Wi-Fi ПК</button>` : ""}
+                <button type="button" class="btn ghost sm" id="wizOpenNpcapSite">Скачать вручную</button>
+              </div>
+            </div>`;
+        }
+      }
+
       extraHtml = `
+        ${winBannerHtml}
         <div class="notice warn" style="margin-top:12px">
           <div class="reset-head">
             <div class="notice-title">Инструкция для «${esc(guide.fullName)}»</div>
@@ -3455,9 +3547,8 @@
             <details class="subtle-details" style="margin-top:10px">
               <summary>Если после сброса колонка не подхватилась…</summary>
               <div class="details-body">
-                ${isWin && !s.l2_dns_active ? `<p class="muted sm" style="margin:0 0 8px">На Windows без драйвера Npcap (npcap.com) надёжнее всего подключить колонку напрямую к Wi-Fi компьютера.</p>` : ""}
                 <div class="action-row compact">
-                  ${isWin ? `<button type="button" class="btn primary sm" id="wizStartHotspot">Через Wi-Fi компьютера</button>` : ""}
+                  ${isWin && winHasWifi && !flashHotspotInfo ? `<button type="button" class="btn primary sm" id="wizStartHotspot">Через Wi-Fi компьютера</button>` : ""}
                   <button type="button" class="btn secondary sm" id="wizOpenRouterHelp">Настроить через роутер</button>
                 </div>
               </div>
@@ -3507,6 +3598,8 @@
                 <div class="details-body">
                   <div class="action-row compact">
                     <button type="button" class="btn secondary sm" id="wizShowResetGuide">Уже перезагружал — показать сброс</button>
+                    ${isWin && !s.npcap_installed && !s.l2_dns_active ? `<button type="button" class="btn primary sm" id="wizInstallNpcap">Установить Npcap</button>` : ""}
+                    ${isWin && Boolean(s.wifi_available || s.hotspot_supported) ? `<button type="button" class="btn ghost sm" id="wizStartHotspot">Через Wi-Fi компьютера</button>` : ""}
                     <button type="button" class="btn ghost sm" id="wizOpenRouterHelp">Через роутер</button>
                   </div>
                 </div>
@@ -3529,8 +3622,9 @@
                 <summary>Если перезагрузка не помогла больше минуты…</summary>
                 <div class="details-body">
                   <div class="action-row compact">
+                    ${isWin && !s.npcap_installed && !s.l2_dns_active ? `<button type="button" class="btn primary sm" id="wizInstallNpcap">Установить Npcap</button>` : ""}
+                    ${isWin && Boolean(s.wifi_available || s.hotspot_supported) ? `<button type="button" class="btn ghost sm" id="wizStartHotspot">Через Wi-Fi компьютера</button>` : ""}
                     <button type="button" class="btn secondary sm" id="wizOpenRouterHelp">Настроить через роутер</button>
-                    ${isWin ? `<button type="button" class="btn ghost sm" id="wizStartHotspot">Через Wi-Fi компьютера</button>` : ""}
                   </div>
                 </div>
               </details>` : ""}
@@ -3682,10 +3776,59 @@
         btn.disabled = false;
       }
     });
+    $("#wizInstallNpcap", body)?.addEventListener("click", async () => {
+      flashNpcapState = "downloading";
+      flashNpcapError = "";
+      renderFlashUI(body);
+      try {
+        const res = await br.api("POST", "/api/provision/npcap/install", {});
+        if (res?.already_installed) {
+          flashNpcapState = "restarting";
+          renderFlashUI(body);
+          const restartIp = (selectedSpeaker?.ip || br.getConfig()?.station?.ip || "").trim();
+          const restartMac = selectedSpeaker?.mac || br.getConfig()?.station?.mac || "";
+          await br.api("POST", "/api/provision/stand/stop").catch(() => {});
+          const restarted = await br.api("POST", "/api/provision/stand/start", {
+            mode: "activate",
+            ip: restartIp,
+            dhcp_auto: true,
+            mac: restartMac,
+            target_mac: restartMac,
+          }).catch(() => null);
+          if (restarted?.status) flashLastStand = { ok: true, ...restarted.status };
+          flashNpcapState = "";
+          flashStandReadyAt = Date.now();
+          br.toast("Сетевой компонент уже установлен — автоперехват включён!", "ok");
+        } else if (res?.ok && res?.launched) {
+          flashNpcapState = "installing";
+          br.toast("Откроется окно Npcap — нажми «I Agree» и «Install».", "info");
+        } else {
+          flashNpcapState = "error";
+          flashNpcapOpenUrl = res?.open_url || "https://npcap.com/#download";
+          flashNpcapError = res?.error || "Не удалось скачать установщик Npcap автоматически.";
+        }
+      } catch {
+        flashNpcapState = "error";
+        flashNpcapOpenUrl = "https://npcap.com/#download";
+        flashNpcapError = "Ошибка загрузки установщика Npcap. Попробуй скачать вручную.";
+      }
+      renderFlashUI(body);
+    });
+    $("#wizOpenNpcapSite", body)?.addEventListener("click", () => {
+      br.openExternal(flashNpcapOpenUrl || "https://npcap.com/#download");
+    });
+    $("#wizCheckNpcap", body)?.addEventListener("click", () => {
+      pollFlashTick(body);
+    });
     $("#wizStartHotspot", body)?.addEventListener("click", async () => {
       const res = await br.api("POST", "/api/provision/hotspot/start", {});
-      if (res?.ok) br.toast(`Точка доступа включена: ${res.ssid || "Wi-Fi"}`, "ok");
-      else br.toast(res?.error || "Открой «Мобильный хот-спот» в настройках Windows", "info");
+      if (res?.ok) {
+        flashHotspotInfo = { ssid: res.ssid || "Wi-Fi", password: res.password || "" };
+        br.toast(`Точка доступа включена: ${res.ssid || "Wi-Fi"}`, "ok");
+        renderFlashUI(body);
+      } else {
+        br.toast(res?.error || "Открой «Мобильный хот-спот» в настройках Windows", "info");
+      }
     });
     $("#wizCopyDiag", body)?.addEventListener("click", () => br.copyDiag());
     $("#wizSendDiag", body)?.addEventListener("click", () => br.openReport?.("provision_error"));
@@ -3710,6 +3853,10 @@
           flashStandReadyAt = 0;
           flashForceResetGuide = false;
           flashRouterFormOpen = false;
+          flashNpcapState = "";
+          flashNpcapError = "";
+          flashNpcapOpenUrl = "";
+          flashHotspotInfo = null;
           flashLastError = "";
           flashLastJob = null;
           flashLastStand = null;

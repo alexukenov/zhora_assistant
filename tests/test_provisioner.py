@@ -4341,7 +4341,11 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
             stand_log = log_dir / "stand.log"
 
             stand_log.write_text("[*] DNS сервер слушает UDP 53\n", encoding="utf-8")
-            self.assertFalse(ctrl.status_unlocked()["l2_dns_active"])
+            st = ctrl.status_unlocked()
+            self.assertFalse(st["l2_dns_active"])
+            self.assertIn("npcap_installed", st)
+            self.assertIn("wifi_available", st)
+            self.assertIn("hotspot_supported", st)
 
             stand_log.write_text(
                 "[*] DNS сервер слушает UDP 53\n"
@@ -4349,6 +4353,125 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertTrue(ctrl.status_unlocked()["l2_dns_active"])
+
+    def test_windows_npcap_detection_and_installer_download_and_launch(self):
+        import io
+        from unittest import mock
+
+        # 1. is_windows_npcap_installed checks System32\Npcap\wpcap.dll on win32
+        with (
+            mock.patch.object(ZPROV.sys, "platform", "win32"),
+            mock.patch.object(ZPROV.os.path, "isfile", side_effect=lambda p: p.endswith("Npcap/wpcap.dll") or p.endswith(r"Npcap\wpcap.dll")),
+        ):
+            self.assertTrue(ZPROV.is_windows_npcap_installed())
+
+        with mock.patch.object(ZPROV.sys, "platform", "darwin"):
+            self.assertFalse(ZPROV.is_windows_npcap_installed())
+
+        # 2. fetch_latest_npcap_url parses npcap.com HTML and falls back on error
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        html = b'<a href="/dist/npcap-1.95.exe">Npcap 1.95 installer</a>'
+        with mock.patch.object(ZPROV.urllib.request, "urlopen", return_value=_FakeResp(html)):
+            self.assertEqual(ZPROV.fetch_latest_npcap_url(), "https://npcap.com/dist/npcap-1.95.exe")
+
+        with mock.patch.object(ZPROV.urllib.request, "urlopen", side_effect=OSError("offline")):
+            self.assertEqual(ZPROV.fetch_latest_npcap_url(), ZPROV._NPCAP_FALLBACK_URLS[0])
+
+        # 3. install_windows_npcap validates PE MZ header and launches interactive installer (no /S)
+        fake_exe = b"MZ" + b"\x00" * 120_000
+        started: list[str] = []
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(ZPROV.sys, "platform", "win32"),
+            mock.patch.object(ZPROV, "is_windows_npcap_installed", return_value=False),
+            mock.patch.object(ZPROV, "fetch_latest_npcap_url", return_value="https://npcap.com/dist/npcap-1.95.exe"),
+            mock.patch.object(ZPROV.tempfile, "gettempdir", return_value=td),
+            mock.patch.object(ZPROV.urllib.request, "urlopen", return_value=_FakeResp(fake_exe)),
+            mock.patch.object(ZPROV.os, "startfile", side_effect=started.append, create=True),
+        ):
+            res = ZPROV.install_windows_npcap()
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["launched"])
+        self.assertEqual(res["url"], "https://npcap.com/dist/npcap-1.95.exe")
+        self.assertEqual(len(started), 1)
+        self.assertTrue(started[0].endswith("zhora-npcap-setup.exe"))
+
+        # 4. Download failure returns open_url fallback
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(ZPROV.sys, "platform", "win32"),
+            mock.patch.object(ZPROV, "is_windows_npcap_installed", return_value=False),
+            mock.patch.object(ZPROV, "fetch_latest_npcap_url", return_value="https://npcap.com/dist/npcap-1.95.exe"),
+            mock.patch.object(ZPROV.tempfile, "gettempdir", return_value=td),
+            mock.patch.object(ZPROV.urllib.request, "urlopen", side_effect=OSError("blocked")),
+        ):
+            res_err = ZPROV.install_windows_npcap()
+        self.assertFalse(res_err["ok"])
+        self.assertEqual(res_err["open_url"], "https://npcap.com/#download")
+
+    def test_windows_network_capabilities_wifi_present_and_absent(self):
+        from unittest import mock
+
+        old_cache = ZPROV._WIN_CAPS_CACHE
+        try:
+            ZPROV._WIN_CAPS_CACHE = None
+            with mock.patch.object(ZPROV.sys, "platform", "darwin"):
+                self.assertEqual(
+                    ZPROV.detect_windows_network_capabilities(force_refresh=True),
+                    {"is_windows": False, "npcap_installed": False, "wifi_available": False, "hotspot_supported": False},
+                )
+
+            fake_proc_no_wifi = mock.MagicMock(stdout="WIFI=0|HOTSPOT=0\n", returncode=0)
+            with (
+                mock.patch.object(ZPROV.sys, "platform", "win32"),
+                mock.patch.object(ZPROV, "is_windows_npcap_installed", return_value=False),
+                mock.patch.object(ZPROV.subprocess, "run", return_value=fake_proc_no_wifi),
+            ):
+                caps_eth = ZPROV.detect_windows_network_capabilities(force_refresh=True)
+            self.assertEqual(
+                caps_eth,
+                {"is_windows": True, "npcap_installed": False, "wifi_available": False, "hotspot_supported": False},
+            )
+
+            # npcap_installed is never cached even while Wi-Fi/hotspot stays cached
+            fake_proc_wifi = mock.MagicMock(stdout="WIFI=1|HOTSPOT=1\n", returncode=0)
+            with (
+                mock.patch.object(ZPROV.sys, "platform", "win32"),
+                mock.patch.object(ZPROV, "is_windows_npcap_installed", return_value=True),
+                mock.patch.object(ZPROV.subprocess, "run", return_value=fake_proc_wifi) as m_run,
+            ):
+                caps_cached = ZPROV.detect_windows_network_capabilities(force_refresh=False)
+                self.assertTrue(caps_cached["npcap_installed"])
+                self.assertFalse(caps_cached["wifi_available"])
+                m_run.assert_not_called()
+
+                caps_wifi = ZPROV.detect_windows_network_capabilities(force_refresh=True)
+                self.assertEqual(
+                    caps_wifi,
+                    {"is_windows": True, "npcap_installed": True, "wifi_available": True, "hotspot_supported": True},
+                )
+                m_run.assert_called_once()
+        finally:
+            ZPROV._WIN_CAPS_CACHE = old_cache
+
+    def test_hotspot_subnet_client_spoofs_speaker_only_dns(self):
+        import importlib.util
+
+        eq_path = Path(__file__).resolve().parent.parent / "provisioner" / "equasar" / "equasar_server.py"
+        spec = importlib.util.spec_from_file_location("test_eq_hotspot_dns_mod", str(eq_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertTrue(mod._is_speaker_dns_client("192.168.137.42"))
+        self.assertFalse(mod._is_speaker_dns_client("192.168.137.1"))
+        self.assertTrue(mod._should_spoof_dns(b"quasar.yandex.ru", "192.168.137.42"))
+        self.assertFalse(mod._should_spoof_dns(b"quasar.yandex.ru", "192.168.137.1"))
 
 
 if __name__ == "__main__":

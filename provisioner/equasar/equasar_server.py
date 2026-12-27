@@ -1402,6 +1402,8 @@ def _is_speaker_dns_client(client_ip):
         return False
     if ip.startswith("fd42:7a68:6f72:6100:") or ip.startswith("fe80:"):
         return True
+    if ip.startswith("192.168.137.") and ip != "192.168.137.1":
+        return True
     if ip in TARGET_SPEAKER_IPS or ip in COLUMN_IPS:
         return True
     if _ACTIVE_DHCP_SRV is not None:

@@ -2426,6 +2426,7 @@ class RootStandController:
                 warnings.append(be)
 
         router_ip = self._gateway_ip or ZC.detect_gateway_ip(self._target_ip)
+        win_caps = detect_windows_network_capabilities()
         return {
             "running": self._running,
             "mode": self._mode,
@@ -2439,6 +2440,9 @@ class RootStandController:
             "dhcp_ack_seen": dhcp_ack_seen,
             "dhcp_router_faster": dhcp_router_faster,
             "l2_dns_active": l2_dns_active,
+            "npcap_installed": bool(win_caps.get("npcap_installed", False)),
+            "wifi_available": bool(win_caps.get("wifi_available", False)),
+            "hotspot_supported": bool(win_caps.get("hotspot_supported", False)),
             "dns_blocked_locally": dns_blocked_locally,
             "tls_cert_rejected": tls_cert_rejected,
             "tls_cert_reason": tls_cert_reason,
@@ -2464,6 +2468,178 @@ class RootStandController:
     def status(self) -> dict[str, Any]:
         with self._lock:
             return self.status_unlocked()
+
+
+_NPCAP_DOWNLOAD_PAGE = "https://npcap.com/"
+_NPCAP_FALLBACK_URLS = (
+    "https://npcap.com/dist/npcap-1.90.exe",
+    "https://npcap.com/dist/npcap-1.80.exe",
+)
+_NPCAP_EXE_URL_RE = re.compile(r"(?:https://npcap\.com)?(/dist/npcap-\d+\.\d+(?:\.\d+)?\.exe)", re.I)
+_WIN_CAPS_CACHE: tuple[float, dict[str, bool]] | None = None
+_WIN_CAPS_CACHE_TTL = 30.0
+
+
+def _is_windows_platform() -> bool:
+    return sys.platform == "win32" or os.name == "nt"
+
+
+def is_windows_npcap_installed() -> bool:
+    """Return True if Npcap wpcap.dll is present on Windows (never cached)."""
+    if not _is_windows_platform():
+        return False
+    sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    candidates = (
+        os.path.join(sys_root, "System32", "Npcap", "wpcap.dll"),
+        os.path.join(sys_root, "System32", "wpcap.dll"),
+    )
+    return any(os.path.isfile(p) for p in candidates)
+
+
+def detect_windows_network_capabilities(force_refresh: bool = False) -> dict[str, Any]:
+    """Probe Npcap presence (live) plus Wi-Fi/Mobile Hotspot availability (30s cache)."""
+    global _WIN_CAPS_CACHE
+    if not _is_windows_platform():
+        return {
+            "is_windows": False,
+            "npcap_installed": False,
+            "wifi_available": False,
+            "hotspot_supported": False,
+        }
+
+    npcap_ok = is_windows_npcap_installed()
+    now = time.monotonic()
+    if not force_refresh and _WIN_CAPS_CACHE is not None and (now - _WIN_CAPS_CACHE[0]) < _WIN_CAPS_CACHE_TTL:
+        cached = _WIN_CAPS_CACHE[1]
+        return {
+            "is_windows": True,
+            "npcap_installed": npcap_ok,
+            "wifi_available": bool(cached.get("wifi_available", False)),
+            "hotspot_supported": bool(cached.get("hotspot_supported", False)),
+        }
+
+    ps = r"""
+$hasWifi = $false
+try {
+  $adapters = Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue
+  foreach ($a in $adapters) {
+    if ($a.Status -eq 'Not Present') { continue }
+    $pm = [string]$a.PhysicalMediaType
+    $nm = [string]$a.Name
+    $desc = [string]$a.InterfaceDescription
+    if ($pm -like '*802.11*' -or $pm -like '*Wireless*' -or $a.NdisPhysicalMedium -eq 9 -or
+        $nm -like '*Wi-Fi*' -or $nm -like '*WLAN*' -or
+        $desc -like '*Wi-Fi*' -or $desc -like '*Wireless*' -or $desc -like '*802.11*') {
+      $hasWifi = $true
+      break
+    }
+  }
+} catch {}
+$canHotspot = $hasWifi
+try {
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  $profile = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
+  if ($profile) {
+    $cap = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::GetTetheringCapabilityFromConnectionProfile($profile)
+    $canHotspot = ($cap -eq 'Enabled')
+  }
+} catch {}
+Write-Output ("WIFI=" + ([int]$hasWifi) + "|HOTSPOT=" + ([int]$canHotspot))
+"""
+    wifi_ok = False
+    hotspot_ok = False
+    try:
+        kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "timeout": 5,
+            "check": False,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+            **kwargs,
+        )
+        out = (r.stdout or "").strip()
+        m = re.search(r"WIFI=([01])\|HOTSPOT=([01])", out)
+        if m:
+            wifi_ok = m.group(1) == "1"
+            hotspot_ok = m.group(2) == "1"
+    except Exception:
+        wifi_ok = False
+        hotspot_ok = False
+
+    _WIN_CAPS_CACHE = (now, {"wifi_available": wifi_ok, "hotspot_supported": hotspot_ok})
+    return {
+        "is_windows": True,
+        "npcap_installed": npcap_ok,
+        "wifi_available": wifi_ok,
+        "hotspot_supported": hotspot_ok,
+    }
+
+
+def fetch_latest_npcap_url() -> str:
+    """Resolve latest official Npcap installer URL from npcap.com, with pinned fallback."""
+    try:
+        req = urllib.request.Request(_NPCAP_DOWNLOAD_PAGE, headers={"User-Agent": "StationZhora/1.0"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            html = resp.read(256_000).decode("utf-8", "ignore")
+        m = _NPCAP_EXE_URL_RE.search(html)
+        if m:
+            return "https://npcap.com" + m.group(1)
+    except Exception:
+        pass
+    return _NPCAP_FALLBACK_URLS[0]
+
+
+def install_windows_npcap() -> dict[str, Any]:
+    """Download official Npcap installer from npcap.com and launch its standard GUI (no /S)."""
+    if not _is_windows_platform():
+        return {"ok": False, "error": "Npcap нужен только на Windows."}
+    if is_windows_npcap_installed():
+        return {"ok": True, "already_installed": True}
+
+    candidates: list[str] = []
+    for url in (fetch_latest_npcap_url(), *_NPCAP_FALLBACK_URLS):
+        if url and url not in candidates:
+            candidates.append(url)
+
+    exe_path = Path(tempfile.gettempdir()) / "zhora-npcap-setup.exe"
+    used_url = ""
+    for url in candidates:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "StationZhora/1.0"})
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                data = resp.read(16 * 1024 * 1024)
+            if len(data) < 100_000 or data[:2] != b"MZ":
+                continue
+            exe_path.write_bytes(data)
+            used_url = url
+            break
+        except Exception:
+            continue
+
+    if not used_url:
+        return {
+            "ok": False,
+            "open_url": "https://npcap.com/#download",
+            "error": "Не удалось скачать установщик Npcap автоматически. Открой npcap.com и установи вручную.",
+        }
+
+    try:
+        if hasattr(os, "startfile"):
+            os.startfile(str(exe_path))
+        else:
+            subprocess.Popen([str(exe_path)])
+    except Exception as exc:
+        return {
+            "ok": False,
+            "open_url": "https://npcap.com/#download",
+            "error": f"Не удалось запустить установщик Npcap: {str(exc)[:180]}",
+        }
+
+    return {"ok": True, "launched": True, "url": used_url, "path": str(exe_path)}
 
 
 def start_windows_hotspot() -> dict[str, Any]:
