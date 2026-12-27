@@ -203,6 +203,125 @@ class DiagnosticsTests(unittest.TestCase):
             col.save_cursor(cur, 42)
             self.assertEqual(col.load_cursor(cur), 42)
 
+        # Verify extended structured metadata fields
+        reports_ext = [
+            {
+                "id": 8,
+                "report_id": "ZH-TEST8",
+                "created_at": 1766700001,
+                "payload": {
+                    "schema_version": 1,
+                    "report_id": "ZH-TEST8",
+                    "includes_conversations": True,
+                    "speaker": {
+                        "platform": "yandexstation_2",
+                        "firmware_before": "0.100.1.0",
+                        "post_reset_firmware": "0.18.1.23.factory",
+                        "target_ota_version": "0.369.1.46",
+                    },
+                },
+            }
+        ]
+        _, _, meta_ext = col.build_loki_streams(reports_ext)["streams"][0]["values"][0]
+        self.assertEqual(meta_ext["post_reset_firmware"], "0.18.1.23.factory")
+        self.assertEqual(meta_ext["ota_target"], "0.369.1.46")
+        self.assertEqual(meta_ext["has_conversations"], "true")
+
+    def test_post_json_retries_and_falls_back_to_direct(self):
+        import urllib.error
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        calls: list[str] = []
+
+        class _FailOpener:
+            def open(self, _req, timeout=15.0):
+                calls.append("default")
+                raise urllib.error.URLError("proxy broken")
+
+        class _OkOpener:
+            def open(self, _req, timeout=15.0):
+                calls.append("direct")
+                return _FakeResp(b'{"ok":true,"report_id":"ZH-OK999"}')
+
+        with (
+            mock.patch.object(ZDIAG.urllib.request, "build_opener", side_effect=[_FailOpener(), _OkOpener()]),
+            mock.patch.object(ZDIAG.time, "sleep"),
+            mock.patch.object(ZDIAG, "record_event"),
+        ):
+            raw = ZDIAG._post_json("https://zhora.pro/api/report", b"{}", timeout=5.0)
+        self.assertEqual(calls, ["default", "direct"])
+        self.assertIn(b"ZH-OK999", raw)
+
+    def test_fit_bundle_to_budget_preserves_firmware_timeline(self):
+        timeline = {
+            "observed_uas": [{"platform": "yandexmini_2", "version": "0.18.1.23.factory", "is_factory": True, "path": "/generate_204"}],
+            "post_reset_firmware": "0.18.1.23.factory",
+            "ota_requests": [{"action": "factory_offer", "platform": "yandexmini_2", "current_version": "0.18.1.23.factory", "target_version": "0.369.1.46", "reason": ""}],
+            "served_ota_version": "0.369.1.46",
+            "upstream_ota_version": "",
+            "ota_domains_queried": ["quasar.yandex.net"],
+        }
+        payload = {
+            "schema_version": 1,
+            "speaker": {"platform": "yandexmini_2", "firmware_timeline": timeline},
+            "network": {"router_brand": "keenetic"},
+            "provisioning": {"steps": [{"id": "connect", "status": "ok"}], "log_tail": ["p" * 200] * 80},
+            "stand": {
+                "log_tail": ["s" * 250] * 150,
+                "dns_log_tail": ["d" * 250] * 120,
+                "local_log_tail": ["l" * 250] * 80,
+            },
+            "runtime": {"errors": [{"text": "e" * 200}] * 40, "events_tail": [{"msg": "v" * 250}] * 60},
+            "station_log_tail": ["z" * 250] * 60,
+            "conversations": [{"user": "u" * 300, "assistant": "a" * 300}] * 25,
+        }
+        trimmed = ZDIAG._fit_bundle_to_budget(payload, max_bytes=30 * 1024)
+        self.assertEqual(trimmed["speaker"]["firmware_timeline"], timeline)
+        self.assertEqual(trimmed["provisioning"]["steps"], [{"id": "connect", "status": "ok"}])
+        self.assertLessEqual(len(trimmed["conversations"]), 10)
+        self.assertLessEqual(len(trimmed["stand"]["dns_log_tail"]), 60)
+
+    def test_build_diagnostic_bundle_opt_in_conversations(self):
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+            logs_dir = data_dir / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            (logs_dir / "dialogs.jsonl").write_text(
+                json.dumps({"ts": "2026-12-27T12:00:00+00:00", "source": "copilot_station", "user": "мой ключ AIzaSySecretKey1234567890ABCDEF", "assistant": "привет"}) + "\n",
+                encoding="utf-8",
+            )
+            fake_station = {
+                "version": "1.0.0",
+                "recent_dialogs": [{"ts": "2026-12-27T12:01:00+00:00", "source": "voice", "user": "который час", "assistant": "полдень"}],
+                "_station_log_tail": ["[zhora] started"],
+            }
+            with (
+                mock.patch.object(ZDIAG.ZC, "get_data_dir", return_value=data_dir),
+                mock.patch.object(ZDIAG, "fetch_station_diag", return_value=dict(fake_station)),
+            ):
+                b_off = ZDIAG.build_diagnostic_bundle({"station": {}}, include_conversations=False)
+            self.assertFalse(b_off["includes_conversations"])
+            self.assertNotIn("conversations", b_off)
+            self.assertNotIn("recent_dialogs", b_off.get("station_diag") or {})
+            self.assertEqual(b_off["station_log_tail"], ["[zhora] started"])
+
+            with (
+                mock.patch.object(ZDIAG.ZC, "get_data_dir", return_value=data_dir),
+                mock.patch.object(ZDIAG, "fetch_station_diag", return_value=dict(fake_station)),
+            ):
+                b_on = ZDIAG.build_diagnostic_bundle({"station": {}}, include_conversations=True)
+            self.assertTrue(b_on["includes_conversations"])
+            self.assertEqual(len(b_on["conversations"]), 2)
+            dumped = json.dumps(b_on["conversations"], ensure_ascii=False)
+            self.assertIn("который час", dumped)
+            self.assertNotIn("AIzaSySecretKey", dumped)
+
 
 if __name__ == "__main__":
     unittest.main()

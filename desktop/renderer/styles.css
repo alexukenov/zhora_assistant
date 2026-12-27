@@ -28,9 +28,9 @@
   --err: #e2616b;
   --err-soft: rgba(226, 97, 107, 0.14);
 
-  --font-display: "SF Pro Rounded", "SF Pro Display", "Segoe UI Variable Display", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
-  --font-body: "SF Pro Text", "Segoe UI Variable Text", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
-  --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-display: "Wix Madefor Display", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-body: "Golos Text", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --r-sm: 8px;
@@ -178,10 +178,20 @@ body.platform-darwin .window-drag-area {
   transform: scale(1.06);
   display: block;
 }
+.avatar-ring.brand-avatar,
 .brand-avatar {
-  width: 36px;
-  height: 36px;
-  box-shadow: 0 0 0 1px rgba(255, 240, 222, 0.14);
+  width: 40px;
+  height: 40px;
+  border-radius: 0;
+  overflow: visible;
+  background: transparent;
+  box-shadow: none;
+}
+.avatar-ring.brand-avatar img,
+.brand-avatar img {
+  object-fit: contain;
+  transform: none;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.42));
 }
 
 .brand-meta {
@@ -4725,11 +4735,6 @@ body.platform-darwin .cp-topbar {
   color: var(--text);
 }
 
-.cp-mascot-cta {
-  width: 100%;
-  justify-content: center;
-}
-
 /* Right Scrollable Main Column */
 .cp-main-col {
   overflow-y: auto;
@@ -5361,6 +5366,98 @@ body.platform-darwin .cp-topbar {
 .diag-report-result.is-ok { border: 1px solid rgba(77, 196, 132, 0.4); color: #9ae3b8; }
 .diag-report-result.is-err { border: 1px solid rgba(239, 98, 98, 0.4); color: #f6a4a4; }
 
+.wizard-top-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  -webkit-app-region: no-drag;
+}
+.wizard-report-btn,
+.cp-report-btn {
+  color: var(--muted);
+  white-space: nowrap;
+}
+.wizard-report-btn:hover,
+.cp-report-btn:hover {
+  color: var(--text);
+}
+
+.cp-report-modal {
+  width: min(560px, calc(100vw - 32px));
+}
+.report-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.report-note-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.report-section-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.report-textarea {
+  width: 100%;
+  min-height: 76px;
+  resize: vertical;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 240, 222, 0.14);
+  background: rgba(14, 12, 10, 0.65);
+  color: var(--text);
+  font: inherit;
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+.report-textarea:focus {
+  outline: none;
+  border-color: rgba(235, 149, 62, 0.65);
+  box-shadow: 0 0 0 3px rgba(235, 149, 62, 0.14);
+}
+.report-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.report-option-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 240, 222, 0.1);
+  background: rgba(255, 244, 232, 0.03);
+  cursor: pointer;
+}
+.report-option-card.is-locked {
+  cursor: default;
+  border-color: rgba(77, 196, 132, 0.25);
+  background: rgba(77, 196, 132, 0.04);
+}
+.report-option-card input[type="checkbox"] {
+  margin-top: 3px;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent, #eb953e);
+  flex-shrink: 0;
+}
+.report-option-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  font-size: 13.5px;
+  line-height: 1.4;
+}
+.report-actions-row {
+  flex-wrap: wrap;
+}
+
 @media (max-width: 900px) {
   .cp-stage {
     grid-template-columns: 1fr;
@@ -5439,4 +5536,70 @@ body.platform-darwin .cp-topbar {
 }
 @media (max-width: 640px) {
   .rem-form-row { grid-template-columns: 1fr; }
+}
+
+.cp-range-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+.cp-range-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.cp-range-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #f3ede4;
+}
+.cp-range-val {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #f5a623;
+  white-space: nowrap;
+}
+.cp-range-desc {
+  font-size: 12px;
+  color: rgba(243, 237, 228, 0.62);
+  line-height: 1.4;
+  margin-top: -4px;
+}
+.cp-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  outline: none;
+  cursor: pointer;
+}
+.cp-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #f5a623;
+  border: 2px solid #1b1713;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+  transition: transform 0.12s ease, background 0.12s ease;
+}
+.cp-range::-webkit-slider-thumb:hover {
+  transform: scale(1.1);
+  background: #ffbc45;
+}
+.cp-range:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 3px rgba(245, 166, 35, 0.35);
+}
+.cp-range-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }

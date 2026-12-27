@@ -108,12 +108,13 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-func (s *Server) handleDiag(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleDiag(w http.ResponseWriter, r *http.Request) {
 	var vpnSt any
 	if s.vpnMgr != nil {
 		vpnSt = s.vpnMgr.Status()
 	}
-	writeJSON(w, http.StatusOK, s.diag.Snapshot(s.version, vpnSt))
+	includeDialogs := r.URL.Query().Get("include_dialogs") == "1"
+	writeJSON(w, http.StatusOK, s.diag.SnapshotWithOptions(s.version, vpnSt, includeDialogs))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -204,17 +205,30 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	var replyText string
 	var toolCount int
+	var duckGen uint64
+	var duckFinal string
+	var duckCanceled bool
+	var duckShortConfirm bool
+	defer func() {
+		if duckGen != 0 {
+			s.tools.EndVoiceDuck(duckGen, duckFinal, duckCanceled, duckShortConfirm)
+		}
+	}()
+
 	if spoken, ok := s.tools.ConsumePendingSpokenReminder(lastUser); ok {
+		duckGen = s.tools.BeginVoiceDuck(r.Context())
 		replyText = spoken
 		log.Printf("[llm] voice=true fast_path=reminder_tts elapsed=%dms", time.Since(start).Milliseconds())
 	} else if s.tools.MusicEnabled() {
 		if fastReply, ok := s.tools.TryLocalSpotifyFastPath(r.Context(), lastUser, prevAssistant); ok {
 			replyText = fastReply
+			duckShortConfirm = true
 			log.Printf("[llm] voice=true fast_path=music elapsed=%dms", time.Since(start).Milliseconds())
 		}
 	}
 
 	if replyText == "" {
+		duckGen = s.tools.BeginVoiceDuck(r.Context())
 		toolQuery := selectVoiceToolQuery(filteredMsgs, voiceGap)
 		selectedTools := s.tools.SelectForQuery(toolQuery)
 		if s.tools.MusicEnabled() && s.tools.HasActiveMusicOrJob(r.Context()) {
@@ -236,6 +250,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 		replyText, err = s.runCompletionLoop(r.Context(), conv, selectedTools, payload, true, lastUser, start)
 		if err != nil {
+			duckCanceled = true
 			if errors.Is(err, context.Canceled) {
 				log.Printf("[llm] voice=true canceled elapsed=%dms", time.Since(start).Milliseconds())
 				return
@@ -254,6 +269,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	final := formatForSpeech(replyText, s.cfg.Assistant.Voice)
+	duckFinal = final
+	if duckGen == 0 && duckShortConfirm {
+		s.tools.EndActiveVoiceDuck(final, false, true)
+	}
+	if s.diag != nil {
+		s.diag.RecordDialog("voice", lastUser, final)
+	}
 	id := fmt.Sprintf("chatcmpl-zhora-%d", time.Now().UnixNano())
 	created := time.Now().Unix()
 
@@ -320,7 +342,11 @@ func (s *Server) ReplyForTelegram(ctx context.Context, history []ChatMessage) (s
 	if err != nil {
 		return "", err
 	}
-	return sanitizeModelReply(reply), nil
+	clean := sanitizeModelReply(reply)
+	if s.diag != nil {
+		s.diag.RecordDialog("telegram", tgUser, clean)
+	}
+	return clean, nil
 }
 
 func (s *Server) CompleteJSON(ctx context.Context, systemPrompt, userPrompt string) (string, error) {

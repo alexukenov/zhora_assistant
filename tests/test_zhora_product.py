@@ -117,18 +117,20 @@ class ZhoraConfigTest(unittest.TestCase):
 
     def test_station_voice_normalization_maps_unsupported_voices(self):
         expected_male = (
-            "zahar", "ermil", "valtz", "anton_samokhvalov",
+            "ermil", "zahar", "valtz", "anton_samokhvalov",
             "kostya", "zahar:pitch_down", "ermil:pitch_down", "zahar:fast",
         )
+        self.assertEqual(ZC.DEFAULT_CONFIG["assistant"]["voice"], "ermil")
         for alias in ("filipp", "dude", "smoky", "robot", "zombie"):
             self.assertEqual(ZC.normalize_station_voice(alias), "ermil", alias)
         for alias in ("kolya", "krosh"):
             self.assertEqual(ZC.normalize_station_voice(alias), "kostya", alias)
         for legacy in ("alena", "oksana", "jane", "omazh", "shitova.us", "unknown_voice"):
-            self.assertEqual(ZC.normalize_station_voice(legacy), "zahar", legacy)
+            self.assertEqual(ZC.normalize_station_voice(legacy), "ermil", legacy)
         for voice in expected_male:
             self.assertEqual(ZC.normalize_station_voice(voice), voice, voice)
 
+        self.assertEqual(ZC.format_speaker_tag("ermil"), '<speaker voice="ermil">')
         self.assertEqual(ZC.format_speaker_tag("zahar"), '<speaker voice="zahar">')
         self.assertEqual(ZC.format_speaker_tag("zahar:pitch_down"), '<speaker voice="zahar" effect="pitch_down">')
         self.assertEqual(ZC.format_speaker_tag("ermil:pitch_down"), '<speaker voice="ermil" effect="pitch_down">')
@@ -145,7 +147,7 @@ class ZhoraConfigTest(unittest.TestCase):
 
         for legacy in ("alena", "oksana", "jane", "omazh", "shitova.us"):
             cfg["assistant"]["voice"] = legacy
-            self.assertEqual(ZC.generate_standalone_config(cfg)["assistant"]["voice"], "zahar", legacy)
+            self.assertEqual(ZC.generate_standalone_config(cfg)["assistant"]["voice"], "ermil", legacy)
 
         for voice in expected_male:
             cfg["assistant"]["voice"] = voice
@@ -599,6 +601,142 @@ class StandaloneConfigTest(unittest.TestCase):
                 else:
                     os.environ["ZHORA_DATA_DIR"] = old_dir
                 ZC.invalidate_cache()
+
+    def test_merge_standalone_config_into_local_preserves_local_pc_fields_and_updates_station_settings(self):
+        local_cfg = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+        local_cfg["assistant"]["voice"] = "zahar:fast"
+        local_cfg["assistant"]["kids_mode"] = False
+        local_cfg["station"]["ip"] = "192.0.2.115"
+        local_cfg["station"]["ssh_port"] = 2222
+        local_cfg["station"]["ssh_user"] = "root"
+        local_cfg["station"]["ssh_key_path"] = "/local/mac/id_ed25519"
+        local_cfg["station"]["proxy_port"] = 8787
+        local_cfg["station"]["vpn_enabled"] = False
+        local_cfg["station"]["vpn_config"] = ""
+        local_cfg["pc_control"]["bridge_port"] = 19999
+        local_cfg["pc_control"]["bridge_token"] = "local-pc-secret"
+        local_cfg["pc_control"]["bookmarks"] = [{"name": "Home", "url": "https://example.com"}]
+        local_cfg["spotify"]["refresh_token"] = "old-rt"
+        local_cfg["spotify"]["account_name"] = "OldUser"
+        local_cfg["telegram_bot"]["voice_bot_enabled"] = False
+
+        sa_cfg = {
+            "assistant": {
+                "name": "Жора",
+                "user_name": "Алекс",
+                "city": "Екатеринбург",
+                "timezone": "Asia/Yekaterinburg",
+                "voice": "ermil",
+                "persona_style": "witty",
+                "kids_mode": True,
+                "allow_profanity_mirror": True,
+                "custom_prompt": "Короче отвечай",
+            },
+            "llm": {
+                "provider": "gemini",
+                "api_key": "AIzaSTATIONKEY123456",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                "model": "gemini-3.1-flash-lite",
+                "fallback_models": ["gemini-3-flash-preview"],
+                "force_ipv4": True,
+            },
+            "spotify": {
+                "enabled": True,
+                "client_id": "sp-cid",
+                "client_secret": "sp-sec",
+                "refresh_token": "new-rt",
+            },
+            "calendar": {
+                "enabled": True,
+                "ics_url": "https://cal.example.com/a.ics",
+                "ics_urls": [{"name": "Работа", "url": "https://cal.example.com/a.ics"}],
+                "remind_leads": [15, 5],
+                "quiet_start": "23:00",
+                "quiet_end": "08:00",
+                "speak_reminders": False,
+            },
+            "reminders": {
+                "default_lead_minutes": 15,
+                "speak_reminders": False,
+            },
+            "telegram_bot": {
+                "enabled": True,
+                "bot_token": "123:abc",
+                "chat_id": "999",
+            },
+            "vpn": {
+                "enabled": True,
+                "config": "vless://11111111-2222-3333-4444-555555555555@vpn.example.com:443#N",
+                "fallback_configs": ["vless://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee@vpn2.example.com:443#N2"],
+            },
+            "pc_control": {
+                "enabled": True,
+                "host": "192.0.2.99",
+                "port": 18791,
+                "token": "windows-pc-token",
+            },
+        }
+        merged, changed = ZC.merge_standalone_config_into_local(local_cfg, sa_cfg, soloist_key="sol-live-key")
+        self.assertEqual(merged["assistant"]["voice"], "ermil")
+        self.assertEqual(merged["assistant"]["city"], "Екатеринбург")
+        self.assertTrue(merged["assistant"]["kids_mode"])
+        self.assertFalse(merged["assistant"]["allow_profanity_mirror"])
+        self.assertEqual(merged["llm"]["api_key"], "AIzaSTATIONKEY123456")
+        self.assertEqual(merged["spotify"]["soloist_key"], "sol-live-key")
+        self.assertEqual(merged["spotify"]["refresh_token"], "new-rt")
+        self.assertEqual(merged["spotify"]["account_name"], "")
+        self.assertEqual(merged["calendar"]["ics_urls"], [{"name": "Работа", "url": "https://cal.example.com/a.ics"}])
+        self.assertEqual(merged["reminders"]["default_lead_minutes"], 15)
+        self.assertFalse(merged["reminders"]["speak_reminders"])
+        self.assertFalse(merged["telegram_bot"]["voice_bot_enabled"])
+        self.assertTrue(merged["station"]["vpn_enabled"])
+        self.assertTrue(merged["station"]["vpn_config"].startswith("vless://11111111"))
+        # PC-local fields must remain untouched.
+        self.assertEqual(merged["station"]["ip"], "192.0.2.115")
+        self.assertEqual(merged["station"]["ssh_key_path"], "/local/mac/id_ed25519")
+        self.assertEqual(merged["pc_control"]["bridge_port"], 19999)
+        self.assertEqual(merged["pc_control"]["bridge_token"], "local-pc-secret")
+        self.assertEqual(merged["pc_control"]["bookmarks"], [{"name": "Home", "url": "https://example.com"}])
+        self.assertTrue(merged["pc_control"]["enabled"])
+        for sec in ("assistant", "llm", "spotify", "calendar", "reminders", "telegram_bot", "station"):
+            self.assertIn(sec, changed)
+
+    def test_wakeword_sensitivity_and_duck_volume_pct_config_helpers(self):
+        # Threshold mapping: 60 -> balanced 0.45 / 0.29, 10 -> 0.70, 100 -> 0.32
+        self.assertEqual(ZC.wakeword_thresholds_for_sensitivity(60, "zhora_only"), ("0.99:0.45", "0.99:0.29"))
+        self.assertEqual(ZC.wakeword_thresholds_for_sensitivity(60, "zhora_and_alisa"), ("0.65:0.45", "0.42:0.29"))
+        self.assertEqual(ZC.wakeword_thresholds_for_sensitivity(10, "zhora_only")[0], "0.99:0.70")
+        self.assertEqual(ZC.wakeword_thresholds_for_sensitivity(100, "zhora_only")[0], "0.99:0.32")
+
+        # Inverse mapping round-trip
+        self.assertEqual(ZC.sensitivity_from_wakeword_thresholds("0.99:0.45"), 60)
+        self.assertEqual(ZC.sensitivity_from_wakeword_thresholds("0.99:0.70"), 10)
+        self.assertEqual(ZC.sensitivity_from_wakeword_thresholds("0.99:0.32"), 100)
+        self.assertIsNone(ZC.sensitivity_from_wakeword_thresholds("invalid"))
+
+        # generate_standalone_config + merge_standalone_config_into_local
+        cfg = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+        self.assertEqual(cfg["assistant"]["wakeword_sensitivity"], 60)
+        self.assertEqual(cfg["spotify"]["duck_volume_pct"], 50)
+        cfg["assistant"]["wakeword_sensitivity"] = 80
+        cfg["spotify"]["duck_volume_pct"] = 65
+        sa = ZC.generate_standalone_config(cfg)
+        self.assertEqual(sa["assistant"]["wakeword_sensitivity"], 80)
+        self.assertEqual(sa["spotify"]["duck_volume_pct"], 65)
+
+        local = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+        merged, changed = ZC.merge_standalone_config_into_local(local, sa, wakeword_sensitivity=90)
+        # Live flags.txt value (90) takes precedence over config.json (80)
+        self.assertEqual(merged["assistant"]["wakeword_sensitivity"], 90)
+        self.assertEqual(merged["spotify"]["duck_volume_pct"], 65)
+        self.assertIn("assistant", changed)
+        self.assertIn("spotify", changed)
+
+        # Clamping
+        self.assertEqual(ZC.normalize_duck_volume_pct(5), 15)
+        self.assertEqual(ZC.normalize_duck_volume_pct(150), 100)
+        self.assertEqual(ZC.normalize_wakeword_sensitivity(1), 10)
+        self.assertEqual(ZC.normalize_wakeword_sensitivity(200), 100)
 
     def test_yandex_music_routing_redaction_and_auth_save(self):
         import zhora_daemon as ZD

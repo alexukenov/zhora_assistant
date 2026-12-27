@@ -62,11 +62,13 @@ type Registry struct {
 	deezerAPIBase   string
 	lrclibBaseURL   string
 	youtubeBaseURL  string
-	ddgBaseURL      string
-	itunesBaseURL   string
-	closeIdle       func()
-	onTransportErr  func(error)
-	music           *musicEngine
+	ddgBaseURL        string
+	itunesBaseURL     string
+	quasarConvLogPath string
+	closeIdle         func()
+	onTransportErr    func(error)
+	music             *musicEngine
+	duck              *musicDucker
 
 	mu           sync.Mutex
 	cache        map[string]cacheEntry
@@ -95,6 +97,7 @@ func NewRegistry(
 		directClient:    directClient,
 		soloistLogPaths: []string{"/tmp/soloist-run/soloist.log.1", "/tmp/soloist-run/soloist.log"},
 		music:           newMusicEngine(),
+		duck:            newMusicDucker(cfg.Spotify.EffectiveDuckVolumePct()),
 		cache:           map[string]cacheEntry{},
 	}
 }

@@ -27,3 +27,10 @@ This project includes and integrates components from the following open-source p
 - Source: https://github.com/megataganrogchatgpt-lgtm/station-custom-wake-word
 - License: **Apache License 2.0**
 - Notes: The streaming depthwise-separable CNN architecture, engine-compatible int8 TFLite export, metadata patcher (`right_context`, IO tensor ordering), and deployment procedure for Station Mini 2 are based on `station-custom-wake-word`. The bundled `provisioner/wakeword/model.tflite` («Жора») was trained from scratch using multi-voice synthetic speech (`Silero v4`, `Piper ONNX`, macOS `say`, plus offline pitch/formant-shifted voice profiles).
+
+## 6. Bundled Fonts (Website & Desktop App)
+- Locations: `website/assets/fonts/`, `desktop/renderer/fonts/`
+- License: **SIL Open Font License 1.1 (OFL-1.1)** — free for personal and commercial use, embedding, and redistribution.
+- **Wix Madefor Display** — designed by Dalton Maag for Wix (https://github.com/wix-incubator/wixmadefor).
+- **Golos Text** — designed by Alexandra Korolkova & Vitaly Kuzmin, Paratype (https://github.com/googlefonts/golos-text).
+- **JetBrains Mono** — designed by JetBrains s.r.o. (https://github.com/JetBrains/JetBrainsMono).

@@ -15,7 +15,7 @@ const (
 	DefaultModel       = "gemini-3.1-flash-lite"
 	DefaultBaseURL     = "https://generativelanguage.googleapis.com/v1beta/openai"
 	DefaultTimezone    = "Europe/Moscow"
-	DefaultVoice       = "zahar"
+	DefaultVoice       = "ermil"
 )
 
 var DefaultFallbackModels = []string{
@@ -73,11 +73,27 @@ type LLMConfig struct {
 }
 
 type SpotifyConfig struct {
-	Enabled      bool   `json:"enabled"`
-	ClientID     string `json:"client_id"`
-	ClientSecret string `json:"client_secret"`
-	RefreshToken string `json:"refresh_token,omitempty"`
-	SoloistDir   string `json:"soloist_dir"`
+	Enabled       bool   `json:"enabled"`
+	ClientID      string `json:"client_id"`
+	ClientSecret  string `json:"client_secret"`
+	RefreshToken  string `json:"refresh_token,omitempty"`
+	SoloistDir    string `json:"soloist_dir"`
+	DuckVolumePct *int   `json:"duck_volume_pct,omitempty"`
+}
+
+// EffectiveDuckVolumePct returns Spotify ducking level in 15..100 (100 = disabled). Defaults to 50.
+func (s SpotifyConfig) EffectiveDuckVolumePct() int {
+	if s.DuckVolumePct == nil {
+		return 50
+	}
+	v := *s.DuckVolumePct
+	if v >= 100 {
+		return 100
+	}
+	if v < 15 {
+		return 15
+	}
+	return v
 }
 
 type YandexMusicConfig struct {

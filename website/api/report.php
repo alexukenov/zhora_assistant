@@ -8,7 +8,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
 }
 
 $cfg = zhora_load_config();
-$maxBytes = (int)($cfg['max_body_bytes'] ?? 262144);
+$maxBytes = (int)($cfg['max_body_bytes'] ?? 524288);
 $raw = file_get_contents('php://input', false, null, 0, $maxBytes + 1);
 if ($raw === false || strlen($raw) === 0) {
     zhora_send_json(400, ['ok' => false, 'error' => 'Empty payload']);
@@ -36,7 +36,16 @@ try {
     $appVersion = substr((string)($cleaned['app']['version'] ?? ''), 0, 32);
     $os = substr((string)($cleaned['app']['os'] ?? ''), 0, 32);
     $speakerPlatform = substr((string)($cleaned['speaker']['platform'] ?? ''), 0, 48);
-    $firmware = substr((string)($cleaned['speaker']['firmware_before'] ?? ($cleaned['provisioning']['firmware_before'] ?? '')), 0, 64);
+    $postResetFw = substr((string)($cleaned['speaker']['post_reset_firmware'] ?? ($cleaned['speaker']['firmware_timeline']['post_reset_firmware'] ?? '')), 0, 64);
+    $otaTarget = substr((string)($cleaned['speaker']['target_ota_version'] ?? ''), 0, 64);
+    $firmware = substr((string)(
+        ($cleaned['speaker']['firmware_before'] ?? '')
+        ?: $postResetFw
+        ?: ($cleaned['speaker']['firmware_after'] ?? '')
+        ?: ($cleaned['provisioning']['firmware_before'] ?? '')
+    ), 0, 64);
+    $hasNote = !empty($cleaned['user_note']);
+    $hasConversations = !empty($cleaned['includes_conversations']) || !empty($cleaned['conversations']);
     $routerBrand = substr((string)($cleaned['network']['router_brand'] ?? 'unknown'), 0, 32);
     $provisionState = substr((string)($cleaned['provisioning']['state'] ?? 'idle'), 0, 24);
     $failedStep = substr((string)($cleaned['provisioning']['failed_step'] ?? ''), 0, 48);
@@ -80,6 +89,10 @@ try {
         'os' => $os,
         'speaker_platform' => $speakerPlatform,
         'firmware' => $firmware,
+        'post_reset_fw' => $postResetFw,
+        'ota_target' => $otaTarget,
+        'has_note' => $hasNote,
+        'has_conversations' => $hasConversations,
         'router_brand' => $routerBrand,
         'failed_step' => $failedStep,
         'tls_rejected' => $tlsRejected,

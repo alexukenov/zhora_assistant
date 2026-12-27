@@ -14,6 +14,8 @@ const (
 	DefaultMaxLogBytes = 512 * 1024 // 512 KB active + 512 KB .1 backup = ~1 MB max
 	MaxRecentErrors    = 40
 	MaxSummaryLen      = 200
+	MaxRecentDialogs   = 15
+	MaxDialogTextLen   = 400
 )
 
 // RotatingWriter writes log output to a file and rotates to path+".1"
@@ -121,12 +123,21 @@ type ErrorEvent struct {
 	Summary  string `json:"summary"`
 }
 
+// DialogEntry stores a redacted opt-in recent conversation turn for user-initiated reports.
+type DialogEntry struct {
+	TS        string `json:"ts"`
+	Source    string `json:"source"`
+	User      string `json:"user"`
+	Assistant string `json:"assistant"`
+}
+
 // Tracker maintains bounded runtime failure counters and a ring buffer for /health/diag.
 type Tracker struct {
 	mu        sync.Mutex
 	startedAt time.Time
 	counts    map[string]int
 	events    []ErrorEvent
+	dialogs   []DialogEntry
 	redact    func(string) string
 }
 
@@ -135,6 +146,7 @@ func NewTracker(redact func(string) string) *Tracker {
 		startedAt: time.Now(),
 		counts:    make(map[string]int),
 		events:    make([]ErrorEvent, 0, MaxRecentErrors),
+		dialogs:   make([]DialogEntry, 0, MaxRecentDialogs),
 		redact:    redact,
 	}
 }
@@ -181,12 +193,46 @@ func (t *Tracker) RecordError(category, code, summary string) {
 	}
 }
 
+func (t *Tracker) RecordDialog(source, userText, assistantText string) {
+	if t == nil {
+		return
+	}
+	if source == "" {
+		source = "voice"
+	}
+	u := userText
+	a := assistantText
+	if t.redact != nil {
+		u = t.redact(u)
+		a = t.redact(a)
+	}
+	ev := DialogEntry{
+		TS:        time.Now().UTC().Format(time.RFC3339),
+		Source:    source,
+		User:      truncateRunes(u, MaxDialogTextLen),
+		Assistant: truncateRunes(a, MaxDialogTextLen),
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.dialogs) >= MaxRecentDialogs {
+		copy(t.dialogs, t.dialogs[1:])
+		t.dialogs[len(t.dialogs)-1] = ev
+	} else {
+		t.dialogs = append(t.dialogs, ev)
+	}
+}
+
 func (t *Tracker) Snapshot(version string, vpnStatus any) map[string]any {
+	return t.SnapshotWithOptions(version, vpnStatus, false)
+}
+
+func (t *Tracker) SnapshotWithOptions(version string, vpnStatus any, includeDialogs bool) map[string]any {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 
 	if t == nil {
-		return map[string]any{
+		out := map[string]any{
 			"version":       version,
 			"uptime_sec":    0,
 			"mem_alloc_kb":  ms.Alloc / 1024,
@@ -196,6 +242,10 @@ func (t *Tracker) Snapshot(version string, vpnStatus any) map[string]any {
 			"recent_errors": []ErrorEvent{},
 			"vpn":           vpnStatus,
 		}
+		if includeDialogs {
+			out["recent_dialogs"] = []DialogEntry{}
+		}
+		return out
 	}
 
 	t.mu.Lock()
@@ -205,10 +255,15 @@ func (t *Tracker) Snapshot(version string, vpnStatus any) map[string]any {
 	}
 	eventsCopy := make([]ErrorEvent, len(t.events))
 	copy(eventsCopy, t.events)
+	var dialogsCopy []DialogEntry
+	if includeDialogs {
+		dialogsCopy = make([]DialogEntry, len(t.dialogs))
+		copy(dialogsCopy, t.dialogs)
+	}
 	uptime := int64(time.Since(t.startedAt).Seconds())
 	t.mu.Unlock()
 
-	return map[string]any{
+	out := map[string]any{
 		"version":       version,
 		"uptime_sec":    uptime,
 		"mem_alloc_kb":  ms.Alloc / 1024,
@@ -218,4 +273,8 @@ func (t *Tracker) Snapshot(version string, vpnStatus any) map[string]any {
 		"recent_errors": eventsCopy,
 		"vpn":           vpnStatus,
 	}
+	if includeDialogs {
+		out["recent_dialogs"] = dialogsCopy
+	}
+	return out
 }

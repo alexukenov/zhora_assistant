@@ -3640,6 +3640,189 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
         self.assertFalse(rep2["repaired"])
         ssh_mock2.assert_not_called()
 
+    def test_pull_standalone_config_from_station_reads_config_reminders_notes_and_soloist_key(self):
+        import json
+        import os
+        import tempfile
+        import zhora_config as ZC
+
+        sa_cfg = {
+            "assistant": {"name": "Жора", "user_name": "Алекс", "voice": "ermil", "city": "Казань", "timezone": "Europe/Moscow"},
+            "llm": {"provider": "gemini", "api_key": "AIzaPULLED999999"},
+            "spotify": {"enabled": True, "client_id": "cid", "client_secret": "csec"},
+            "reminders": {"default_lead_minutes": 10, "speak_reminders": True},
+            "vpn": {"enabled": False, "config": ""},
+        }
+        reminders = [{"id": "r1", "text": "Позвонить", "remind_at": "2027-01-01T10:00:00Z", "fired": False}]
+        notes = [{"text": "Купить молоко", "created_at": "2026-12-27T10:00:00Z"}]
+        fake_out = (
+            "===ZHORA_SA_CFG_BEGIN===\n" + json.dumps(sa_cfg, ensure_ascii=False) + "\n===ZHORA_SA_CFG_END===\n"
+            "===ZHORA_REM_BEGIN===\n" + json.dumps(reminders, ensure_ascii=False) + "\n===ZHORA_REM_END===\n"
+            "===ZHORA_NOTES_BEGIN===\n" + json.dumps(notes, ensure_ascii=False) + "\n===ZHORA_NOTES_END===\n"
+            "===ZHORA_SOLKEY_BEGIN===\nsol-key-from-speaker\n===ZHORA_SOLKEY_END===\n"
+        )
+
+        class FakeAdbT:
+            kind = "adb"
+            def run(self, cmd, timeout=12.0):
+                return 0, fake_out
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            old_dir = os.environ.get("ZHORA_DATA_DIR")
+            os.environ["ZHORA_DATA_DIR"] = td
+            ZC.invalidate_cache()
+            try:
+                local = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+                local["station"]["ip"] = "192.0.2.115"
+                local["assistant"]["voice"] = "zahar:fast"
+                ZC.save_config(local)
+                res = ZPROV.pull_standalone_config_from_station("192.0.2.115", cfg=local, transport=FakeAdbT())
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["has_standalone_config"])
+                self.assertTrue(res["changed"])
+                self.assertEqual(res["connected_via"], "adb")
+                self.assertEqual(res["config"]["assistant"]["voice"], "ermil")
+                self.assertEqual(res["config"]["spotify"]["soloist_key"], "sol-key-from-speaker")
+                self.assertEqual(res["reminders"], reminders)
+                self.assertEqual(res["notes"], notes)
+                reloaded = ZC.load_config(force_reload=True)
+                self.assertEqual(reloaded["assistant"]["voice"], "ermil")
+                self.assertEqual(reloaded["llm"]["api_key"], "AIzaPULLED999999")
+                self.assertEqual(reloaded["station"]["ip"], "192.0.2.115")
+            finally:
+                if old_dir is None:
+                    os.environ.pop("ZHORA_DATA_DIR", None)
+                else:
+                    os.environ["ZHORA_DATA_DIR"] = old_dir
+                ZC.invalidate_cache()
+
+    def test_reminders_and_sync_use_open_transport_adb_fallback(self):
+        import json
+        from unittest import mock
+
+        pushed = {}
+
+        class FakeAdbT:
+            kind = "adb"
+            def run(self, cmd, timeout=10.0):
+                if "reminders.json" in cmd:
+                    return 0, json.dumps([{"id": "1", "text": "Тест", "fired": False}], ensure_ascii=False)
+                if "notes.json" in cmd:
+                    return 0, json.dumps([{"text": "Заметка", "created_at": "2026-12-27T00:00:00Z"}], ensure_ascii=False)
+                return 0, "OK"
+            def push_bytes(self, data, remote_path, mode=0o644):
+                assert isinstance(mode, int), f"mode must be int, got {type(mode)}"
+                pushed[remote_path] = (data, mode)
+            def close(self):
+                pass
+
+        cfg = {"station": {"ip": "192.0.2.115", "ssh_port": 2222, "mode": "standalone"}}
+        with (
+            mock.patch.object(ZPROV, "_tcp_open", side_effect=lambda ip, port, timeout=1.0: port == 5555),
+            mock.patch.object(ZPROV, "open_transport", return_value=FakeAdbT()) as open_mock,
+            mock.patch.object(ZPROV, "_authorize_local_ssh_key_over_transport", return_value=True) as pair_mock,
+        ):
+            r_get = ZPROV.read_station_reminders("192.0.2.115", cfg=cfg)
+            self.assertTrue(r_get["ok"])
+            self.assertEqual(len(r_get["reminders"]), 1)
+            r_put = ZPROV.write_station_reminders([{"id": "2", "text": "Ок"}], "192.0.2.115", cfg=cfg)
+            self.assertTrue(r_put["ok"])
+            self.assertEqual(pushed["/data/opt/zhora-standalone/reminders.json"][1], 0o600)
+            n_get = ZPROV.read_station_notes("192.0.2.115", cfg=cfg)
+            self.assertTrue(n_get["ok"])
+            self.assertEqual(len(n_get["notes"]), 1)
+            n_put = ZPROV.write_station_notes([{"text": "Н"}], "192.0.2.115", cfg=cfg)
+            self.assertTrue(n_put["ok"])
+            self.assertEqual(pushed["/data/opt/zhora-standalone/notes.json"][1], 0o600)
+            self.assertGreaterEqual(open_mock.call_count, 4)
+            self.assertGreaterEqual(pair_mock.call_count, 4)
+
+    def test_sync_updates_wakeword_sensitivity_only_when_changed_and_pull_reads_thr(self):
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+        import zhora_config as ZC
+
+        cmds = []
+
+        class FakeT:
+            kind = "ssh"
+            def __init__(self, cur_thr, cur_sub):
+                self.cur_thr = cur_thr
+                self.cur_sub = cur_sub
+            def run(self, cmd, timeout=10.0):
+                cmds.append(cmd)
+                if "WW_FOUND=1" in cmd:
+                    return 0, f"WW_FOUND=1\nWW_VER=ru-RU-custom-zhora-only-v1-int8-io\nWW_THR={self.cur_thr}\nWW_SUB={self.cur_sub}\n"
+                if "WW_UPDATED=1" in cmd:
+                    return 0, "WW_UPDATED=1\n"
+                return 0, ""
+            def push_bytes(self, data, remote_path, mode=0o644):
+                pass
+            def close(self):
+                pass
+
+        cfg = {
+            "station": {"ip": "192.0.2.50", "ssh_port": 2222, "mode": "standalone", "vpn_enabled": False, "vpn_config": ""},
+            "assistant": {"name": "Жора", "wakeword_sensitivity": 80},
+            "llm": {"api_key": "k"},
+            "spotify": {"enabled": False, "duck_volume_pct": 65},
+        }
+        want_thr, want_sub = ZC.wakeword_thresholds_for_sensitivity(80, "zhora_only")
+
+        # 1. Threshold differs -> updates flags.txt and soft-restarts quasar_launcher2.
+        cmds.clear()
+        with mock.patch.object(ZPROV.time, "sleep", return_value=None):
+            res1 = ZPROV.sync_standalone_config_to_station("192.0.2.50", cfg=cfg, transport=FakeT("0.99:0.45", "0.99:0.29"))
+        self.assertTrue(res1["ok"])
+        self.assertTrue(res1["wakeword_updated"])
+        self.assertIn("Отклик «Жора»", res1["modules"])
+        self.assertTrue(any(f"thresholds {want_thr}" in c and "pkill quasar_launcher2" in c for c in cmds))
+
+        # 2. Threshold already matches -> does NOT restart quasar_launcher2.
+        cmds.clear()
+        with mock.patch.object(ZPROV.time, "sleep", return_value=None):
+            res2 = ZPROV.sync_standalone_config_to_station("192.0.2.50", cfg=cfg, transport=FakeT(want_thr, want_sub))
+        self.assertTrue(res2["ok"])
+        self.assertFalse(res2["wakeword_updated"])
+        self.assertNotIn("Отклик «Жора»", res2["modules"])
+        self.assertFalse(any("pkill quasar_launcher2" in c for c in cmds))
+
+        # 3. pull_standalone_config_from_station reads ZHORA_WW_THR and maps it to UI sensitivity.
+        sa_cfg = {"assistant": {"voice": "ermil"}, "spotify": {"enabled": True, "duck_volume_pct": 65}}
+        fake_out = (
+            "===ZHORA_SA_CFG_BEGIN===\n" + json.dumps(sa_cfg) + "\n===ZHORA_SA_CFG_END===\n"
+            "===ZHORA_REM_BEGIN===\n[]\n===ZHORA_REM_END===\n"
+            "===ZHORA_NOTES_BEGIN===\n[]\n===ZHORA_NOTES_END===\n"
+            "===ZHORA_SOLKEY_BEGIN===\n\n===ZHORA_SOLKEY_END===\n"
+            "===ZHORA_WW_THR_BEGIN===\n0.99:0.32\n===ZHORA_WW_THR_END===\n"
+        )
+        class FakePullT:
+            kind = "ssh"
+            def run(self, cmd, timeout=12.0):
+                return 0, fake_out
+            def close(self):
+                pass
+        with tempfile.TemporaryDirectory() as td:
+            old_dir = os.environ.get("ZHORA_DATA_DIR")
+            os.environ["ZHORA_DATA_DIR"] = td
+            ZC.invalidate_cache()
+            try:
+                local = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+                res3 = ZPROV.pull_standalone_config_from_station("192.0.2.50", cfg=local, transport=FakePullT())
+                self.assertTrue(res3["ok"])
+                self.assertEqual(res3["config"]["assistant"]["wakeword_sensitivity"], 100)
+                self.assertEqual(res3["config"]["spotify"]["duck_volume_pct"], 65)
+            finally:
+                if old_dir is None:
+                    os.environ.pop("ZHORA_DATA_DIR", None)
+                else:
+                    os.environ["ZHORA_DATA_DIR"] = old_dir
+                ZC.invalidate_cache()
+
     def test_sync_standalone_config_updates_outdated_binary(self):
         import tempfile
         from pathlib import Path
@@ -4483,6 +4666,27 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
         self.assertFalse(mod._should_spoof_dns(b"quasar.yandex.ru", "192.168.137.1"))
         self.assertEqual(mod._best_ips("192.168.137.42"), ["192.168.137.1"])
         self.assertEqual(mod._dns_dst_tag("wd:77.88.8.8"), " [wd:77.88.8.8]")
+
+    def test_parse_stand_firmware_timeline(self):
+        stand_log = "\n".join([
+            "[SPEAKER-UA] ip=192.168.0.114 platform=yandexmidi version=0.18.1.23.factory-4 is_factory=1 path=/generate_204",
+            "[OTA-REQ] platform=yandexmidi current_ver=0.18.1.23.factory-4 path=/check_updates",
+            "  >>> [OTA-FACTORY] yandexmidi (0.18.1.23.factory-4) -> автоматически отдаю проверенную 0.369.1.46 <<<",
+            "  >>> [OTA-NONE] platform=yandexstation_2 current_ver=2.0.1 reason=unsupported_or_not_factory — hasUpdate:false <<<",
+            "[OTA-UPSTREAM] platform=yandexstation_2 current_ver=2.0.1 has_update=1 target_ver=2.10.5 host=quasar.s3.yandex.net",
+        ])
+        dns_log = "\n".join([
+            "192.168.0.114 A quasar.yandex.net -> 192.168.0.160 [l2:192.168.0.1]",
+            "192.168.0.114 BLOCK-OTA quasar.s3.yandex.net (type 1) -> NXDOMAIN",
+        ])
+        tl = ZPROV.parse_stand_firmware_timeline(stand_log, dns_log)
+        self.assertEqual(tl["post_reset_firmware"], "0.18.1.23.factory-4")
+        self.assertEqual(tl["served_ota_version"], "0.369.1.46")
+        self.assertEqual(tl["upstream_ota_version"], "2.10.5")
+        self.assertEqual(tl["observed_uas"][0]["platform"], "yandexmidi")
+        self.assertTrue(tl["observed_uas"][0]["is_factory"])
+        self.assertEqual([r["action"] for r in tl["ota_requests"]], ["request", "factory_offer", "none", "upstream"])
+        self.assertEqual(tl["ota_domains_queried"], ["quasar.yandex.net", "quasar.s3.yandex.net"])
 
     def test_windivert_struct_layout_and_packet_helpers(self):
         import ctypes

@@ -815,7 +815,9 @@ class EquasarHandler(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):
         # оказывается, алиска через этот эндпоинт не только проверяет связь, но и ставит часы
         if self.path.split("?")[0] == "/generate_204":
-            if "factory" in (self.headers.get("User-Agent") or "").lower():
+            ua_head = self.headers.get("User-Agent") or ""
+            _log_speaker_ua(self.client_address[0], ua_head, self.path)
+            if "factory" in ua_head.lower():
                 global _LAST_FACTORY_204_TS
                 _LAST_FACTORY_204_TS = time.monotonic()
                 if sys.platform == "darwin":
@@ -1006,6 +1008,9 @@ class EquasarHandler(http.server.BaseHTTPRequestHandler):
         )
 
 
+        if is_column:
+            _log_speaker_ua(self.client_address[0], ua, self.path)
+
         # --- то, что не наше: кэшируем, чтобы 429 от Яндекса не долетал до колонки ---
         if path_l.startswith("/glagol/") or path_l.startswith("/telemetry") or path_l.startswith("/metrics"):
             self.serve_cached()
@@ -1088,6 +1093,10 @@ class EquasarHandler(http.server.BaseHTTPRequestHandler):
                     plat = ua_plat
                 if not cur and ua_ver:
                     cur = ua_ver
+            print(
+                f"[OTA-REQ] platform={plat or '?'} current_ver={cur or '?'} path={clean_path}",
+                flush=True,
+            )
             fw = fw_manifest(plat) if plat else None
             if not fw and OTA_FILE:
                 # старая плоская раскладка firmware/<версия>.zip
@@ -1136,9 +1145,19 @@ class EquasarHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(payload)
                 return
             # прошивки нет (или версия совпала, или run/no_downgrade) — обновлений не предлагаем
+            if already:
+                ota_reason = "already_on_target"
+            elif no_downgrade():
+                ota_reason = "no_downgrade"
+            else:
+                ota_reason = "unsupported_or_not_factory"
             payload = NO_UPDATE_PAYLOAD
-            print("  >>> [OTA] прошивки нет для этой модели — hasUpdate:false <<<")
-            log_local(f"OTA {self.path} -> hasUpdate:false")
+            print(
+                f"  >>> [OTA-NONE] platform={plat or '?'} current_ver={cur or '?'} "
+                f"reason={ota_reason} — hasUpdate:false <<<",
+                flush=True,
+            )
+            log_local(f"OTA-NONE {self.path} reason={ota_reason} -> hasUpdate:false")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -1297,6 +1316,26 @@ class EquasarHandler(http.server.BaseHTTPRequestHandler):
         try:
             r, data = self._upstream(host, ip, body, hdrs)
             log_yandex(f"{self.command} {self.path} -> {r.status} ({len(data)}b)")
+            path_low = (self.path or "").lower()
+            if ("check_updates" in path_low or "allow_update" in path_low) and data:
+                try:
+                    import urllib.parse as _u
+                    u_info = json.loads(data.decode("utf-8", errors="ignore"))
+                    if isinstance(u_info, dict) and (
+                        "hasUpdate" in u_info or "version" in u_info or "downloadUrl" in u_info
+                    ):
+                        plat_u, cur_u = _parse_speaker_ua_and_query(self.headers.get("User-Agent", ""), self.path)
+                        has_upd = "1" if u_info.get("hasUpdate") else "0"
+                        tgt_ver = str(u_info.get("version") or "-")
+                        dl_url = str(u_info.get("downloadUrl") or "")
+                        dl_host = _u.urlparse(dl_url).hostname if dl_url else ""
+                        print(
+                            f"[OTA-UPSTREAM] platform={plat_u or '?'} current_ver={cur_u or '?'} "
+                            f"has_update={has_upd} target_ver={tgt_ver or '-'} host={dl_host or '-'}",
+                            flush=True,
+                        )
+                except Exception:
+                    pass
             if r.status == 200:
                 try:
                     os.makedirs(CACHE_DIR, exist_ok=True)
@@ -1348,6 +1387,26 @@ class EquasarHandler(http.server.BaseHTTPRequestHandler):
             hdrs = {k: v for k, v in self.headers.items() if k.lower() not in skip}
             r, data = self._upstream(host, ip, body, hdrs)
             log_yandex(f"{self.command} {self.path} -> {r.status} ({len(data)}b)")
+            path_low = (self.path or "").lower()
+            if ("check_updates" in path_low or "allow_update" in path_low) and data:
+                try:
+                    import urllib.parse as _u
+                    u_info = json.loads(data.decode("utf-8", errors="ignore"))
+                    if isinstance(u_info, dict) and (
+                        "hasUpdate" in u_info or "version" in u_info or "downloadUrl" in u_info
+                    ):
+                        plat_u, cur_u = _parse_speaker_ua_and_query(self.headers.get("User-Agent", ""), self.path)
+                        has_upd = "1" if u_info.get("hasUpdate") else "0"
+                        tgt_ver = str(u_info.get("version") or "-")
+                        dl_url = str(u_info.get("downloadUrl") or "")
+                        dl_host = _u.urlparse(dl_url).hostname if dl_url else ""
+                        print(
+                            f"[OTA-UPSTREAM] platform={plat_u or '?'} current_ver={cur_u or '?'} "
+                            f"has_update={has_upd} target_ver={tgt_ver or '-'} host={dl_host or '-'}",
+                            flush=True,
+                        )
+                except Exception:
+                    pass
             if dump_path and r.status == 200:
                 try:
                     with open(dump_path, "wb") as f:
@@ -1391,6 +1450,48 @@ TARGET_SPEAKER_IPS = set()
 _ACTIVE_DHCP_SRV = None
 _ACTIVE_RDNSS_SRV = None
 _LAST_FACTORY_204_TS = 0.0
+_SEEN_SPEAKER_UAS = set()
+_SEEN_SPEAKER_UAS_LOCK = threading.Lock()
+
+
+def _parse_speaker_ua_and_query(ua, path):
+    plat = ""
+    ver = ""
+    try:
+        import urllib.parse as _u
+        q = _u.parse_qs(_u.urlparse(path or "").query)
+        ver = (q.get("version") or [""])[0].strip()
+        plat = (q.get("platform") or q.get("device_type") or [""])[0].strip()
+    except Exception:
+        pass
+    ua_s = str(ua or "").strip()
+    if (not plat or not ver) and "/" in ua_s:
+        ua_plat, _, ua_rest = ua_s.partition("/")
+        ua_plat = ua_plat.strip()
+        ua_ver = ua_rest.strip().split()[0] if ua_rest.strip() else ""
+        if not plat and ua_plat:
+            plat = ua_plat
+        if not ver and ua_ver:
+            ver = ua_ver
+    return plat, ver
+
+
+def _log_speaker_ua(client_ip, ua, path):
+    plat, ver = _parse_speaker_ua_and_query(ua, path)
+    if not plat and not ver:
+        return
+    clean_path = (path or "").split("?", 1)[0]
+    key = (plat.lower(), ver.lower())
+    with _SEEN_SPEAKER_UAS_LOCK:
+        if key in _SEEN_SPEAKER_UAS:
+            return
+        _SEEN_SPEAKER_UAS.add(key)
+    is_factory = "1" if ("factory" in ver.lower() or "factory" in str(ua or "").lower()) else "0"
+    print(
+        f"[SPEAKER-UA] ip={client_ip} platform={plat or '?'} version={ver or '?'} "
+        f"is_factory={is_factory} path={clean_path or '/'}",
+        flush=True,
+    )
 OTA_BLOCK_EXACT = {b"quasar.s3.yandex.net", b"storage.mds.yandex.net"}
 OTA_BLOCK_SUFFIXES = (b".cdn.yandex.net",)
 BLOCK_OTA_CDN = os.environ.get("EQUASAR_BLOCK_OTA_CDN") == "1"

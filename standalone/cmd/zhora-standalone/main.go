@@ -192,6 +192,8 @@ func main() {
 	reg.SetCurator(srv.CompleteJSON)
 	reg.StartSpotifyHistorySync(ctx)
 	reg.StartReminderScheduler(ctx)
+	reg.SetQuasarConvLogPath("/tmp/quasar-conv.jsonl")
+	reg.StartQuasarDuckWatcher(ctx)
 	tgBot := telegram.NewBot(cfg, vpnMgr, srv, reg)
 
 	httpSrv := &http.Server{
@@ -227,6 +229,7 @@ func main() {
 
 	<-ctx.Done()
 	log.Printf("[zhora] shutting down...")
+	reg.RestoreVoiceDuckNow()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)

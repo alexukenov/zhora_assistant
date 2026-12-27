@@ -83,3 +83,35 @@ func TestTrackerRingBufferRedactAndSnapshot(t *testing.T) {
 		t.Fatalf("secret leaked in event summary: %s", events[0].Summary)
 	}
 }
+
+func TestTrackerDialogsOptInAndRedact(t *testing.T) {
+	tr := NewTracker(func(s string) string {
+		return strings.ReplaceAll(s, "SECRET_TOKEN", "***")
+	})
+
+	for i := 0; i < MaxRecentDialogs+5; i++ {
+		tr.RecordDialog("voice", fmt.Sprintf("q%d SECRET_TOKEN", i), fmt.Sprintf("a%d", i))
+	}
+	tr.RecordDialog("telegram", "tg-q", "tg-a")
+
+	defaultSnap := tr.Snapshot("1.0.0", nil)
+	if _, exists := defaultSnap["recent_dialogs"]; exists {
+		t.Fatalf("default Snapshot must omit recent_dialogs")
+	}
+
+	optInSnap := tr.SnapshotWithOptions("1.0.0", nil, true)
+	dialogs, ok := optInSnap["recent_dialogs"].([]DialogEntry)
+	if !ok {
+		t.Fatalf("expected []DialogEntry, got %T", optInSnap["recent_dialogs"])
+	}
+	if len(dialogs) != MaxRecentDialogs {
+		t.Fatalf("expected %d dialogs, got %d", MaxRecentDialogs, len(dialogs))
+	}
+	if strings.Contains(dialogs[0].User, "SECRET_TOKEN") {
+		t.Fatalf("secret leaked in dialog user text: %s", dialogs[0].User)
+	}
+	last := dialogs[len(dialogs)-1]
+	if last.Source != "telegram" || last.User != "tg-q" || last.Assistant != "tg-a" {
+		t.Fatalf("unexpected last dialog entry: %+v", last)
+	}
+}

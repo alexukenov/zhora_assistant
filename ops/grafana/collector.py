@@ -81,13 +81,29 @@ def build_loki_streams(reports: list[dict[str, Any]]) -> dict[str, Any]:
                 or (payload.get("stand") or {}).get("tls_cert_rejected")
             ) else "false",
         }
+        speaker_obj = payload.get("speaker") if isinstance(payload.get("speaker"), dict) else {}
+        fw_timeline = speaker_obj.get("firmware_timeline") if isinstance(speaker_obj.get("firmware_timeline"), dict) else {}
         structured_meta = {
             "report_id": str(item.get("report_id") or payload.get("report_id") or "ZH-LOCAL"),
             "firmware": str(
                 item.get("firmware")
-                or (payload.get("speaker") or {}).get("firmware_before")
+                or speaker_obj.get("firmware_before")
                 or ""
             ),
+            "post_reset_firmware": str(
+                speaker_obj.get("post_reset_firmware")
+                or fw_timeline.get("post_reset_firmware")
+                or ""
+            ),
+            "ota_target": str(
+                speaker_obj.get("target_ota_version")
+                or fw_timeline.get("served_ota_version")
+                or fw_timeline.get("upstream_ota_version")
+                or ""
+            ),
+            "has_conversations": "true" if (
+                payload.get("includes_conversations") or payload.get("conversations")
+            ) else "false",
             "app_version": str(item.get("app_version") or (payload.get("app") or {}).get("version") or ""),
         }
         line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))

@@ -427,7 +427,7 @@
     const cfg = br.getConfig();
     const nameVal = cfg?.assistant?.user_name || "";
     const curStyle = cfg?.assistant?.persona_style || "friendly";
-    const curVoice = cfg?.assistant?.voice || "zahar";
+    const curVoice = cfg?.assistant?.voice || "ermil";
     const kidsMode = Boolean(cfg?.assistant?.kids_mode);
     const speech = nameVal
       ? `Привет, ${nameVal}! Приятно познакомиться. Выбери, какой характер и голос тебе ближе — и погнали дальше.`
@@ -4107,6 +4107,11 @@
         return;
       }
       nextStep();
+    });
+    $("#btnWizReport")?.addEventListener("click", () => {
+      const stepId = STEPS[curIdx] || "step";
+      const trig = stepId === "flash_speaker" ? "provision_stuck" : `wizard_${stepId}`;
+      B()?.openReport?.(trig);
     });
     $("#btnWizSkipToApp")?.addEventListener("click", async () => {
       await saveSilently();

@@ -4,8 +4,9 @@ declare(strict_types=1);
 function zhora_load_config(): array {
     $defaults = [
         'export_token' => '',
+        'admin_password_hash' => '',
         'rate_limit_per_hour' => 15,
-        'max_body_bytes' => 262144,
+        'max_body_bytes' => 524288,
         'retention_days' => 30,
         'max_stored_reports' => 5000,
         'tg_bot_token' => '',
@@ -134,10 +135,32 @@ function zhora_prune_old(PDO $pdo, int $retentionDays, int $maxStored): void {
     }
 }
 
-function zhora_check_rate_limit(PDO $pdo, int $limitPerHour): bool {
+function zhora_verify_admin_password(string $password, string $storedHash): bool {
+    $hash = trim($storedHash);
+    if ($password === '' || $hash === '') {
+        return false;
+    }
+    if (str_starts_with($hash, 'pbkdf2_sha256$')) {
+        $parts = explode('$', $hash);
+        if (count($parts) !== 4) {
+            return false;
+        }
+        $iters = (int)$parts[1];
+        $salt = @hex2bin($parts[2]);
+        $expected = @hex2bin($parts[3]);
+        if ($iters < 10000 || $iters > 2000000 || $salt === false || $expected === false || strlen($expected) === 0) {
+            return false;
+        }
+        $calc = hash_pbkdf2('sha256', $password, $salt, $iters, strlen($expected), true);
+        return hash_equals($expected, $calc);
+    }
+    return password_verify($password, $hash);
+}
+
+function zhora_check_named_rate_limit(PDO $pdo, string $scope, int $limitPerHour): bool {
     $ip = (string)($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0');
-    $dailySalt = date('Y-m-d') . '-zhora-diag';
-    $ipHash = hash('sha256', $ip . '|' . $dailySalt);
+    $dailySalt = date('Y-m-d') . '-zhora-' . $scope;
+    $ipHash = hash('sha256', $scope . '|' . $ip . '|' . $dailySalt);
     $bucket = (int)floor(time() / 3600);
 
     $stmt = $pdo->prepare(
@@ -150,6 +173,10 @@ function zhora_check_rate_limit(PDO $pdo, int $limitPerHour): bool {
     $sel->execute([':h' => $ipHash, ':b' => $bucket]);
     $hits = (int)$sel->fetchColumn();
     return $hits <= max(1, $limitPerHour);
+}
+
+function zhora_check_rate_limit(PDO $pdo, int $limitPerHour): bool {
+    return zhora_check_named_rate_limit($pdo, 'diag', $limitPerHour);
 }
 
 function zhora_notify_telegram(array $cfg, array $meta): void {
@@ -168,9 +195,22 @@ function zhora_notify_telegram(array $cfg, array $meta): void {
     if ($meta['failed_step'] !== '') {
         $lines[] = 'Сбой на шаге: ' . $meta['failed_step'];
     }
+    if (!empty($meta['post_reset_fw'])) {
+        $lines[] = 'После сброса: ' . $meta['post_reset_fw'];
+    }
+    if (!empty($meta['ota_target'])) {
+        $lines[] = 'Цель OTA: ' . $meta['ota_target'];
+    }
+    if (!empty($meta['has_conversations'])) {
+        $lines[] = 'Диалоги: приложены (с согласия)';
+    }
+    if (!empty($meta['has_note'])) {
+        $lines[] = 'Есть комментарий пользователя';
+    }
     if (!empty($meta['tls_rejected'])) {
         $lines[] = 'TLS rejected: YES';
     }
+    $lines[] = 'Открыть: https://zhora.pro/admin/?id=' . rawurlencode((string)$meta['report_id']);
     $body = json_encode([
         'chat_id' => $chatId,
         'text' => implode("\n", $lines),

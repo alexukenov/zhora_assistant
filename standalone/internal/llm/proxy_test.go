@@ -80,6 +80,12 @@ func TestChatCompletionsMarkdownStripAndSpeakerTag(t *testing.T) {
 	if p := formatForSpeech("Привет", "dude"); p != `<speaker voice="ermil">Привет` {
 		t.Fatalf("expected legacy alias dude -> ermil, got %q", p)
 	}
+	if def := config.Default().Assistant.Voice; def != "ermil" {
+		t.Fatalf("expected default voice ermil, got %q", def)
+	}
+	if p := formatForSpeech("Привет", ""); p != `<speaker voice="ermil">Привет` {
+		t.Fatalf("expected empty voice fallback -> ermil, got %q", p)
+	}
 }
 
 func TestThoughtSignaturePreservedAcrossToolRounds(t *testing.T) {

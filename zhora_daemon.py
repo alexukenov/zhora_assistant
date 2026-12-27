@@ -1833,7 +1833,8 @@ def make_handler(manager: ServiceManager, control_token: str):
 
                 if path == "/api/diagnostics/preview" and method == "GET":
                     trigger = (qs.get("trigger") or ["manual"])[0].strip()
-                    inc_station = (qs.get("station_diag") or ["1"])[0].strip() not in ("0", "false", "no")
+                    inc_station = (qs.get("station_diag") or ["0"])[0].strip() not in ("0", "false", "no")
+                    inc_conv = (qs.get("include_conversations") or ["0"])[0].strip() in ("1", "true", "yes")
                     cfg = ZC.load_config()
                     bundle = ZDIAG.build_diagnostic_bundle(
                         cfg,
@@ -1844,6 +1845,7 @@ def make_handler(manager: ServiceManager, control_token: str):
                         recent_logs=LOG_BUFFER.get(200),
                         app_version=ZC.APP_VERSION,
                         include_station_diag=inc_station,
+                        include_conversations=inc_conv,
                     )
                     self._send(200, {"ok": True, "bundle": bundle, "endpoint": ZDIAG.get_report_url()})
                     return
@@ -1853,6 +1855,7 @@ def make_handler(manager: ServiceManager, control_token: str):
                     trigger = str(body.get("trigger") or "manual").strip()
                     user_note = str(body.get("user_note") or "").strip()
                     inc_station = bool(body.get("include_station_diag", True))
+                    inc_conv = bool(body.get("include_conversations", False))
                     cfg = ZC.load_config()
                     bundle = ZDIAG.build_diagnostic_bundle(
                         cfg,
@@ -1863,6 +1866,7 @@ def make_handler(manager: ServiceManager, control_token: str):
                         recent_logs=LOG_BUFFER.get(200),
                         app_version=ZC.APP_VERSION,
                         include_station_diag=inc_station,
+                        include_conversations=inc_conv,
                     )
                     res = ZDIAG.submit_diagnostic_report(bundle, user_note=user_note, cfg=cfg)
                     self._send(200 if res.get("ok") else 400, res)
@@ -1957,6 +1961,35 @@ def make_handler(manager: ServiceManager, control_token: str):
                         PC_BRIDGE.sync(cfg)
                     ip = str(body.get("ip") or (cfg.get("station") or {}).get("ip") or "").strip()
                     self._send(200, ZPROV.sync_standalone_config_to_station(ip=ip, cfg=cfg))
+                    return
+
+                if path == "/api/station/pull-standalone-config" and method == "POST":
+                    body = self._read_json()
+                    cfg = ZC.load_config()
+                    ip = str(body.get("ip") or (cfg.get("station") or {}).get("ip") or "").strip()
+                    res = ZPROV.pull_standalone_config_from_station(ip=ip, cfg=cfg)
+                    if res.get("ok") and res.get("has_standalone_config"):
+                        fresh_cfg = res.get("config") or cfg
+                        if res.get("changed"):
+                            try:
+                                ZAPPVPN.APP_VPN.sync(fresh_cfg)
+                            except Exception:
+                                pass
+                        tz_name = str((fresh_cfg.get("assistant") or {}).get("timezone") or "Europe/Moscow").strip()
+                        formatted_rem = _format_active_reminders(res.get("reminders") or [], tz_name)
+                        self._send(200, {
+                            "ok": True,
+                            "has_standalone_config": True,
+                            "connected_via": res.get("connected_via", ""),
+                            "ssh_paired": bool(res.get("ssh_paired")),
+                            "changed": bool(res.get("changed")),
+                            "changed_sections": res.get("changed_sections") or [],
+                            "config": fresh_cfg,
+                            "reminders": formatted_rem,
+                            "notes": res.get("notes") or [],
+                        })
+                        return
+                    self._send(200, res)
                     return
 
                 if path == "/api/reminders":
@@ -2338,7 +2371,12 @@ def make_handler(manager: ServiceManager, control_token: str):
                     return
 
                 if path == "/api/notes" and method == "GET":
-                    self._send(200, {"ok": True, "notes": _load_notes()})
+                    cfg = ZC.load_config()
+                    loaded = _notes_load(cfg)
+                    if not loaded.get("ok"):
+                        self._send(200, loaded)
+                        return
+                    self._send(200, {"ok": True, "source": loaded.get("source", "local"), "notes": loaded.get("notes") or []})
                     return
 
                 if path == "/api/notes" and method == "POST":
@@ -2347,18 +2385,50 @@ def make_handler(manager: ServiceManager, control_token: str):
                     if not txt:
                         self._send(400, {"ok": False, "error": "Пустая заметка"})
                         return
+                    cfg = ZC.load_config()
+                    if str(((cfg.get("station") or {}).get("mode")) or "").strip().lower() == "standalone":
+                        loaded = _notes_load(cfg)
+                        if not loaded.get("ok"):
+                            self._send(200, loaded)
+                            return
+                        notes = list(loaded.get("notes") or [])
+                        notes.append({
+                            "text": txt,
+                            "created_at": datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                        })
+                        saved = _notes_save(cfg, notes)
+                        if not saved.get("ok"):
+                            self._send(200, saved)
+                            return
+                        self._send(200, {"ok": True, "source": saved.get("source", "station"), "notes": notes})
+                        return
                     JT.jarvis_notes("add", txt)
-                    self._send(200, {"ok": True, "notes": _load_notes()})
+                    self._send(200, {"ok": True, "source": "local", "notes": _load_notes()})
                     return
 
                 m_note_del = re.fullmatch(r"/api/notes/(\d+)", path)
                 if m_note_del and method == "DELETE":
                     idx = int(m_note_del.group(1))
+                    cfg = ZC.load_config()
+                    if str(((cfg.get("station") or {}).get("mode")) or "").strip().lower() == "standalone":
+                        loaded = _notes_load(cfg)
+                        if not loaded.get("ok"):
+                            self._send(200, loaded)
+                            return
+                        notes = list(loaded.get("notes") or [])
+                        if 0 <= idx < len(notes):
+                            notes.pop(idx)
+                            saved = _notes_save(cfg, notes)
+                            if not saved.get("ok"):
+                                self._send(200, saved)
+                                return
+                        self._send(200, {"ok": True, "source": "station", "notes": notes})
+                        return
                     notes = _load_notes()
                     if 0 <= idx < len(notes):
                         notes.pop(idx)
                         JT.NOTES_FILE.write_text(json.dumps(notes, ensure_ascii=False, indent=2), encoding="utf-8")
-                    self._send(200, {"ok": True, "notes": notes})
+                    self._send(200, {"ok": True, "source": "local", "notes": notes})
                     return
 
                 if path == "/api/reminders" and method == "GET":
@@ -2482,6 +2552,24 @@ def _format_active_reminders(items: list[dict[str, Any]], tz_name: str) -> list[
 
 def _local_reminders_path() -> Path:
     return ZC.APP_DIR / "reminders.json"
+
+
+def _notes_load(cfg: dict[str, Any]) -> dict[str, Any]:
+    st = cfg.get("station") or {}
+    if str(st.get("mode") or "").strip().lower() == "standalone":
+        return ZPROV.read_station_notes(ip=str(st.get("ip") or ""), cfg=cfg)
+    return {"ok": True, "source": "local", "notes": _load_notes()}
+
+
+def _notes_save(cfg: dict[str, Any], items: list[dict[str, Any]]) -> dict[str, Any]:
+    st = cfg.get("station") or {}
+    if str(st.get("mode") or "").strip().lower() == "standalone":
+        return ZPROV.write_station_notes(items, ip=str(st.get("ip") or ""), cfg=cfg)
+    JT.NOTES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = JT.NOTES_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(JT.NOTES_FILE)
+    return {"ok": True, "source": "local"}
 
 
 def _reminders_load(cfg: dict[str, Any]) -> dict[str, Any]:

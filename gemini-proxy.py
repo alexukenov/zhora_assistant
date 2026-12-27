@@ -38,7 +38,7 @@ import jarvis_music_jobs as jobs
 UPSTREAM_HOST = "generativelanguage.googleapis.com"
 UPSTREAM_PREFIX = "/v1beta/openai"
 PORT = 8787
-JARVIS_VOICE = "zahar"  # SpeechKit voice: zahar, ermil, filipp, jane, omazh, alena
+JARVIS_VOICE = "ermil"  # SpeechKit voice: ermil, zahar, filipp, jane, omazh, alena
 DEFAULT_MODEL = "gemini-3.1-flash-lite"
 FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 ACTION_TIMEOUT = 60.0
@@ -1069,7 +1069,31 @@ class GeminiProxyHandler(http.server.BaseHTTPRequestHandler):
         if source in ("station", "telegram", "usb_mic"):
             trace["user"] = journal.redact(user, private)
             trace["reply"] = journal.redact(reply, private)
+            if user or reply:
+                self._record_copilot_dialog(source, user, reply)
         journal.record(source, "chat", ts=started_at, ms=journal.ms(t0), **trace)
+
+    def _record_copilot_dialog(self, source: str, user_text: str, reply_text: str) -> None:
+        try:
+            import datetime as _dt
+            path = ZC.get_data_dir() / "logs" / "dialogs.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            entry = {
+                "ts": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+                "source": f"copilot_{source}",
+                "user": ZC.redact_secrets(str(user_text or ""))[:400],
+                "assistant": ZC.redact_secrets(str(reply_text or ""))[:400],
+            }
+            lines: list[str] = []
+            if path.is_file():
+                try:
+                    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-29:]
+                except OSError:
+                    lines = []
+            lines.append(json.dumps(entry, ensure_ascii=False))
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except Exception:
+            pass
 
     def do_GET(self):
         self._proxy()

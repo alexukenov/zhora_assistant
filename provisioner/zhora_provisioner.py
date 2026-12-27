@@ -881,7 +881,12 @@ def get_wakeword_model_info() -> dict[str, Any]:
         return {"ok": False, "available": False, "error": str(exc)}
 
 
-def patch_wakeword_flags(base_flags_text: str, mode: str = "zhora_only", model_info: dict | None = None) -> str:
+def patch_wakeword_flags(
+    base_flags_text: str,
+    mode: str = "zhora_only",
+    model_info: dict | None = None,
+    sensitivity: int | None = None,
+) -> str:
     """Update spotter flags.txt for the bundled «Жора» TFLite model."""
     info = model_info if isinstance(model_info, dict) else get_wakeword_model_info()
     recs = (info.get("recommended_thresholds") or {}) if isinstance(info, dict) else {}
@@ -889,14 +894,19 @@ def patch_wakeword_flags(base_flags_text: str, mode: str = "zhora_only", model_i
     pair = recs.get(norm_mode) or {}
     default_thr = "0.50:0.55" if norm_mode == "zhora_and_alisa" else "0.99:0.55"
     default_sub = "0.32:0.35" if norm_mode == "zhora_and_alisa" else "0.99:0.35"
+    if sensitivity is not None:
+        thr_val, sub_val = ZC.wakeword_thresholds_for_sensitivity(sensitivity, mode=norm_mode)
+    else:
+        thr_val = str(pair.get("thresholds") or default_thr)
+        sub_val = str(pair.get("subthresholds") or default_sub)
     base_ver = str(info.get("version") or "ru-RU-custom-zhora-alisa-v1-int8-io")
     ver = base_ver if norm_mode == "zhora_and_alisa" else base_ver.replace("-alisa-", "-only-")
 
     replacements = {
         "commands": "1:2",
         "string-representations": "алиса:жора",
-        "thresholds": str(pair.get("thresholds") or default_thr),
-        "subthresholds": str(pair.get("subthresholds") or default_sub),
+        "thresholds": thr_val,
+        "subthresholds": sub_val,
         "use-tts-blocker": "false",
         "spotter-npu-model-path": "model.tflite",
         "spotter-npu-use-nnapi-delegate": "false",
@@ -1242,6 +1252,64 @@ class SshTransport(StationTransport):
         return res.stdout
 
 
+_PAIRED_SSH_KEYS: set[tuple[str, str]] = set()
+
+
+def _authorize_local_ssh_key_over_transport(t: StationTransport, cfg: dict, host: str = "") -> bool:
+    """When connected over ADB to a rooted station with dropbear, append this PC's SSH pubkey."""
+    if getattr(t, "kind", "") != "adb":
+        return False
+    target_host = str(host or getattr(t, "host", "") or getattr(getattr(t, "client", None), "host", "")).strip()
+    try:
+        rc_chk, out_chk = t.run('[ "$(id -u 2>/dev/null)" = "0" ] && [ -x /etc/init.d/S99zdropbear ] && echo OK || true', timeout=8.0)
+        if rc_chk != 0 or "OK" not in (out_chk or ""):
+            return False
+        priv_key, pub_key = _ensure_ssh_keypair(cfg)
+        if not pub_key:
+            return False
+        cache_key = (target_host, pub_key)
+        if target_host and cache_key in _PAIRED_SSH_KEYS:
+            return False
+        qpub = shlex.quote(pub_key)
+        rw_snip = _remount_rw_snippet("/root", "_WAS_RO")
+        rc_add, _ = t.run(
+            f"if grep -qF {qpub} /root/.ssh/authorized_keys 2>/dev/null; then exit 0; fi; "
+            f"{rw_snip}; "
+            "RC=0; "
+            "mkdir -p /root/.ssh && touch /root/.ssh/authorized_keys && "
+            f"(grep -qF {qpub} /root/.ssh/authorized_keys 2>/dev/null || printf '%s\\n' {qpub} >> /root/.ssh/authorized_keys) && "
+            "chmod 700 /root/.ssh && chmod 600 /root/.ssh/authorized_keys || RC=1; "
+            "sync; [ \"$_WAS_RO\" = \"1\" ] && mount -o remount,ro / 2>/dev/null || true; "
+            "exit $RC",
+            timeout=12.0,
+        )
+        if rc_add != 0:
+            return False
+        st = cfg.setdefault("station", {}) if isinstance(cfg, dict) else {}
+        cur_path = str(st.get("ssh_key_path") or "").strip()
+        if not cur_path or not Path(cur_path).expanduser().is_file():
+            st["ssh_key_path"] = str(priv_key)
+            try:
+                ZC.update_config({"station": {"ssh_key_path": str(priv_key)}})
+            except Exception:
+                pass
+        if target_host:
+            _PAIRED_SSH_KEYS.add(cache_key)
+        return True
+    except Exception:
+        return False
+
+
+def _open_station_transport_with_ssh_pairing(ip: str, cfg: dict | None = None) -> tuple[StationTransport, bool]:
+    """Open SSH (preferred) or ADB transport; auto-authorize this PC's SSH key when using ADB."""
+    data = cfg if isinstance(cfg, dict) else ZC.load_config()
+    t = open_transport(ip, cfg=data, prefer="auto")
+    ssh_paired = False
+    if getattr(t, "kind", "") == "adb":
+        ssh_paired = _authorize_local_ssh_key_over_transport(t, data, host=ip)
+    return t, ssh_paired
+
+
 def open_transport(ip: str, cfg: dict | None = None, prefer: str = "auto") -> StationTransport:
     """Open SSH or ADB transport to the station."""
     data = cfg if isinstance(cfg, dict) else ZC.load_config()
@@ -1522,6 +1590,7 @@ def inspect_station(
         "standalone_installed": False,
         "standalone_running": False,
         "standalone_mode": False,
+        "ssh_paired": False,
         "error": "",
     }
 
@@ -1586,12 +1655,18 @@ def inspect_station(
         result["wakeword_supported"] = kv.get("WW_SUP") == "1"
         result["wakeword_installed"] = kv.get("WW_INST") == "1"
         result["wakeword_version"] = kv.get("WW_VER", "")
+        if result["wakeword_installed"]:
+            result["wakeword_mode"] = "zhora_and_alisa" if "-alisa-" in result["wakeword_version"] else "zhora_only"
+        else:
+            result["wakeword_mode"] = ""
         result["online_validation_disabled"] = kv.get("WW_NOVAL") == "1"
         result["mac"] = kv.get("MAC", "").strip().lower()
         result["platform"] = kv.get("PLATFORM", "").strip().lower()
         result["standalone_installed"] = kv.get("SA_INST") == "1"
         result["standalone_running"] = kv.get("SA_RUN") == "1"
         result["standalone_mode"] = kv.get("SA_ACTIVE") == "1"
+        if getattr(t, "kind", "") == "adb" and result["is_root"] and result["ssh_installed"]:
+            result["ssh_paired"] = _authorize_local_ssh_key_over_transport(t, data, host=host)
         if not result["mac"]:
             try:
                 from provisioner.equasar import targeted_dhcp as _TD
@@ -2404,7 +2479,12 @@ class RootStandController:
         rdnss_ipv6_dns_seen = any("fd42:7a68:6f72:6100:" in ln.lower() for ln in dns_lines)
         dhcp_ack_seen = bool(re.search(r"\[dhcp\].*\bACK ->", stand_delta))
         l2_dns_active = "[l2-dns] активен для" in stand_delta
+        m_l2_backend = re.search(r"\[l2-dns\]\s+активен для[^\n]*?\[(darwin|linux|windows)\]", stand_delta, re.I)
+        l2_dns_backend = m_l2_backend.group(1).lower() if m_l2_backend else ""
         windivert_active = "[windivert-dns] активен для" in stand_delta
+        dns_delta_text = "\n".join(dns_lines)
+        hotspot_active = ("192.168.137." in dns_delta_text) or ("192.168.137." in stand_delta)
+        firmware_timeline = parse_stand_firmware_timeline(stand_delta, dns_delta_text)
         dhcp_router_faster = bool(re.search(r"\[dhcp\][^\n]*роутер\s+\S+\s+ответил быстрее", stand_delta))
         has_dns = ("DNS сервер слушает" in stand_delta) or (
             sys.platform == "darwin" and "DNS6 ULA-сокеты слушают" in stand_delta
@@ -2450,6 +2530,10 @@ class RootStandController:
             "dhcp_ack_seen": dhcp_ack_seen,
             "dhcp_router_faster": dhcp_router_faster,
             "l2_dns_active": l2_dns_active,
+            "l2_dns_backend": l2_dns_backend,
+            "windivert_active": windivert_active,
+            "hotspot_active": hotspot_active,
+            "firmware_timeline": firmware_timeline,
             "windivert_active": windivert_active,
             "windivert_bundled": bool(win_caps.get("windivert_bundled", False)),
             "npcap_installed": bool(win_caps.get("npcap_installed", False)),
@@ -2490,6 +2574,161 @@ _NPCAP_FALLBACK_URLS = (
 _NPCAP_EXE_URL_RE = re.compile(r"(?:https://npcap\.com)?(/dist/npcap-\d+\.\d+(?:\.\d+)?\.exe)", re.I)
 _WIN_CAPS_CACHE: tuple[float, dict[str, bool]] | None = None
 _WIN_CAPS_CACHE_TTL = 30.0
+
+
+_DNS_HOST_RE = re.compile(r"\b(?:A|AAAA|TYPE\d+|BLOCK-OTA)\s+([a-z0-9._-]+\.(?:yandex\.(?:net|ru|com)|ya\.ru))\b", re.I)
+
+
+def parse_stand_firmware_timeline(stand_text: str, dns_text: str = "") -> dict[str, Any]:
+    """Extract speaker model, initial/post-reset firmware versions, and OTA decisions from stand logs."""
+    observed_uas: list[dict[str, Any]] = []
+    seen_uas: set[tuple[str, str]] = set()
+    ota_requests: list[dict[str, str]] = []
+    post_reset_fw = ""
+    served_ota_ver = ""
+    upstream_ota_ver = ""
+    saw_tls_reject = False
+
+    def _add_ua(plat: str, ver: str, is_factory: bool, path: str) -> None:
+        nonlocal post_reset_fw
+        p = str(plat or "").strip()
+        v = str(ver or "").strip()
+        if not p and not v:
+            return
+        key = (p.lower(), v.lower())
+        if key not in seen_uas and len(observed_uas) < 12:
+            seen_uas.add(key)
+            observed_uas.append({
+                "platform": p,
+                "version": v,
+                "is_factory": bool(is_factory or ("factory" in v.lower())),
+                "path": str(path or "").strip()[:80],
+            })
+        if not post_reset_fw and v:
+            if is_factory or "factory" in v.lower() or saw_tls_reject:
+                post_reset_fw = v
+
+    for raw in str(stand_text or "").splitlines():
+        ln = raw.strip()
+        if not ln:
+            continue
+        if "[tls!]" in ln.lower():
+            saw_tls_reject = True
+
+        m_sp = re.search(
+            r"\[SPEAKER-UA\]\s+ip=\S+\s+platform=(\S+)\s+version=(\S+)\s+is_factory=([01])\s+path=(\S+)",
+            ln,
+        )
+        if m_sp:
+            plat = "" if m_sp.group(1) == "?" else m_sp.group(1)
+            ver = "" if m_sp.group(2) == "?" else m_sp.group(2)
+            _add_ua(plat, ver, m_sp.group(3) == "1", m_sp.group(4))
+            continue
+
+        m_ua = re.search(r"\]\s+(?:GET|POST|PUT|HEAD)\s+(\S+)\s+UA=([A-Za-z0-9._-]+/\S+)", ln)
+        if m_ua:
+            req_path = m_ua.group(1).split("?", 1)[0]
+            ua_plat, _, ua_ver = m_ua.group(2).partition("/")
+            if ua_plat.lower().startswith(("yandex", "cucumber")):
+                _add_ua(ua_plat, ua_ver, "factory" in ua_ver.lower(), req_path)
+
+        m_req = re.search(r"\[OTA-REQ\]\s+platform=(\S+)\s+current_ver=(\S+)(?:\s+path=(\S+))?", ln)
+        if m_req:
+            plat = "" if m_req.group(1) == "?" else m_req.group(1)
+            cur = "" if m_req.group(2) == "?" else m_req.group(2)
+            if cur and not post_reset_fw and ("factory" in cur.lower() or saw_tls_reject):
+                post_reset_fw = cur
+            if len(ota_requests) < 15:
+                ota_requests.append({
+                    "action": "request",
+                    "platform": plat,
+                    "current_version": cur,
+                    "target_version": "",
+                    "reason": "",
+                })
+            continue
+
+        m_fac = re.search(r"\[OTA-FACTORY\]\s+(\S+)\s+\(([^)]*)\)\s+->.*?([0-9]+\.[0-9][^\s<]+)", ln)
+        if m_fac:
+            plat = m_fac.group(1).strip()
+            cur = "" if m_fac.group(2).strip() == "?" else m_fac.group(2).strip()
+            tgt = m_fac.group(3).strip()
+            served_ota_ver = tgt
+            if cur and not post_reset_fw:
+                post_reset_fw = cur
+            if len(ota_requests) < 15:
+                ota_requests.append({
+                    "action": "factory_offer",
+                    "platform": plat,
+                    "current_version": cur,
+                    "target_version": tgt,
+                    "reason": "",
+                })
+            continue
+
+        m_auto = re.search(r"\[OTA-AUTO\]\s+у колонки\s+([^,]+),\s+у нас\s+([^\s—-]+)", ln)
+        if m_auto:
+            cur = "" if m_auto.group(1).strip() == "?" else m_auto.group(1).strip()
+            tgt = m_auto.group(2).strip()
+            served_ota_ver = tgt
+            if cur and not post_reset_fw and ("factory" in cur.lower() or saw_tls_reject):
+                post_reset_fw = cur
+            if len(ota_requests) < 15:
+                ota_requests.append({
+                    "action": "auto_offer",
+                    "platform": "",
+                    "current_version": cur,
+                    "target_version": tgt,
+                    "reason": "",
+                })
+            continue
+
+        m_none = re.search(r"\[OTA-NONE\]\s+platform=(\S+)\s+current_ver=(\S+)\s+reason=(\S+)", ln)
+        if m_none and len(ota_requests) < 15:
+            ota_requests.append({
+                "action": "none",
+                "platform": "" if m_none.group(1) == "?" else m_none.group(1),
+                "current_version": "" if m_none.group(2) == "?" else m_none.group(2),
+                "target_version": "",
+                "reason": m_none.group(3),
+            })
+            continue
+
+        m_up = re.search(
+            r"\[OTA-UPSTREAM\]\s+platform=(\S+)\s+current_ver=(\S+)\s+has_update=([01])\s+target_ver=(\S+)",
+            ln,
+        )
+        if m_up:
+            plat = "" if m_up.group(1) == "?" else m_up.group(1)
+            cur = "" if m_up.group(2) == "?" else m_up.group(2)
+            tgt = "" if m_up.group(4) == "-" else m_up.group(4)
+            if tgt:
+                upstream_ota_ver = tgt
+            if len(ota_requests) < 15:
+                ota_requests.append({
+                    "action": "upstream",
+                    "platform": plat,
+                    "current_version": cur,
+                    "target_version": tgt,
+                    "reason": "has_update" if m_up.group(3) == "1" else "no_update",
+                })
+
+    ota_domains: list[str] = []
+    seen_domains: set[str] = set()
+    for m_dom in _DNS_HOST_RE.finditer(str(dns_text or "")):
+        dom = m_dom.group(1).lower()
+        if dom not in seen_domains and len(ota_domains) < 20:
+            seen_domains.add(dom)
+            ota_domains.append(dom)
+
+    return {
+        "observed_uas": observed_uas,
+        "post_reset_firmware": post_reset_fw,
+        "ota_requests": ota_requests,
+        "served_ota_version": served_ota_ver,
+        "upstream_ota_version": upstream_ota_ver,
+        "ota_domains_queried": ota_domains,
+    }
 
 
 def _is_windows_platform() -> bool:
@@ -4114,7 +4353,13 @@ class ProvisionJobManager:
                             tpl_path = ww_dir / "flags.txt.template"
                             base_flags = tpl_path.read_text(encoding="utf-8") if tpl_path.is_file() else ""
 
-                        patched_flags = patch_wakeword_flags(base_flags, mode=ww_mode, model_info=ww_info).encode("utf-8")
+                        ww_sens = ZC.normalize_wakeword_sensitivity((cfg.get("assistant") or {}).get("wakeword_sensitivity", 60))
+                        patched_flags = patch_wakeword_flags(
+                            base_flags,
+                            mode=ww_mode,
+                            model_info=ww_info,
+                            sensitivity=ww_sens,
+                        ).encode("utf-8")
                         t.run("mkdir -p /data/opt/zhora-wakeword", timeout=10.0)
                         _push_resilient(model_bytes, "/data/opt/zhora-wakeword/model.tflite", mode=0o644)
                         _push_resilient(patched_flags, "/data/opt/zhora-wakeword/flags.txt", mode=0o644)
@@ -4602,7 +4847,7 @@ def sync_standalone_config_to_station(
     ssh_port = int(st.get("ssh_port") or 2222)
 
     owns = transport is None
-    if owns and not _tcp_open(target_ip, ssh_port, timeout=1.2):
+    if owns and not (_tcp_open(target_ip, ssh_port, timeout=1.2) or _tcp_open(target_ip, 5555, timeout=1.2)):
         return {
             "ok": False,
             "error": "Колонка сейчас недоступна в Wi-Fi. Убедись, что она включена, и попробуй снова.",
@@ -4612,7 +4857,7 @@ def sync_standalone_config_to_station(
     extra_secrets: list[str] = []
     try:
         if owns:
-            t = SshTransport(target_ip, cfg=data, port=ssh_port, timeout=6)
+            t, _ssh_paired = _open_station_transport_with_ssh_pairing(target_ip, data)
         assert t is not None
         rc_chk, _ = t.run("[ -x /etc/init.d/S98zhora-standalone ]", timeout=8.0)
         if rc_chk != 0:
@@ -4851,11 +5096,62 @@ def sync_standalone_config_to_station(
             )
             soloist_removed = "REMOVED=1" in (rm_out or "")
 
+        # Update custom «Жора» wake-word sensitivity in flags.txt only when changed.
+        wakeword_updated = False
+        try:
+            desired_sens = ZC.normalize_wakeword_sensitivity((data.get("assistant") or {}).get("wakeword_sensitivity", 60))
+            _rc_ww, ww_out = t.run(
+                "F=/system/vendor/quasar/spotter_models/activation/alisa/flags.txt; "
+                "if [ -f \"$F\" ] && grep -q 'ru-RU-custom-zhora' \"$F\" 2>/dev/null; then "
+                "  echo 'WW_FOUND=1'; "
+                "  echo \"WW_VER=$(grep -m1 '^version ' \"$F\" 2>/dev/null | cut -d' ' -f2-)\"; "
+                "  echo \"WW_THR=$(grep -m1 '^thresholds ' \"$F\" 2>/dev/null | cut -d' ' -f2-)\"; "
+                "  echo \"WW_SUB=$(grep -m1 '^subthresholds ' \"$F\" 2>/dev/null | cut -d' ' -f2-)\"; "
+                "else echo 'WW_FOUND=0'; fi",
+                timeout=8.0,
+            )
+            ww_kv = _parse_kv(ww_out)
+            if ww_kv.get("WW_FOUND") == "1":
+                ww_ver = ww_kv.get("WW_VER", "")
+                ww_mode = "zhora_and_alisa" if "-alisa-" in ww_ver else "zhora_only"
+                want_thr, want_sub = ZC.wakeword_thresholds_for_sensitivity(desired_sens, mode=ww_mode)
+                cur_thr = ww_kv.get("WW_THR", "").strip()
+                cur_sub = ww_kv.get("WW_SUB", "").strip()
+                if cur_thr != want_thr or cur_sub != want_sub:
+                    rw_snip = _remount_rw_snippet("/system/vendor/quasar", "_WAS_RO")
+                    upd_script = (
+                        f"{rw_snip}; "
+                        "RC=0; "
+                        "for F in /system/vendor/quasar/spotter_models/activation/alisa/flags.txt /data/opt/zhora-wakeword/flags.txt; do "
+                        "  [ -f \"$F\" ] || continue; "
+                        f"  if grep -q '^thresholds ' \"$F\"; then sed -i \"s|^thresholds .*|thresholds {want_thr}|\" \"$F\" || RC=1; "
+                        f"  else echo \"thresholds {want_thr}\" >> \"$F\" || RC=1; fi; "
+                        f"  if grep -q '^subthresholds ' \"$F\"; then sed -i \"s|^subthresholds .*|subthresholds {want_sub}|\" \"$F\" || RC=1; "
+                        f"  else echo \"subthresholds {want_sub}\" >> \"$F\" || RC=1; fi; "
+                        "done; "
+                        "sync; [ \"$_WAS_RO\" = \"1\" ] && mount -o remount,ro / 2>/dev/null || true; "
+                        "if [ \"$RC\" = \"0\" ]; then "
+                        "  pkill quasar_launcher2 2>/dev/null || true; "
+                        "  sleep 1; "
+                        "  killall maind 2>/dev/null || true; "
+                        "  sleep 1; "
+                        "  sh /system/vendor/quasar/run.sh </dev/null >/dev/null 2>&1 || true; "
+                        "  sh /data/opt/quasar-bridge/app/control.sh apply >/dev/null 2>&1 || true; "
+                        "  echo 'WW_UPDATED=1'; "
+                        "fi"
+                    )
+                    _rc_upd, upd_out = t.run(upd_script, timeout=25.0)
+                    wakeword_updated = "WW_UPDATED=1" in (upd_out or "")
+        except Exception:
+            wakeword_updated = False
+
         t.run("/etc/init.d/S98zhora-standalone restart </dev/null >/dev/null 2>&1", timeout=20.0)
         time.sleep(1.0)
         rc_run, _ = t.run("pidof zhora-standalone >/dev/null 2>&1", timeout=8.0)
 
         modules: list[str] = []
+        if wakeword_updated:
+            modules.append("Отклик «Жора»")
         if (sa_cfg.get("calendar") or {}).get("enabled"):
             modules.append("Календарь")
         if (sa_cfg.get("tracker") or {}).get("enabled"):
@@ -4881,6 +5177,7 @@ def sync_standalone_config_to_station(
             "binary_updated": binary_updated,
             "soloist_installed": soloist_installed,
             "soloist_removed": soloist_removed,
+            "wakeword_updated": wakeword_updated,
             "message": (
                 "Настройки и Spotify-плеер загружены в колонку. Выбери колонку один раз в приложении Spotify Connect."
                 if soloist_installed
@@ -4893,6 +5190,143 @@ def sync_standalone_config_to_station(
         return {
             "ok": False,
             "error": _redact(f"Не удалось загрузить настройки в колонку: {exc}", cfg=data, extra_secrets=extra_secrets),
+        }
+    finally:
+        if owns and t is not None:
+            t.close()
+
+
+def _extract_marked_section(text: str, begin: str, end: str) -> str | None:
+    i = text.find(begin)
+    if i < 0:
+        return None
+    start = i + len(begin)
+    j = text.find(end, start)
+    if j < 0:
+        return None
+    return text[start:j].strip()
+
+
+def pull_standalone_config_from_station(
+    ip: str = "",
+    cfg: dict | None = None,
+    transport: StationTransport | None = None,
+) -> dict[str, Any]:
+    """Pull live standalone config, reminders, notes, and Soloist key from the speaker."""
+    data = json.loads(json.dumps(cfg if isinstance(cfg, dict) else ZC.load_config()))
+    st = data.setdefault("station", {})
+    target_ip = str(ip or st.get("ip") or "").strip()
+    if not target_ip:
+        return {"ok": False, "offline": True, "error": "Не указан IP колонки."}
+    ssh_port = int(st.get("ssh_port") or 2222)
+    owns = transport is None
+    if owns and not (_tcp_open(target_ip, ssh_port, timeout=1.2) or _tcp_open(target_ip, 5555, timeout=1.2)):
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка сейчас не в сети — включи её в Wi-Fi.",
+        }
+
+    t = transport
+    ssh_paired = False
+    try:
+        if owns:
+            t, ssh_paired = _open_station_transport_with_ssh_pairing(target_ip, data)
+        assert t is not None
+        script = (
+            "if [ -f /data/opt/zhora-standalone/config.json ]; then\n"
+            "  echo '===ZHORA_SA_CFG_BEGIN==='\n"
+            "  cat /data/opt/zhora-standalone/config.json\n"
+            "  echo\n"
+            "  echo '===ZHORA_SA_CFG_END==='\n"
+            "fi\n"
+            "echo '===ZHORA_REM_BEGIN==='\n"
+            "if [ -f /data/opt/zhora-standalone/reminders.json ]; then cat /data/opt/zhora-standalone/reminders.json; else echo '[]'; fi\n"
+            "echo\n"
+            "echo '===ZHORA_REM_END==='\n"
+            "echo '===ZHORA_NOTES_BEGIN==='\n"
+            "if [ -f /data/opt/zhora-standalone/notes.json ]; then cat /data/opt/zhora-standalone/notes.json; else echo '[]'; fi\n"
+            "echo\n"
+            "echo '===ZHORA_NOTES_END==='\n"
+            "echo '===ZHORA_SOLKEY_BEGIN==='\n"
+            "if [ -s /bkupgrade/data/local/opt/soloist/etc/api.key ]; then\n"
+            "  tr -d '\\r\\n\\t ' < /bkupgrade/data/local/opt/soloist/etc/api.key\n"
+            "elif [ -s /data/local/opt/soloist/etc/api.key ]; then\n"
+            "  tr -d '\\r\\n\\t ' < /data/local/opt/soloist/etc/api.key\n"
+            "fi\n"
+            "echo\n"
+            "echo '===ZHORA_SOLKEY_END==='\n"
+            "echo '===ZHORA_WW_THR_BEGIN==='\n"
+            "if grep -q 'ru-RU-custom-zhora' /system/vendor/quasar/spotter_models/activation/alisa/flags.txt 2>/dev/null; then\n"
+            "  grep -m1 '^thresholds ' /system/vendor/quasar/spotter_models/activation/alisa/flags.txt 2>/dev/null | cut -d' ' -f2-\n"
+            "fi\n"
+            "echo\n"
+            "echo '===ZHORA_WW_THR_END==='\n"
+        )
+        rc, out = t.run(script, timeout=12.0)
+        if rc != 0 and not (out or "").strip():
+            return {"ok": False, "offline": True, "error": "Не получилось прочитать настройки с колонки."}
+        raw_out = out or ""
+        sa_raw = _extract_marked_section(raw_out, "===ZHORA_SA_CFG_BEGIN===", "===ZHORA_SA_CFG_END===")
+        if sa_raw is None:
+            return {
+                "ok": True,
+                "has_standalone_config": False,
+                "connected_via": getattr(t, "kind", ""),
+                "ssh_paired": ssh_paired,
+                "changed": False,
+            }
+        try:
+            sa_cfg = json.loads(sa_raw)
+        except json.JSONDecodeError:
+            return {"ok": False, "error": "Конфиг на колонке повреждён или не читается."}
+        if not isinstance(sa_cfg, dict):
+            return {"ok": False, "error": "Конфиг на колонке имеет неожиданный формат."}
+
+        rem_raw = _extract_marked_section(raw_out, "===ZHORA_REM_BEGIN===", "===ZHORA_REM_END===") or "[]"
+        try:
+            reminders_list = json.loads(rem_raw)
+        except json.JSONDecodeError:
+            reminders_list = []
+        if not isinstance(reminders_list, list):
+            reminders_list = []
+
+        notes_raw = _extract_marked_section(raw_out, "===ZHORA_NOTES_BEGIN===", "===ZHORA_NOTES_END===") or "[]"
+        try:
+            notes_list = json.loads(notes_raw)
+        except json.JSONDecodeError:
+            notes_list = []
+        if not isinstance(notes_list, list):
+            notes_list = []
+
+        soloist_key = (_extract_marked_section(raw_out, "===ZHORA_SOLKEY_BEGIN===", "===ZHORA_SOLKEY_END===") or "").strip()
+        ww_thr_raw = (_extract_marked_section(raw_out, "===ZHORA_WW_THR_BEGIN===", "===ZHORA_WW_THR_END===") or "").strip()
+        ww_sens = ZC.sensitivity_from_wakeword_thresholds(ww_thr_raw) if ww_thr_raw else None
+
+        merged, changed_sections = ZC.merge_standalone_config_into_local(
+            data,
+            sa_cfg,
+            soloist_key=soloist_key,
+            wakeword_sensitivity=ww_sens,
+        )
+        if changed_sections:
+            ZC.save_config(merged)
+        return {
+            "ok": True,
+            "has_standalone_config": True,
+            "connected_via": getattr(t, "kind", ""),
+            "ssh_paired": ssh_paired,
+            "changed": bool(changed_sections),
+            "changed_sections": changed_sections,
+            "config": merged,
+            "reminders": reminders_list,
+            "notes": notes_list,
+        }
+    except Exception:
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка сейчас не отвечает — попробуй обновить чуть позже.",
         }
     finally:
         if owns and t is not None:
@@ -4916,7 +5350,7 @@ def read_station_reminders(
         }
     ssh_port = int(st.get("ssh_port") or 2222)
     owns = transport is None
-    if owns and not _tcp_open(target_ip, ssh_port, timeout=1.2):
+    if owns and not (_tcp_open(target_ip, ssh_port, timeout=1.2) or _tcp_open(target_ip, 5555, timeout=1.2)):
         return {
             "ok": False,
             "offline": True,
@@ -4925,7 +5359,7 @@ def read_station_reminders(
     t = transport
     try:
         if owns:
-            t = SshTransport(target_ip, cfg=data, port=ssh_port, timeout=6)
+            t, _ssh_paired = _open_station_transport_with_ssh_pairing(target_ip, data)
         assert t is not None
         rc, out = t.run(
             "if [ -f /data/opt/zhora-standalone/reminders.json ]; then cat /data/opt/zhora-standalone/reminders.json; else echo '[]'; fi",
@@ -4974,7 +5408,7 @@ def write_station_reminders(
         }
     ssh_port = int(st.get("ssh_port") or 2222)
     owns = transport is None
-    if owns and not _tcp_open(target_ip, ssh_port, timeout=1.2):
+    if owns and not (_tcp_open(target_ip, ssh_port, timeout=1.2) or _tcp_open(target_ip, 5555, timeout=1.2)):
         return {
             "ok": False,
             "offline": True,
@@ -4983,17 +5417,118 @@ def write_station_reminders(
     t = transport
     try:
         if owns:
-            t = SshTransport(target_ip, cfg=data, port=ssh_port, timeout=6)
+            t, _ssh_paired = _open_station_transport_with_ssh_pairing(target_ip, data)
         assert t is not None
         payload = json.dumps(items, ensure_ascii=False, indent=2).encode("utf-8")
         t.run("mkdir -p /data/opt/zhora-standalone && chmod 700 /data/opt/zhora-standalone", timeout=6.0)
-        t.push_bytes(payload, "/data/opt/zhora-standalone/reminders.json", mode="0600")
+        t.push_bytes(payload, "/data/opt/zhora-standalone/reminders.json", mode=0o600)
         return {"ok": True, "source": "station"}
     except Exception:
         return {
             "ok": False,
             "offline": True,
             "error": "Колонка сейчас не отвечает — не получилось сохранить напоминание.",
+        }
+    finally:
+        if owns and t is not None:
+            t.close()
+
+
+def read_station_notes(
+    ip: str = "",
+    cfg: dict | None = None,
+    transport: StationTransport | None = None,
+) -> dict[str, Any]:
+    """Read /data/opt/zhora-standalone/notes.json from an autonomous station."""
+    data = json.loads(json.dumps(cfg if isinstance(cfg, dict) else ZC.load_config()))
+    st = data.setdefault("station", {})
+    target_ip = str(ip or st.get("ip") or "").strip()
+    if not target_ip:
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка пока не подключена. Укажи её в мастере настройки.",
+        }
+    ssh_port = int(st.get("ssh_port") or 2222)
+    owns = transport is None
+    if owns and not (_tcp_open(target_ip, ssh_port, timeout=1.2) or _tcp_open(target_ip, 5555, timeout=1.2)):
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка сейчас не в сети — включи её в Wi-Fi, чтобы увидеть заметки.",
+        }
+    t = transport
+    try:
+        if owns:
+            t, _ssh_paired = _open_station_transport_with_ssh_pairing(target_ip, data)
+        assert t is not None
+        rc, out = t.run(
+            "if [ -f /data/opt/zhora-standalone/notes.json ]; then cat /data/opt/zhora-standalone/notes.json; else echo '[]'; fi",
+            timeout=8.0,
+        )
+        if rc != 0:
+            return {
+                "ok": False,
+                "offline": True,
+                "error": "Не получилось прочитать заметки с колонки. Проверь, что она включена.",
+            }
+        raw = (out or "").strip() or "[]"
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = []
+        if not isinstance(parsed, list):
+            parsed = []
+        return {"ok": True, "source": "station", "notes": parsed}
+    except Exception:
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка сейчас не отвечает — попробуй обновить чуть позже.",
+        }
+    finally:
+        if owns and t is not None:
+            t.close()
+
+
+def write_station_notes(
+    items: list[dict[str, Any]],
+    ip: str = "",
+    cfg: dict | None = None,
+    transport: StationTransport | None = None,
+) -> dict[str, Any]:
+    """Atomically write /data/opt/zhora-standalone/notes.json to an autonomous station."""
+    data = json.loads(json.dumps(cfg if isinstance(cfg, dict) else ZC.load_config()))
+    st = data.setdefault("station", {})
+    target_ip = str(ip or st.get("ip") or "").strip()
+    if not target_ip:
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка пока не подключена. Укажи её в мастере настройки.",
+        }
+    ssh_port = int(st.get("ssh_port") or 2222)
+    owns = transport is None
+    if owns and not (_tcp_open(target_ip, ssh_port, timeout=1.2) or _tcp_open(target_ip, 5555, timeout=1.2)):
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка сейчас не в сети — не получилось сохранить заметку.",
+        }
+    t = transport
+    try:
+        if owns:
+            t, _ssh_paired = _open_station_transport_with_ssh_pairing(target_ip, data)
+        assert t is not None
+        payload = json.dumps(items, ensure_ascii=False, indent=2).encode("utf-8")
+        t.run("mkdir -p /data/opt/zhora-standalone && chmod 700 /data/opt/zhora-standalone", timeout=6.0)
+        t.push_bytes(payload, "/data/opt/zhora-standalone/notes.json", mode=0o600)
+        return {"ok": True, "source": "station"}
+    except Exception:
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка сейчас не отвечает — не получилось сохранить заметку.",
         }
     finally:
         if owns and t is not None:

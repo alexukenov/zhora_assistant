@@ -13,7 +13,7 @@ datas = [
     (str(ROOT / "provisioner" / "scripts"), "provisioner/scripts"),
     (str(ROOT / "provisioner" / "soloist"), "provisioner/soloist"),
     (str(ROOT / "provisioner" / "wakeword"), "provisioner/wakeword"),
-] + collect_data_files("tzdata")
+] + collect_data_files("tzdata") + collect_data_files("certifi")
 
 standalone_dir = ROOT / "provisioner" / "standalone"
 if standalone_dir.is_dir() and any(standalone_dir.iterdir()):
@@ -23,6 +23,7 @@ binaries = []
 
 hiddenimports = [
     "tzdata",
+    "certifi",
     "icalendar",
     "recurring_ical_events",
     "ddgs",

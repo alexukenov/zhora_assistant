@@ -39,7 +39,8 @@ DEFAULT_CONFIG: dict = {
     "assistant": {
         "name": "Жора",
         "user_name": "",
-        "voice": "zahar",
+        "voice": "ermil",
+        "wakeword_sensitivity": 60,
         "persona_style": "friendly",  # friendly | witty | concise | formal
         "custom_prompt": "",
         "city": "Москва",
@@ -85,6 +86,7 @@ DEFAULT_CONFIG: dict = {
         "soloist_key": "",
         "refresh_token": "",
         "account_name": "",
+        "duck_volume_pct": 50,
     },
     "yandex_music": {
         "enabled": False,
@@ -218,8 +220,8 @@ def config_exists() -> bool:
 
 
 SUPPORTED_STATION_VOICES = (
-    "zahar",
     "ermil",
+    "zahar",
     "valtz",
     "anton_samokhvalov",
     "kostya",
@@ -235,11 +237,11 @@ _VOICE_FALLBACKS = {
     "zombie": "ermil",
     "kolya": "kostya",
     "krosh": "kostya",
-    "alena": "zahar",
-    "oksana": "zahar",
-    "jane": "zahar",
-    "omazh": "zahar",
-    "shitova.us": "zahar",
+    "alena": "ermil",
+    "oksana": "ermil",
+    "jane": "ermil",
+    "omazh": "ermil",
+    "shitova.us": "ermil",
 }
 
 
@@ -262,7 +264,61 @@ def normalize_station_voice(voice: str) -> str:
         return v
     if v in _VOICE_FALLBACKS:
         return _VOICE_FALLBACKS[v]
-    return "zahar"
+    return "ermil"
+
+
+def normalize_duck_volume_pct(val: object) -> int:
+    """Return Spotify ducking level in 15..100 (100 = disabled). Defaults to 50."""
+    if val is None or val == "":
+        return 50
+    try:
+        n = int(round(float(val)))
+    except (TypeError, ValueError):
+        return 50
+    return max(15, min(100, n))
+
+
+def normalize_wakeword_sensitivity(val: object) -> int:
+    """Return wake-word sensitivity in 10..100. Defaults to 60 (balanced thr 0.45)."""
+    if val is None or val == "":
+        return 60
+    try:
+        n = int(round(float(val)))
+    except (TypeError, ValueError):
+        return 60
+    return max(10, min(100, n))
+
+
+def wakeword_thresholds_for_sensitivity(sensitivity: int, mode: str = "zhora_only") -> tuple[str, str]:
+    """Map UI sensitivity (10..100) to (thresholds, subthresholds) strings for spotter flags.txt."""
+    s = normalize_wakeword_sensitivity(sensitivity)
+    if s <= 60:
+        z_thr = 0.70 - (s - 10) * (0.70 - 0.45) / 50.0
+    else:
+        z_thr = 0.45 - (s - 60) * (0.45 - 0.32) / 40.0
+    z_sub = round(z_thr * 0.645, 2)
+    norm_mode = "zhora_and_alisa" if str(mode or "").strip().lower() == "zhora_and_alisa" else "zhora_only"
+    alisa_thr, alisa_sub = ("0.65", "0.42") if norm_mode == "zhora_and_alisa" else ("0.99", "0.99")
+    return f"{alisa_thr}:{z_thr:.2f}", f"{alisa_sub}:{z_sub:.2f}"
+
+
+def sensitivity_from_wakeword_thresholds(thresholds_str: str) -> int | None:
+    """Inverse-map spotter flags.txt thresholds string ('0.99:0.45') back to 10..100 step 5."""
+    raw = str(thresholds_str or "").strip()
+    if ":" not in raw:
+        return None
+    try:
+        z_thr = float(raw.split(":", 1)[1].strip())
+    except ValueError:
+        return None
+    if z_thr < 0.10 or z_thr > 0.95:
+        return None
+    if z_thr >= 0.45:
+        s = 60.0 - (z_thr - 0.45) * 50.0 / (0.70 - 0.45)
+    else:
+        s = 60.0 + (0.45 - z_thr) * 40.0 / (0.45 - 0.32)
+    snapped = int(round(s / 5.0) * 5)
+    return max(10, min(100, snapped))
 
 
 def load_config(force_reload: bool = False) -> dict:
@@ -293,7 +349,7 @@ def load_config(force_reload: bool = False) -> dict:
 
         merged = _deep_merge(DEFAULT_CONFIG, user_cfg)
         if isinstance(merged.get("assistant"), dict):
-            merged["assistant"]["voice"] = normalize_station_voice(merged["assistant"].get("voice") or "zahar")
+            merged["assistant"]["voice"] = normalize_station_voice(merged["assistant"].get("voice") or "ermil")
         _CACHE["path"] = str(path)
         _CACHE["mtime_ns"] = mtime_ns
         _CACHE["cfg"] = merged
@@ -1133,7 +1189,8 @@ def generate_standalone_config(cfg: dict | None = None) -> dict:
             "user_name": str(asst.get("user_name") or "").strip(),
             "city": str(asst.get("city") or "Москва").strip(),
             "timezone": str(asst.get("timezone") or "Europe/Moscow").strip(),
-            "voice": normalize_station_voice(asst.get("voice") or "zahar"),
+            "voice": normalize_station_voice(asst.get("voice") or "ermil"),
+            "wakeword_sensitivity": normalize_wakeword_sensitivity(asst.get("wakeword_sensitivity", 60)),
             "persona_style": str(asst.get("persona_style") or "friendly").strip(),
             "allow_profanity_mirror": bool(asst.get("allow_profanity_mirror", False)) and not kids_mode,
             "kids_mode": kids_mode,
@@ -1153,6 +1210,7 @@ def generate_standalone_config(cfg: dict | None = None) -> dict:
             "client_secret": str(sp.get("client_secret") or "").strip(),
             "refresh_token": str(sp.get("refresh_token") or "").strip(),
             "soloist_dir": "",
+            "duck_volume_pct": normalize_duck_volume_pct(sp.get("duck_volume_pct", 50)),
         },
         "yandex_music": {
             "enabled": bool(ym.get("enabled", False)),
@@ -1215,3 +1273,259 @@ def generate_standalone_config(cfg: dict | None = None) -> dict:
             "proxy_listen": "127.0.0.1:10808",
         },
     }
+
+
+def _looks_like_subscription_url(raw: str) -> bool:
+    s = str(raw or "").strip().lower()
+    return s.startswith(("https://", "http://", "ssconf://"))
+
+
+def merge_standalone_config_into_local(
+    local_cfg: dict,
+    station_sa_cfg: dict,
+    soloist_key: str = "",
+    wakeword_sensitivity: int | None = None,
+) -> tuple[dict, list[str]]:
+    """Merge live /data/opt/zhora-standalone/config.json from the speaker into local config.
+
+    Preserves PC-local fields (station IP/SSH credentials, pc_control bridge token/port/bookmarks,
+    system, vpn_proxy, telegram_personal, telegram_bot.voice_bot_enabled).
+    Returns (merged_config, changed_sections).
+    """
+    merged = _deep_merge(DEFAULT_CONFIG, local_cfg if isinstance(local_cfg, dict) else {})
+    before = copy.deepcopy(merged)
+    sa = station_sa_cfg if isinstance(station_sa_cfg, dict) else {}
+    changed: list[str] = []
+
+    def _mark_if_changed(section: str) -> None:
+        if merged.get(section) != before.get(section):
+            changed.append(section)
+
+    # assistant
+    if isinstance(sa.get("assistant"), dict):
+        sa_a = sa["assistant"]
+        a = merged.setdefault("assistant", {})
+        if "name" in sa_a:
+            a["name"] = str(sa_a.get("name") or "Жора").strip()
+        if "user_name" in sa_a:
+            a["user_name"] = str(sa_a.get("user_name") or "").strip()
+        if "city" in sa_a:
+            a["city"] = str(sa_a.get("city") or "Москва").strip()
+        if "timezone" in sa_a:
+            a["timezone"] = str(sa_a.get("timezone") or "Europe/Moscow").strip()
+        if "voice" in sa_a:
+            a["voice"] = normalize_station_voice(sa_a.get("voice") or "ermil")
+        if wakeword_sensitivity is not None:
+            a["wakeword_sensitivity"] = normalize_wakeword_sensitivity(wakeword_sensitivity)
+        elif "wakeword_sensitivity" in sa_a:
+            a["wakeword_sensitivity"] = normalize_wakeword_sensitivity(sa_a.get("wakeword_sensitivity"))
+        if "persona_style" in sa_a:
+            a["persona_style"] = str(sa_a.get("persona_style") or "friendly").strip()
+        if "kids_mode" in sa_a:
+            a["kids_mode"] = bool(sa_a.get("kids_mode", False))
+        if "allow_profanity_mirror" in sa_a:
+            a["allow_profanity_mirror"] = bool(sa_a.get("allow_profanity_mirror", False)) and not bool(a.get("kids_mode", False))
+        if "custom_prompt" in sa_a:
+            a["custom_prompt"] = str(sa_a.get("custom_prompt") or "").strip()
+    elif wakeword_sensitivity is not None:
+        merged.setdefault("assistant", {})["wakeword_sensitivity"] = normalize_wakeword_sensitivity(wakeword_sensitivity)
+    _mark_if_changed("assistant")
+
+    # llm
+    if isinstance(sa.get("llm"), dict):
+        sa_l = sa["llm"]
+        l = merged.setdefault("llm", {})
+        if "provider" in sa_l:
+            l["provider"] = str(sa_l.get("provider") or "gemini").strip()
+        if "api_key" in sa_l:
+            l["api_key"] = str(sa_l.get("api_key") or "").strip()
+        if "base_url" in sa_l:
+            l["base_url"] = str(sa_l.get("base_url") or DEFAULT_CONFIG["llm"]["base_url"]).strip()
+        if "model" in sa_l:
+            l["model"] = str(sa_l.get("model") or DEFAULT_CONFIG["llm"]["model"]).strip()
+        if "fallback_models" in sa_l and isinstance(sa_l.get("fallback_models"), list):
+            l["fallback_models"] = [str(m).strip() for m in sa_l["fallback_models"] if str(m).strip()]
+        if "force_ipv4" in sa_l:
+            l["force_ipv4"] = bool(sa_l.get("force_ipv4", True))
+    _mark_if_changed("llm")
+
+    # spotify
+    if isinstance(sa.get("spotify"), dict) or str(soloist_key or "").strip():
+        sa_sp = sa.get("spotify") if isinstance(sa.get("spotify"), dict) else {}
+        sp = merged.setdefault("spotify", {})
+        prev_rt = str(sp.get("refresh_token") or "").strip()
+        if "enabled" in sa_sp:
+            sp["enabled"] = bool(sa_sp.get("enabled", False))
+        if "client_id" in sa_sp:
+            sp["client_id"] = str(sa_sp.get("client_id") or "").strip()
+        if "client_secret" in sa_sp:
+            sp["client_secret"] = str(sa_sp.get("client_secret") or "").strip()
+        if "refresh_token" in sa_sp:
+            new_rt = str(sa_sp.get("refresh_token") or "").strip()
+            sp["refresh_token"] = new_rt
+            if not new_rt or new_rt != prev_rt:
+                sp["account_name"] = ""
+        if "duck_volume_pct" in sa_sp:
+            sp["duck_volume_pct"] = normalize_duck_volume_pct(sa_sp.get("duck_volume_pct"))
+        clean_sk = str(soloist_key or "").strip()
+        if clean_sk:
+            sp["soloist_key"] = clean_sk
+    _mark_if_changed("spotify")
+
+    # yandex_music
+    if isinstance(sa.get("yandex_music"), dict):
+        sa_ym = sa["yandex_music"]
+        ym = merged.setdefault("yandex_music", {})
+        for k in ("oauth_token", "session_cookie", "user_id", "account_name", "device_id", "device_platform"):
+            if k in sa_ym:
+                ym[k] = str(sa_ym.get(k) or "").strip()
+        if "enabled" in sa_ym:
+            ym["enabled"] = bool(sa_ym.get("enabled", False))
+    _mark_if_changed("yandex_music")
+
+    # telegram_bot (preserve local voice_bot_enabled)
+    if isinstance(sa.get("telegram_bot"), dict):
+        sa_tg = sa["telegram_bot"]
+        tg = merged.setdefault("telegram_bot", {})
+        if "enabled" in sa_tg:
+            tg["enabled"] = bool(sa_tg.get("enabled", False))
+        if "bot_token" in sa_tg:
+            tg["bot_token"] = str(sa_tg.get("bot_token") or "").strip()
+        if "chat_id" in sa_tg:
+            tg["chat_id"] = str(sa_tg.get("chat_id") or "").strip()
+    _mark_if_changed("telegram_bot")
+
+    # tracker
+    if isinstance(sa.get("tracker"), dict):
+        sa_tr = sa["tracker"]
+        tr = merged.setdefault("tracker", {})
+        if "enabled" in sa_tr:
+            tr["enabled"] = bool(sa_tr.get("enabled", False))
+        if "oauth_token" in sa_tr:
+            tr["oauth_token"] = str(sa_tr.get("oauth_token") or "").strip()
+        if "org_id" in sa_tr:
+            tr["org_id"] = str(sa_tr.get("org_id") or "").strip()
+        if "org_type" in sa_tr:
+            tr["org_type"] = str(sa_tr.get("org_type") or "org").strip().lower()
+        if "default_queue" in sa_tr:
+            tr["default_queue"] = str(sa_tr.get("default_queue") or "").strip().upper()
+        if "daily_hours" in sa_tr:
+            try:
+                tr["daily_hours"] = int(sa_tr.get("daily_hours") or 8)
+            except (TypeError, ValueError):
+                tr["daily_hours"] = 8
+    _mark_if_changed("tracker")
+
+    # gitlab
+    if isinstance(sa.get("gitlab"), dict):
+        sa_gl = sa["gitlab"]
+        gl = merged.setdefault("gitlab", {})
+        if "enabled" in sa_gl:
+            gl["enabled"] = bool(sa_gl.get("enabled", False))
+        if "host" in sa_gl:
+            gl["host"] = str(sa_gl.get("host") or "").strip()
+        if "token" in sa_gl:
+            gl["token"] = str(sa_gl.get("token") or "").strip()
+        if "projects" in sa_gl and isinstance(sa_gl.get("projects"), list):
+            gl_projects = []
+            for p in sa_gl["projects"]:
+                if not isinstance(p, dict):
+                    continue
+                pid = p.get("id")
+                path = str(p.get("path") or p.get("path_with_namespace") or "").strip()
+                if not pid or not path:
+                    continue
+                name = str(p.get("name") or path).strip()
+                aliases = [str(x).strip() for x in (p.get("aliases") or [name]) if str(x).strip()]
+                gl_projects.append({"id": int(pid), "name": name, "path": path, "aliases": aliases})
+            gl["projects"] = gl_projects
+    _mark_if_changed("gitlab")
+
+    # calendar
+    if isinstance(sa.get("calendar"), dict):
+        sa_cal = sa["calendar"]
+        cal = merged.setdefault("calendar", {})
+        if "enabled" in sa_cal:
+            cal["enabled"] = bool(sa_cal.get("enabled", False))
+        if "user_email_hint" in sa_cal:
+            cal["user_email_hint"] = str(sa_cal.get("user_email_hint") or "").strip()
+        if "ics_urls" in sa_cal or "ics_url" in sa_cal:
+            feeds = []
+            raw_feeds = sa_cal.get("ics_urls") if isinstance(sa_cal.get("ics_urls"), list) else []
+            for f in raw_feeds:
+                if isinstance(f, dict):
+                    u = str(f.get("url") or "").strip()
+                    if u:
+                        entry = {"url": u}
+                        nm = str(f.get("name") or "").strip()
+                        if nm:
+                            entry["name"] = nm
+                        feeds.append(entry)
+                elif isinstance(f, str) and f.strip():
+                    feeds.append({"url": f.strip()})
+            single = str(sa_cal.get("ics_url") or "").strip()
+            if not feeds and single:
+                feeds = [{"url": single}]
+            cal["ics_urls"] = feeds
+            cal["ics_url"] = feeds[0]["url"] if feeds else ""
+        if "remind_leads" in sa_cal and isinstance(sa_cal.get("remind_leads"), list):
+            leads = []
+            for x in sa_cal["remind_leads"]:
+                try:
+                    n = int(x)
+                    if n >= 0 and n not in leads:
+                        leads.append(n)
+                except (TypeError, ValueError):
+                    pass
+            cal["remind_leads"] = leads
+        if "quiet_start" in sa_cal:
+            cal["quiet_start"] = str(sa_cal.get("quiet_start") or "22:00").strip()
+        if "quiet_end" in sa_cal:
+            cal["quiet_end"] = str(sa_cal.get("quiet_end") or "08:30").strip()
+        if "speak_reminders" in sa_cal:
+            cal["speak_reminders"] = bool(sa_cal.get("speak_reminders", True))
+    _mark_if_changed("calendar")
+
+    # reminders
+    if isinstance(sa.get("reminders"), dict):
+        sa_rem = sa["reminders"]
+        rem = merged.setdefault("reminders", {})
+        if "default_lead_minutes" in sa_rem:
+            try:
+                val = int(sa_rem.get("default_lead_minutes"))
+                rem["default_lead_minutes"] = max(0, val)
+            except (TypeError, ValueError):
+                pass
+        if "speak_reminders" in sa_rem:
+            rem["speak_reminders"] = bool(sa_rem.get("speak_reminders", True))
+    _mark_if_changed("reminders")
+
+    # station (only mode & vpn fields; preserve local ip/ssh_*/proxy_port)
+    st = merged.setdefault("station", {})
+    st["mode"] = "standalone"
+    if isinstance(sa.get("vpn"), dict):
+        sa_vpn = sa["vpn"]
+        sa_vpn_on = bool(sa_vpn.get("enabled", False))
+        sa_vpn_cfg = str(sa_vpn.get("config") or "").strip()
+        sa_vpn_fbs = [str(x).strip() for x in (sa_vpn.get("fallback_configs") or []) if str(x).strip()]
+        local_vpn_cfg = str(st.get("vpn_config") or "").strip()
+        local_vpn_fbs = [str(x).strip() for x in (st.get("vpn_fallback_configs") or []) if str(x).strip()]
+        st["vpn_enabled"] = sa_vpn_on
+        sa_nodes = {x for x in [sa_vpn_cfg, *sa_vpn_fbs] if x}
+        keep_local_sub = (
+            sa_vpn_on
+            and _looks_like_subscription_url(local_vpn_cfg)
+            and bool(sa_nodes.intersection(local_vpn_fbs))
+        )
+        if not keep_local_sub:
+            st["vpn_config"] = sa_vpn_cfg
+            st["vpn_fallback_configs"] = sa_vpn_fbs
+    _mark_if_changed("station")
+
+    # pc_control (only enabled flag; preserve local bridge_port/bridge_token/bookmarks)
+    if isinstance(sa.get("pc_control"), dict):
+        pc = merged.setdefault("pc_control", {})
+        pc["enabled"] = bool(sa["pc_control"].get("enabled", False))
+    _mark_if_changed("pc_control")
+
+    return merged, changed

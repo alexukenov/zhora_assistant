@@ -419,8 +419,10 @@ func classifySoloistError(out string, err error) (string, string) {
 }
 
 type soloistNowState struct {
-	Status   string `json:"status"`
-	IsActive *bool  `json:"is_active"`
+	Status        string `json:"status"`
+	IsActive      *bool  `json:"is_active"`
+	Volume        *int   `json:"volume"`
+	VolumePercent *int   `json:"volume_percent"`
 	Item     struct {
 		URI         string `json:"uri"`
 		Decorations struct {
@@ -775,6 +777,10 @@ func (r *Registry) historyPath() string {
 }
 
 func parseSoloistLog(reader io.Reader, locs ...*time.Location) ([]ListeningRecord, []SkipRecord) {
+	return parseSoloistLogWithDuck(reader, 50, locs...)
+}
+
+func parseSoloistLogWithDuck(reader io.Reader, duckPct int, locs ...*time.Location) ([]ListeningRecord, []SkipRecord) {
 	loc := time.UTC
 	if len(locs) > 0 && locs[0] != nil {
 		loc = locs[0]
@@ -799,6 +805,18 @@ func parseSoloistLog(reader io.Reader, locs ...*time.Location) ([]ListeningRecor
 	skips := map[playKey]SkipRecord{}
 	var prev *prevState
 	lastVol := -1
+	duckBaseline := 0
+	var duckDropAt int64
+
+	parseSoloistLineTime := func(line string) int64 {
+		if len(line) < 19 {
+			return 0
+		}
+		if t, err := time.Parse("2006-01-02 15:04:05", line[:19]); err == nil {
+			return t.UTC().Unix()
+		}
+		return 0
+	}
 
 	flushSkip := func(p *prevState) {
 		if p == nil || p.counted || p.dur < 60 {
@@ -824,8 +842,29 @@ func parseSoloistLog(reader io.Reader, locs ...*time.Location) ([]ListeningRecor
 		if strings.Contains(line, "volume changed to ") {
 			if vm := soloistVolLineRe.FindStringSubmatch(line); len(vm) == 2 {
 				if v, err := strconv.Atoi(vm[1]); err == nil {
-					if lastVol >= 0 && v-lastVol >= 10 && prev != nil {
-						prev.volBoost = true
+					lineAt := parseSoloistLineTime(line)
+					if duckPct < 100 && lastVol >= 0 && lastVol-v >= 15 {
+						expectedDuck := lastVol * duckPct / 100
+						if expectedDuck < 15 {
+							expectedDuck = 15
+						}
+						if v <= expectedDuck+3 {
+							duckBaseline = lastVol
+							duckDropAt = lineAt
+						} else {
+							// User lowered volume manually (not a duck drop).
+							duckBaseline = 0
+							duckDropAt = 0
+						}
+					} else if lastVol >= 0 && v-lastVol >= 10 {
+						isDuckRestore := duckBaseline > 0 && v <= duckBaseline+2 && (lineAt == 0 || duckDropAt == 0 || lineAt-duckDropAt <= 90)
+						if !isDuckRestore && prev != nil {
+							prev.volBoost = true
+						}
+					}
+					if duckBaseline > 0 && (v >= duckBaseline-2 || (lineAt > 0 && duckDropAt > 0 && lineAt-duckDropAt > 90)) {
+						duckBaseline = 0
+						duckDropAt = 0
 					}
 					lastVol = v
 				}
@@ -977,7 +1016,7 @@ func (r *Registry) SyncSpotifyHistory() (int, error) {
 		if err != nil {
 			continue
 		}
-		recs, sks := parseSoloistLog(f, loc)
+		recs, sks := parseSoloistLogWithDuck(f, r.cfg.Spotify.EffectiveDuckVolumePct(), loc)
 		_ = f.Close()
 		parsed = append(parsed, recs...)
 		parsedSkips = append(parsedSkips, sks...)

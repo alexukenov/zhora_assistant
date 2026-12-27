@@ -3,8 +3,10 @@
 // config.local.php is gitignored and blocked by .htaccess.
 return [
     'export_token' => '',
+    // Password hash for https://zhora.pro/admin/ (pbkdf2_sha256$... or PHP password_hash())
+    'admin_password_hash' => '',
     'rate_limit_per_hour' => 15,
-    'max_body_bytes' => 262144,
+    'max_body_bytes' => 524288,
     'retention_days' => 30,
     'max_stored_reports' => 5000,
     // Optional Telegram notification on new report (leave empty to disable)

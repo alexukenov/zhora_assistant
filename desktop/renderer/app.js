@@ -10,8 +10,8 @@
   };
 
   const VOICE_OPTIONS = [
+    ["ermil", "Ермил (спокойный, низкий · по умолчанию)"],
     ["zahar", "Захар (энергичный, уверенный)"],
-    ["ermil", "Ермил (низкий, спокойный)"],
     ["valtz", "Вальц (глубокий, дикторский)"],
     ["anton_samokhvalov", "Антон (выразительный, тёплый)"],
     ["kostya", "Костя (бодрый, разговорный)"],
@@ -149,6 +149,9 @@
   let status = null;
   let lastInspectInfo = null;
   let speakerInspectInFlight = false;
+  let stationPullInFlight = false;
+  let initialStationPulled = false;
+  let lastStationPullAt = 0;
   let routerDnsStatus = { has_backup: false, can_auto_restore: false };
   let standaloneNeedsSync = false;
 
@@ -169,11 +172,9 @@
   let spotifyOAuthPollTimer = null;
   let soloistPollTimer = null;
   let statusTimer = null;
-  let logsTimer = null;
   let speakerTimer = null;
   let currentPose = "welcome";
   let lastSpeech = "";
-  let activeDiagTab = "services";
 
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -581,7 +582,6 @@
   function updateSyncUI() {
     const btn = $("#btnTopSync");
     const lbl = $("#btnTopSyncLabel");
-    const cta = $("#btnMascotAction");
     const modeBadge = $("#cpModeBadge");
     if (modeBadge) {
       modeBadge.textContent = isStandaloneMode() ? "Автономно 24/7" : "Вместе с ПК";
@@ -591,47 +591,28 @@
     if (!hasIp) {
       btn.className = "btn primary sm cp-sync-btn";
       lbl.textContent = "Подключить колонку";
-      if (cta) {
-        cta.textContent = "Найти колонку";
-        cta.classList.remove("hidden");
-      }
     } else if (isStandaloneMode()) {
       const healthy = Boolean(lastInspectInfo?.reachable && lastInspectInfo?.quasar_bridge_healthy);
       if (lastInspectInfo && !lastInspectInfo.reachable) {
         btn.className = "btn secondary sm cp-sync-btn";
         lbl.textContent = "Нет связи";
-        if (cta) {
-          cta.textContent = "Найти колонку";
-          cta.classList.remove("hidden");
-        }
       } else if (lastInspectInfo && !lastInspectInfo.quasar_bridge_healthy) {
         btn.className = "btn primary sm cp-sync-btn is-dirty";
         lbl.textContent = "Настроить колонку";
-        if (cta) {
-          cta.textContent = "Настроить колонку";
-          cta.classList.remove("hidden");
-        }
       } else if (standaloneNeedsSync) {
         btn.className = "btn primary sm cp-sync-btn is-dirty";
         lbl.textContent = "Загрузить в колонку";
-        if (cta) {
-          cta.textContent = "Загрузить в колонку";
-          cta.classList.remove("hidden");
-        }
       } else if (healthy) {
         btn.className = "btn secondary sm cp-sync-btn is-synced";
         lbl.textContent = "На колонке ✓";
-        if (cta) cta.classList.add("hidden");
       } else {
         btn.className = "btn secondary sm cp-sync-btn";
         lbl.textContent = "Проверка…";
-        if (cta) cta.classList.add("hidden");
       }
     } else {
       const running = Boolean(status?.services?.llm_proxy?.running);
       btn.className = running ? "btn secondary sm cp-sync-btn is-synced" : "btn primary sm cp-sync-btn is-dirty";
       lbl.textContent = running ? "ПК-мост работает" : "Запустить ПК-мост";
-      if (cta) cta.classList.add("hidden");
     }
   }
 
@@ -849,7 +830,7 @@
 
               <div class="action-row compact">
                 ${isStandaloneMode() ? `<button type="button" class="btn primary sm" id="spSyncNow">Загрузить настройки в колонку</button>` : ""}
-                <button type="button" class="btn secondary sm" id="spRefresh">${ICONS.refresh}<span>Обновить статус</span></button>
+                <button type="button" class="btn secondary sm" id="spRefresh">${ICONS.refresh}<span>Обновить с колонки</span></button>
                 <button type="button" class="btn secondary sm" id="spReconfigure">Перенастроить / сменить колонку</button>
               </div>
 
@@ -875,8 +856,7 @@
     $("#spOpenWizard", host)?.addEventListener("click", () => window.ZHORA_WIZARD?.open("discover_speaker", { fromControlPanel: true }));
     $("#spReconfigure", host)?.addEventListener("click", () => window.ZHORA_WIZARD?.open("discover_speaker", { fromControlPanel: true }));
     $("#spRefresh", host)?.addEventListener("click", async () => {
-      await refreshSpeakerInspect();
-      toast("Статус обновлён", "ok");
+      await refreshSpeakerInspect({ forcePull: true });
     });
     $("#spSyncNow", host)?.addEventListener("click", (e) => syncStandaloneToStation({ button: e.currentTarget }));
     $$("[data-sp-mode]", host).forEach((btn) => {
@@ -925,16 +905,66 @@
     });
   }
 
-  async function refreshSpeakerInspect() {
+  async function pullStateFromStation({ silent = true, force = false } = {}) {
+    if (!isStandaloneMode()) return null;
+    const ip = (config?.station?.ip || "").trim();
+    if (!ip || stationPullInFlight) return null;
+    if (!force && standaloneNeedsSync) return null;
+    stationPullInFlight = true;
+    try {
+      const res = await api("POST", "/api/station/pull-standalone-config", { ip });
+      if (res?.ok && res.has_standalone_config) {
+        if (res.config && typeof res.config === "object") config = res.config;
+        remindersCache = Array.isArray(res.reminders) ? res.reminders : [];
+        remindersOffline = false;
+        remindersError = "";
+        if (force) standaloneNeedsSync = false;
+        lastStationPullAt = Date.now();
+        initialStationPulled = true;
+        applyTheme();
+        updateAllCardHeaders();
+        renderQuickStrip();
+        renderSpeakerCard();
+        updateSpeakerPill();
+        updateSyncUI();
+        updateContextualBanners();
+        updateMascotForContext();
+        if (activeCardId && activeCardId !== "speaker" && (res.changed || force || activeCardId === "reminders")) {
+          renderCardBody(activeCardId, { skipAutoFetch: true });
+        }
+        if (!silent) {
+          toast(res.changed ? "Настройки и напоминания обновлены с колонки" : "Настройки на этом ПК уже актуальны", "ok");
+        } else if (res.changed) {
+          toast("Подтянул актуальные настройки с колонки", "ok");
+        }
+        return res;
+      }
+      if (!silent && res?.error) {
+        toast(res.error, "warn");
+      }
+      return res;
+    } catch {
+      if (!silent) toast("Не получилось обновить настройки с колонки", "warn");
+      return null;
+    } finally {
+      stationPullInFlight = false;
+    }
+  }
+
+  async function refreshSpeakerInspect({ forcePull = false } = {}) {
     const ip = (config?.station?.ip || "").trim();
     if (!ip || speakerInspectInFlight) return;
     speakerInspectInFlight = true;
+    let shouldPull = false;
     try {
       const res = await api("POST", "/api/provision/inspect", { ip });
       if (res && typeof res === "object") {
         lastInspectInfo = res;
         if (res.platform && res.platform !== config?.station?.platform) {
           setPath(config, "station.platform", res.platform);
+        }
+        if (isStandaloneMode() && res.reachable && res.standalone_installed) {
+          shouldPull = forcePull || (!standaloneNeedsSync && !initialStationPulled);
         }
       }
     } catch {
@@ -974,6 +1004,13 @@
         }
       }
       updateMascotForContext();
+    }
+    if (shouldPull) {
+      await pullStateFromStation({ silent: !forcePull, force: forcePull });
+    } else if (forcePull && lastInspectInfo && !lastInspectInfo.reachable) {
+      toast("Колонка сейчас не в сети", "warn");
+    } else if (forcePull) {
+      toast("Статус обновлён", "ok");
     }
   }
 
@@ -1065,7 +1102,7 @@
 
   // --- Card Metadata (single source of truth for headers & badges) ---
   function getCardMeta(id) {
-    const voiceLabel = (VOICE_OPTIONS.find(([v]) => v === config?.assistant?.voice) || [null, "Захар"])[1].split(" (")[0];
+    const voiceLabel = (VOICE_OPTIONS.find(([v]) => v === config?.assistant?.voice) || [null, "Ермил"])[1].split(" (")[0];
     const kids = Boolean(config?.assistant?.kids_mode);
     const hasKey = Boolean((config?.llm?.api_key || "").trim());
     const vpnOn = Boolean(config?.station?.vpn_enabled);
@@ -1304,7 +1341,7 @@
   }
 
   // --- Per-Card Bodies ---
-  function renderCardBody(id) {
+  function renderCardBody(id, opts = {}) {
     const body = $(`#cpBody-${id}`);
     if (!body || !config) return;
     switch (id) {
@@ -1312,7 +1349,7 @@
       case "llm": renderLlmBody(body); break;
       case "vpn": renderVpnBody(body); break;
       case "music": renderMusicBody(body); break;
-      case "reminders": renderRemindersBody(body); break;
+      case "reminders": renderRemindersBody(body, Boolean(opts.skipAutoFetch)); break;
       case "telegram": renderTelegramBody(body); break;
       case "calendar": renderCalendarBody(body); break;
       case "tracker": renderTrackerBody(body); break;
@@ -1322,12 +1359,30 @@
     bindEyeToggles(body);
   }
 
+  function formatSensitivityLabel(pct) {
+    const v = Number(pct) || 60;
+    if (v <= 25) return "Строгая";
+    if (v <= 45) return "Спокойная";
+    if (v <= 70) return "Сбалансированно";
+    if (v <= 85) return "Высокая";
+    return "Максимальная";
+  }
+
   function renderAssistantBody(body) {
     const a = config.assistant || {};
     const curCity = a.city || "";
     const curTz = a.timezone || "Europe/Moscow";
     const clock = formatTimeInZone(curTz);
     const kids = Boolean(a.kids_mode);
+    const wwSensRaw = Number(a.wakeword_sensitivity);
+    const wwSens = Number.isFinite(wwSensRaw) ? Math.max(10, Math.min(100, Math.round(wwSensRaw))) : 60;
+    const wwPresets = [
+      [25, "Строгая · 25%"],
+      [60, "Сбалансированно · 60%"],
+      [80, "Высокая · 80%"],
+      [100, "Макс · 100%"],
+    ];
+    const wwNotInstalled = Boolean(lastInspectInfo && lastInspectInfo.reachable && !lastInspectInfo.wakeword_installed);
 
     body.innerHTML = `
       <div class="field-grid">
@@ -1360,8 +1415,22 @@
       <div class="field">
         <label for="cpVoice">Голос озвучки</label>
         <select id="cpVoice" data-cfg="assistant.voice">
-          ${VOICE_OPTIONS.map(([val, label]) => `<option value="${esc(val)}" ${val === (a.voice || "zahar") ? "selected" : ""}>${esc(label)}</option>`).join("")}
+          ${VOICE_OPTIONS.map(([val, label]) => `<option value="${esc(val)}" ${val === (a.voice || "ermil") ? "selected" : ""}>${esc(label)}</option>`).join("")}
         </select>
+      </div>
+
+      <div class="cp-range-card">
+        <div class="cp-range-head">
+          <span class="cp-range-title">Чувствительность отклика на «Жора»</span>
+          <span class="cp-range-val" id="cpWwSensVal">${wwSens}% · ${esc(formatSensitivityLabel(wwSens))}</span>
+        </div>
+        <div class="cp-range-desc">${wwNotInstalled
+          ? "На колонке сейчас заводская активация «Алиса» — настройка сработает после установки модели «Жора»."
+          : "Выше — лучше слышит тихое «Жора» издалека, но чаще откликается на похожие слова. После «Загрузить в колонку» применится за пару секунд."}</div>
+        <input type="range" class="cp-range" id="cpWwSens" min="10" max="100" step="5" value="${wwSens}" />
+        <div class="cp-range-presets">
+          ${wwPresets.map(([v, lbl]) => `<button type="button" class="wiz-chip ${wwSens === v ? "active" : ""}" data-ww-preset="${v}">${esc(lbl)}</button>`).join("")}
+        </div>
       </div>
 
       <div class="field">
@@ -1431,6 +1500,28 @@
       if (on) setPath(config, "assistant.kids_mode", false);
       await saveConfig(true, true, true);
       renderAssistantBody(body);
+    });
+
+    const wwSlider = $("#cpWwSens", body);
+    const wwValEl = $("#cpWwSensVal", body);
+    const updateWwUi = (val) => {
+      if (wwSlider) wwSlider.value = String(val);
+      if (wwValEl) wwValEl.textContent = `${val}% · ${formatSensitivityLabel(val)}`;
+      $$("[data-ww-preset]", body).forEach((b) => b.classList.toggle("active", Number(b.dataset.wwPreset) === Number(val)));
+    };
+    wwSlider?.addEventListener("input", () => updateWwUi(Number(wwSlider.value)));
+    wwSlider?.addEventListener("change", async () => {
+      const val = Number(wwSlider.value);
+      setPath(config, "assistant.wakeword_sensitivity", val);
+      await saveConfig(false, true, true);
+    });
+    $$("[data-ww-preset]", body).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const val = Number(btn.dataset.wwPreset);
+        updateWwUi(val);
+        setPath(config, "assistant.wakeword_sensitivity", val);
+        await saveConfig(false, true, true);
+      });
     });
 
     // Smart city autocomplete via /api/geo/search
@@ -1861,6 +1952,14 @@
       const redirectUri = "http://127.0.0.1:8888/callback";
       const spSoloistOk = Boolean((sp.soloist_key || "").trim() || lastInspectInfo?.soloist_has_key);
       const soloistOnSpeaker = Boolean(lastInspectInfo?.soloist_installed);
+      const duckRaw = Number(sp.duck_volume_pct);
+      const duckPct = Number.isFinite(duckRaw) ? Math.max(15, Math.min(100, Math.round(duckRaw))) : 50;
+      const duckPresets = [
+        [30, "Тихо · 30%"],
+        [50, "Комфортно · 50%"],
+        [65, "Громче · 65%"],
+        [100, "Не приглушать · 100%"],
+      ];
       pane.innerHTML = `
         <div class="wiz-step-stack">
           <div class="wiz-mini-step ${spSoloistOk ? "is-done" : ""}" id="cpSpStep1">
@@ -1918,11 +2017,44 @@
               <div class="notice hidden" id="cpSpOAuthRes" style="margin-top:8px"></div>
             ` : ""}
           </div>
+
+          <div class="cp-range-card">
+            <div class="cp-range-head">
+              <span class="cp-range-title">Приглушение музыки, когда Жора говорит</span>
+              <span class="cp-range-val" id="cpSpDuckVal">${duckPct === 100 ? "100% · не приглушать" : `${duckPct}%`}</span>
+            </div>
+            <div class="cp-range-desc">До скольких процентов от текущей громкости опускать Spotify на время ответа (и плавно возвращать обратно).</div>
+            <input type="range" class="cp-range" id="cpSpDuck" min="15" max="100" step="5" value="${duckPct}" />
+            <div class="cp-range-presets">
+              ${duckPresets.map(([v, lbl]) => `<button type="button" class="wiz-chip ${duckPct === v ? "active" : ""}" data-duck-preset="${v}">${esc(lbl)}</button>`).join("")}
+            </div>
+          </div>
         </div>
       `;
 
       bindAutoInputs(pane);
       bindEyeToggles(pane);
+      const duckSlider = $("#cpSpDuck", pane);
+      const duckValEl = $("#cpSpDuckVal", pane);
+      const updateDuckUi = (val) => {
+        if (duckSlider) duckSlider.value = String(val);
+        if (duckValEl) duckValEl.textContent = Number(val) === 100 ? "100% · не приглушать" : `${val}%`;
+        $$("[data-duck-preset]", pane).forEach((b) => b.classList.toggle("active", Number(b.dataset.duckPreset) === Number(val)));
+      };
+      duckSlider?.addEventListener("input", () => updateDuckUi(Number(duckSlider.value)));
+      duckSlider?.addEventListener("change", async () => {
+        const val = Number(duckSlider.value);
+        setPath(config, "spotify.duck_volume_pct", val);
+        await saveConfig(false, true, true);
+      });
+      $$("[data-duck-preset]", pane).forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const val = Number(btn.dataset.duckPreset);
+          updateDuckUi(val);
+          setPath(config, "spotify.duck_volume_pct", val);
+          await saveConfig(false, true, true);
+        });
+      });
       $("#cpSpSoloist", pane)?.addEventListener("input", (e) => {
         const ok = Boolean((e.target.value || "").trim() || lastInspectInfo?.soloist_has_key);
         const onSpeaker = Boolean(lastInspectInfo?.soloist_installed);
@@ -2783,14 +2915,12 @@
     bindAutoInputs(body);
   }
 
-  // --- Status & Diagnostics Modal ---
+  // --- Status ---
   async function refreshStatus() {
     try {
       const res = await api("GET", "/api/status");
       if (!res?.ok) return;
       status = res;
-      if ($("#lanIpChip")) $("#lanIpChip").textContent = `IP: ${res.lan_ip || "—"}`;
-      renderServicesList();
       updateSyncUI();
       updateContextualBanners();
     } catch {
@@ -2798,61 +2928,33 @@
     }
   }
 
-  function renderServicesList() {
-    const el = $("#servicesList");
-    if (!el || !status?.services) return;
-    el.innerHTML = Object.entries(SERVICE_LABELS).map(([key, label]) => {
-      const s = status.services[key] || {};
-      const run = Boolean(s.running);
-      const act = run ? "stop" : "start";
-      return `
-        <div class="service-row">
-          <div>
-            <strong>${esc(label)}</strong>
-            <div class="muted small">${run ? "Работает" : "Остановлен"}${s.port ? ` · порт ${s.port}` : ""}</div>
-          </div>
-          <button type="button" class="btn secondary sm" data-svc="${key}" data-act="${act}">${run ? "Стоп" : "Старт"}</button>
-        </div>`;
-    }).join("");
-
-    $$("[data-svc]", el).forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        btn.disabled = true;
-        try {
-          await api("POST", `/api/services/${btn.dataset.svc}/${btn.dataset.act}`);
-          await refreshStatus();
-        } finally {
-          btn.disabled = false;
-        }
-      });
-    });
-  }
-
-  async function refreshLogs() {
-    try {
-      const res = await api("GET", "/api/logs?limit=250");
-      if (!res?.ok) return;
-      const filter = ($("#logFilter")?.value || "").trim().toLowerCase();
-      const out = $("#logsOutput");
-      if (!out) return;
-      const lines = (res.logs || []).filter((l) => !filter || l.text.toLowerCase().includes(filter));
-      if (!lines.length) {
-        out.textContent = "Логов пока нет.";
-        return;
-      }
-      out.innerHTML = lines.map((l) => {
-        const cls = l.level === "error" ? "log-err" : l.level === "warn" ? "log-warn" : "";
-        return `<span class="${cls}">[${esc(l.time)}] ${esc(l.text)}</span>`;
-      }).join("\n");
-      out.scrollTop = out.scrollHeight;
-    } catch {}
-  }
-
   let activeReportTrigger = "manual";
+  let lastReportBundle = null;
+
+  async function refreshReportPreview(opts = {}) {
+    const previewEl = $("#reportPreview");
+    const incDialogs = Boolean($("#reportIncludeDialogs")?.checked);
+    const incStation = Boolean(opts.includeStation);
+    if (previewEl) previewEl.textContent = "Подготовка отчёта…";
+    try {
+      const qs = `trigger=${encodeURIComponent(activeReportTrigger)}&station_diag=${incStation ? "1" : "0"}&include_conversations=${incDialogs ? "1" : "0"}`;
+      const res = await api("GET", `/api/diagnostics/preview?${qs}`);
+      if (res?.ok && res.bundle) {
+        lastReportBundle = res.bundle;
+        if (previewEl) previewEl.textContent = JSON.stringify(res.bundle, null, 2);
+        return res.bundle;
+      }
+      if (previewEl) previewEl.textContent = res?.error || "Не удалось собрать предпросмотр (отправить всё равно можно).";
+    } catch {
+      if (previewEl) previewEl.textContent = "Не удалось собрать предпросмотр (отправить всё равно можно).";
+    }
+    return null;
+  }
 
   async function copyDiagnostics() {
     try {
-      const preview = await api("GET", "/api/diagnostics/preview?trigger=manual&station_diag=0").catch(() => null);
+      const incDialogs = Boolean($("#reportIncludeDialogs")?.checked);
+      const preview = await api("GET", `/api/diagnostics/preview?trigger=${encodeURIComponent(activeReportTrigger)}&station_diag=0&include_conversations=${incDialogs ? "1" : "0"}`).catch(() => null);
       if (preview?.ok && preview.bundle) {
         await copyText(JSON.stringify(preview.bundle, null, 2), "Диагностика скопирована");
         return;
@@ -2874,82 +2976,83 @@
     }
   }
 
-  async function openDiagnosticReport(trigger = "manual") {
+  function openDiagnosticReport(trigger = "manual") {
     activeReportTrigger = trigger || "manual";
-    openDiagDialog("logs");
-    const panel = $("#diagReportPanel");
-    const previewEl = $("#diagReportPreview");
-    const resultEl = $("#diagReportResult");
+    lastReportBundle = null;
+    const dlg = $("#reportDialog");
+    if (!dlg) return;
+    const resultEl = $("#reportResult");
     const sendBtn = $("#btnConfirmSendReport");
-    if (panel) panel.hidden = false;
+    const noteEl = $("#reportUserNote");
+    const dialogsChk = $("#reportIncludeDialogs");
+    const previewWrap = $("#reportPreviewWrap");
     if (resultEl) {
       resultEl.hidden = true;
       resultEl.innerHTML = "";
     }
-    if (sendBtn) sendBtn.disabled = true;
-    if (previewEl) previewEl.textContent = "Подготовка очищенного отчёта…";
-    try {
-      const res = await api("GET", `/api/diagnostics/preview?trigger=${encodeURIComponent(activeReportTrigger)}`);
-      if (res?.ok && res.bundle) {
-        if (previewEl) previewEl.textContent = JSON.stringify(res.bundle, null, 2);
-        if (sendBtn) sendBtn.disabled = false;
-      } else if (previewEl) {
-        previewEl.textContent = res?.error || "Не удалось собрать отчёт.";
-      }
-    } catch {
-      if (previewEl) previewEl.textContent = "Не удалось собрать отчёт.";
+    if (noteEl) noteEl.value = "";
+    if (dialogsChk) dialogsChk.checked = false;
+    if (previewWrap) previewWrap.open = false;
+    if (sendBtn) {
+      sendBtn.disabled = false;
+      sendBtn.textContent = "Отправить отчёт";
     }
+    if (!dlg.open) dlg.showModal();
+    refreshReportPreview({ includeStation: false });
   }
 
   async function confirmSendDiagnosticReport() {
     const sendBtn = $("#btnConfirmSendReport");
-    const noteEl = $("#diagReportNote");
-    const resultEl = $("#diagReportResult");
-    if (sendBtn) sendBtn.disabled = true;
+    const noteEl = $("#reportUserNote");
+    const dialogsChk = $("#reportIncludeDialogs");
+    const resultEl = $("#reportResult");
+    if (sendBtn) {
+      sendBtn.disabled = true;
+      sendBtn.textContent = "Отправляю…";
+    }
     if (resultEl) {
       resultEl.hidden = false;
       resultEl.className = "diag-report-result";
-      resultEl.textContent = "Отправляю отчёт…";
+      resultEl.textContent = "Собираю данные и отправляю отчёт…";
     }
     try {
       const res = await api("POST", "/api/diagnostics/submit", {
         trigger: activeReportTrigger,
         user_note: (noteEl?.value || "").trim(),
         include_station_diag: true,
+        include_conversations: Boolean(dialogsChk?.checked),
       });
       if (res?.ok && res.report_id) {
         if (resultEl) {
           resultEl.className = "diag-report-result is-ok";
-          resultEl.innerHTML = `<span>Отправлено! Код отчёта: <strong>${esc(res.report_id)}</strong></span> <button type="button" class="btn secondary sm" id="btnCopyReportId">Скопировать код</button>`;
+          resultEl.innerHTML = `<span>Спасибо, отчёт отправлен! Код: <strong>${esc(res.report_id)}</strong></span> <button type="button" class="btn secondary sm" id="btnCopyReportId">Скопировать код</button>`;
           $("#btnCopyReportId")?.addEventListener("click", () => copyText(res.report_id, "Код отчёта скопирован"));
+        }
+        if (sendBtn) {
+          sendBtn.disabled = false;
+          sendBtn.textContent = "Отправить ещё";
         }
         toast(`Отчёт отправлен (${res.report_id})`, "ok");
       } else {
         if (resultEl) {
           resultEl.className = "diag-report-result is-err";
-          resultEl.textContent = res?.error || "Не удалось отправить отчёт.";
+          resultEl.textContent = res?.error || "Не удалось отправить отчёт. Можно нажать «Скопировать текстом».";
         }
-        if (sendBtn) sendBtn.disabled = false;
+        if (sendBtn) {
+          sendBtn.disabled = false;
+          sendBtn.textContent = "Попробовать снова";
+        }
       }
     } catch {
       if (resultEl) {
         resultEl.className = "diag-report-result is-err";
-        resultEl.textContent = "Не удалось отправить отчёт. Проверь интернет и попробуй ещё раз.";
+        resultEl.textContent = "Не удалось отправить отчёт. Проверь интернет и попробуй ещё раз или скопируй текстом.";
       }
-      if (sendBtn) sendBtn.disabled = false;
+      if (sendBtn) {
+        sendBtn.disabled = false;
+        sendBtn.textContent = "Попробовать снова";
+      }
     }
-  }
-
-  function switchDiagTab(tab) {
-    activeDiagTab = tab;
-    $$("[data-diag-tab]").forEach((b) => {
-      b.setAttribute("aria-selected", String(b.dataset.diagTab === tab));
-    });
-    const svcPane = $("#diagPaneServices");
-    const logPane = $("#diagPaneLogs");
-    if (svcPane) svcPane.hidden = tab !== "services";
-    if (logPane) logPane.hidden = tab !== "logs";
-    if (tab === "logs") refreshLogs();
   }
 
   let donateState = {
@@ -3023,14 +3126,6 @@
     closeTopLayer($("#donateDialog"));
   }
 
-  function openDiagDialog(tab = "services") {
-    const dlg = $("#diagDialog");
-    if (!dlg) return;
-    switchDiagTab(tab);
-    refreshStatus();
-    if (!dlg.open) dlg.showModal();
-  }
-
   async function refreshRouterStatus() {
     try {
       const res = await api("GET", "/api/provision/router/status");
@@ -3071,17 +3166,10 @@
       }
     });
 
-    $("#btnMascotAction")?.addEventListener("click", async (e) => {
-      if (!(config?.station?.ip || "").trim() || (lastInspectInfo && (!lastInspectInfo.reachable || !lastInspectInfo.quasar_bridge_healthy))) {
-        window.ZHORA_WIZARD?.open("discover_speaker", { fromControlPanel: true });
-      } else {
-        await syncStandaloneToStation({ button: e.currentTarget });
-      }
-    });
-
     $("#menuOpenWizard")?.addEventListener("click", () => { closeMenu(); window.ZHORA_WIZARD?.open("welcome", { fromControlPanel: true }); });
     $("#menuChangeSpeaker")?.addEventListener("click", () => { closeMenu(); window.ZHORA_WIZARD?.open("discover_speaker", { fromControlPanel: true }); });
-    $("#menuOpenDiag")?.addEventListener("click", () => { closeMenu(); openDiagDialog("logs"); });
+    $("#menuSendReport")?.addEventListener("click", () => { closeMenu(); openDiagnosticReport("manual"); });
+    $("#btnTopReport")?.addEventListener("click", () => openDiagnosticReport("manual"));
     $("#menuDonate")?.addEventListener("click", () => {
       closeMenu();
       openDonateDialog("ru");
@@ -3101,11 +3189,6 @@
     window.zhoraDesktop?.onOpenDonate?.(() => openDonateDialog("ru"));
 
     $("#btnFixPorts")?.addEventListener("click", async () => {
-      await api("POST", "/api/services/fix-ports");
-      toast("Порты обновлены", "ok");
-      await refreshStatus();
-    });
-    $("#btnDiagFixPorts")?.addEventListener("click", async () => {
       await api("POST", "/api/services/fix-ports");
       toast("Порты обновлены", "ok");
       await refreshStatus();
@@ -3139,28 +3222,18 @@
       }
     });
 
-    // Diagnostics Modal
-    const diagDlg = $("#diagDialog");
-    installDialogLightDismiss(diagDlg);
-    $("#btnCloseDiag")?.addEventListener("click", () => closeTopLayer(diagDlg));
-    $$("[data-diag-tab]").forEach((btn) => {
-      btn.addEventListener("click", () => switchDiagTab(btn.dataset.diagTab));
-    });
-    $("#lanIpChip")?.addEventListener("click", () => {
-      if (status?.lan_ip) copyText(status.lan_ip, "IP скопирован");
-    });
-    $("#btnRefreshServices")?.addEventListener("click", () => refreshStatus());
-    $("#logFilter")?.addEventListener("input", () => refreshLogs());
-    $("#btnCopyDiag")?.addEventListener("click", () => copyDiagnostics());
-    $("#btnSendDiagReport")?.addEventListener("click", () => openDiagnosticReport("manual"));
+    // Always-available friendly Report Modal
+    const reportDlg = $("#reportDialog");
+    installDialogLightDismiss(reportDlg);
+    $("#btnCloseReport")?.addEventListener("click", () => closeTopLayer(reportDlg));
+    $("#btnCancelSendReport")?.addEventListener("click", () => closeTopLayer(reportDlg));
     $("#btnConfirmSendReport")?.addEventListener("click", () => confirmSendDiagnosticReport());
-    $("#btnCancelSendReport")?.addEventListener("click", () => {
-      const panel = $("#diagReportPanel");
-      if (panel) panel.hidden = true;
+    $("#btnCopyReportJson")?.addEventListener("click", () => copyDiagnostics());
+    $("#reportIncludeDialogs")?.addEventListener("change", () => {
+      if ($("#reportPreviewWrap")?.open) refreshReportPreview({ includeStation: false });
     });
-    $("#btnClearLogs")?.addEventListener("click", async () => {
-      await api("POST", "/api/logs/clear");
-      await refreshLogs();
+    $("#reportPreviewWrap")?.addEventListener("toggle", (e) => {
+      if (e.currentTarget?.open) refreshReportPreview({ includeStation: false });
     });
   }
 
@@ -3312,19 +3385,29 @@
     }
 
     statusTimer = setInterval(refreshStatus, 6000);
-    logsTimer = setInterval(() => {
-      if ($("#diagDialog")?.open && activeDiagTab === "logs") refreshLogs();
-    }, 3000);
     speakerTimer = setInterval(() => {
       if ((config?.station?.ip || "").trim() && !document.hidden) {
         refreshSpeakerInspect();
       }
     }, 15000);
 
+    window.addEventListener("focus", () => {
+      if (!isStandaloneMode() || standaloneNeedsSync) return;
+      if (!(config?.station?.ip || "").trim()) return;
+      if (Date.now() - lastStationPullAt < 30000) return;
+      const wiz = $("#setupWizardOverlay");
+      if (wiz && !wiz.classList.contains("hidden")) return;
+      if (document.querySelector("dialog[open]")) return;
+      const tag = document.activeElement?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (lastInspectInfo && lastInspectInfo.reachable && lastInspectInfo.standalone_installed) {
+        pullStateFromStation({ silent: true, force: false });
+      }
+    });
+
     window.addEventListener("beforeunload", () => {
       clearCardTimers();
       clearInterval(statusTimer);
-      clearInterval(logsTimer);
       clearInterval(speakerTimer);
     });
   }

@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src http://127.0.0.1:*; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:;" />
   <title>Станция Жора</title>
+  <link rel="stylesheet" href="fonts.css" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -34,6 +35,8 @@
           <span id="btnTopSyncLabel">Загрузить в колонку</span>
         </button>
 
+        <button type="button" class="btn ghost sm cp-report-btn" id="btnTopReport" title="Сообщить о проблеме">Помощь</button>
+
         <button type="button" class="btn icon-btn ghost cp-menu-trigger" id="btnTopMenu" popovertarget="cpTopMenu" aria-label="Меню" aria-haspopup="menu">
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true">
             <circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/>
@@ -49,8 +52,8 @@
           <button type="button" class="cp-menu-item" role="menuitem" id="menuChangeSpeaker">
             <span>Сменить или перепрошить колонку</span>
           </button>
-          <button type="button" class="cp-menu-item" role="menuitem" id="menuOpenDiag">
-            <span>Логи и диагностика</span>
+          <button type="button" class="cp-menu-item" role="menuitem" id="menuSendReport">
+            <span>Сообщить о проблеме</span>
           </button>
           <div class="cp-menu-sep" role="separator"></div>
           <button type="button" class="cp-menu-item" role="menuitem" id="menuDonate">
@@ -82,8 +85,6 @@
           </div>
           <p id="cpSpeechText">Привет! Всё под рукой — нажимай на любую карточку справа, и она раскроется прямо здесь.</p>
         </div>
-
-        <button type="button" class="btn primary cp-mascot-cta hidden" id="btnMascotAction">Загрузить в колонку</button>
       </aside>
 
       <!-- Single Scrollable Control Canvas -->
@@ -138,14 +139,19 @@
     </main>
   </div>
 
-  <!-- COMPACT DIAGNOSTICS MODAL (only modal in Control Panel) -->
-  <dialog id="diagDialog" class="cp-modal" closedby="any" aria-labelledby="diagTitle">
+  <!-- FRIENDLY ALWAYS-AVAILABLE REPORT MODAL -->
+  <dialog id="reportDialog" class="cp-modal cp-report-modal" closedby="any" aria-labelledby="reportTitle">
     <div class="cp-modal-head">
-      <div>
-        <h2 id="diagTitle">Логи и диагностика</h2>
-        <p class="muted small">Фоновые сервисы, локальный адрес и журнал событий.</p>
+      <div class="donate-head-brand">
+        <span class="avatar-ring donate-avatar">
+          <img src="../assets/mascot/troubleshoot.png" alt="Жора" />
+        </span>
+        <div>
+          <h2 id="reportTitle">Сообщить о проблеме</h2>
+          <p class="muted small">Отчёт поможет быстро понять, что пошло не так, и улучшить поддержку твоей колонки.</p>
+        </div>
       </div>
-      <button type="button" class="btn icon-btn ghost" id="btnCloseDiag" aria-label="Закрыть">
+      <button type="button" class="btn icon-btn ghost" id="btnCloseReport" aria-label="Закрыть">
         <svg class="ico" viewBox="0 0 24 24" aria-hidden="true">
           <path d="M18 6 6 18"/>
           <path d="m6 6 12 12"/>
@@ -153,49 +159,44 @@
       </button>
     </div>
 
-    <div class="cp-modal-tabs" role="tablist" aria-label="Разделы диагностики">
-      <button type="button" class="cp-tab-btn" role="tab" id="diagTabBtnServices" aria-selected="true" data-diag-tab="services">Сервисы и сеть</button>
-      <button type="button" class="cp-tab-btn" role="tab" id="diagTabBtnLogs" aria-selected="false" data-diag-tab="logs">Журнал событий</button>
-    </div>
+    <div class="cp-modal-body report-modal-body">
+      <label class="report-note-wrap">
+        <span class="report-section-label">Что случилось? <span class="muted">(необязательно)</span></span>
+        <textarea id="reportUserNote" class="report-textarea" rows="3" maxlength="600" placeholder="Расскажи своими словами — или просто нажми «Отправить отчёт»."></textarea>
+      </label>
 
-    <div class="cp-modal-body">
-      <div id="diagPaneServices" role="tabpanel" aria-labelledby="diagTabBtnServices">
-        <div class="cp-diag-top">
-          <span class="muted small">IP этого ПК в локальной сети:</span>
-          <button type="button" class="lan-chip" id="lanIpChip" title="Нажми, чтобы скопировать">IP: —</button>
-          <button type="button" class="btn secondary sm" id="btnRefreshServices">Обновить</button>
-          <button type="button" class="btn secondary sm" id="btnDiagFixPorts">Починить порты</button>
-        </div>
-        <div class="services-list" id="servicesList"></div>
+      <div class="report-options">
+        <span class="report-section-label">Что попадёт в отчёт</span>
+
+        <label class="report-option-card is-locked">
+          <input type="checkbox" checked disabled />
+          <div class="report-option-copy">
+            <strong>Данные о колонке и настройке</strong>
+            <span class="muted small">Модель колонки, версии прошивок до и после сброса, этапы подключения и системные журналы. Пароли, API-ключи, токены, почта и ссылки VPN вырезаются автоматически.</span>
+          </div>
+        </label>
+
+        <label class="report-option-card">
+          <input type="checkbox" id="reportIncludeDialogs" />
+          <div class="report-option-copy">
+            <strong>Последние разговоры с Жорой <span class="muted">(по желанию)</span></strong>
+            <span class="muted small">Тексты последних вопросов и ответов. Отметь, если проблема в том, как Жора отвечает или понимает команды.</span>
+          </div>
+        </label>
       </div>
 
-      <div id="diagPaneLogs" role="tabpanel" aria-labelledby="diagTabBtnLogs" hidden>
-        <div class="logs-toolbar">
-          <input type="text" id="logFilter" placeholder="Фильтр по тексту…" class="search-input" />
-          <div class="header-actions">
-            <button type="button" class="btn secondary sm" id="btnCopyDiag">Скопировать диагностику</button>
-            <button type="button" class="btn primary sm" id="btnSendDiagReport">Отправить отчёт о сбое</button>
-            <button type="button" class="btn secondary sm" id="btnClearLogs">Очистить</button>
-          </div>
-        </div>
-        <section id="diagReportPanel" class="diag-report-panel" hidden>
-          <div class="diag-report-head">
-            <strong>Отправить отчёт разработчику</strong>
-            <p class="muted small">В отчёт попадают только технические данные сбоя (модель колонки, прошивка, этапы настройки, RDNSS/DHCP и коды ошибок). Ключи, пароли и тексты разговоров автоматически вырезаются.</p>
-          </div>
-          <input type="text" id="diagReportNote" maxlength="400" placeholder="Опиши коротко, что произошло (необязательно)…" class="search-input" />
-          <details id="diagReportPreviewWrap" class="diag-report-preview-wrap">
-            <summary>Посмотреть JSON, который отправится</summary>
-            <pre id="diagReportPreview" class="code-log">Подготовка отчёта…</pre>
-          </details>
-          <div class="diag-report-actions">
-            <button type="button" class="btn primary sm" id="btnConfirmSendReport">Отправить сейчас</button>
-            <button type="button" class="btn ghost sm" id="btnCancelSendReport">Отмена</button>
-          </div>
-          <div id="diagReportResult" class="diag-report-result" hidden></div>
-        </section>
-        <pre id="logsOutput" class="code-log tall">Загрузка логов…</pre>
+      <details id="reportPreviewWrap" class="diag-report-preview-wrap">
+        <summary>Посмотреть, что именно отправится</summary>
+        <pre id="reportPreview" class="code-log">Подготовка отчёта…</pre>
+      </details>
+
+      <div class="diag-report-actions report-actions-row">
+        <button type="button" class="btn primary" id="btnConfirmSendReport">Отправить отчёт</button>
+        <button type="button" class="btn secondary sm" id="btnCopyReportJson">Скопировать текстом</button>
+        <button type="button" class="btn ghost sm" id="btnCancelSendReport">Закрыть</button>
       </div>
+
+      <div id="reportResult" class="diag-report-result" hidden></div>
     </div>
   </dialog>
 
@@ -271,7 +272,10 @@
 
       <div class="wizard-chapters" id="wizChapters" aria-label="Этапы настройки"></div>
 
-      <button type="button" class="btn ghost sm wizard-exit-btn" id="btnWizSkipToApp">В Пункт управления →</button>
+      <div class="wizard-top-actions">
+        <button type="button" class="btn ghost sm wizard-report-btn" id="btnWizReport">Сообщить о проблеме</button>
+        <button type="button" class="btn ghost sm wizard-exit-btn" id="btnWizSkipToApp">В Пункт управления →</button>
+      </div>
     </header>
 
     <div class="wizard-progress-track" aria-hidden="true">
