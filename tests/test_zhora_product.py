@@ -1135,6 +1135,33 @@ class StandaloneConfigTest(unittest.TestCase):
         self.assertEqual(fb["world"]["url"], ZC.DEFAULT_DONATE_WORLD_URL)
         ZD._DONATE_LINKS_CACHE = None
 
+    def test_safe_restore_router_and_stop_stand_handles_orphan_and_terminal_states(self):
+        import zhora_daemon as ZD
+
+        with (
+            mock.patch.object(ZD.ROUTER_DNS_MGR, "status", return_value={"has_backup": False}),
+            mock.patch.object(ZD.ROOT_STAND, "status", return_value={"running": False}),
+            mock.patch.object(ZD.ROOT_STAND, "_own_equasar_running", return_value=True),
+            mock.patch.object(ZD.ROOT_STAND, "stop", return_value={"ok": True}) as m_stop,
+        ):
+            for reason in ("ui_leave", "provision_error", "daemon_startup", "provision_cancelled"):
+                m_stop.reset_mock()
+                res = ZD._safe_restore_router_and_stop_stand(reason)
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["stand_stopped"])
+                m_stop.assert_called_once()
+
+        with mock.patch.object(ZD, "_safe_restore_router_and_stop_stand", return_value={"ok": True}) as m_safe:
+            ZD.PROVISION_MGR._on_finish("done")
+            ZD.PROVISION_MGR._on_finish("cancelled")
+            ZD.PROVISION_MGR._on_finish("error")
+            ZD.PROVISION_MGR._on_finish("idle")
+            ZD.PROVISION_MGR._on_finish("running")
+            self.assertEqual(
+                [c.args[0] for c in m_safe.call_args_list],
+                ["provision_done", "provision_cancelled", "provision_error"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

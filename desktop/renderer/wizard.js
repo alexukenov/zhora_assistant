@@ -349,8 +349,27 @@
     renderCurrentStep();
   }
 
+  function stopFlashStandIfNeeded(reason = "wizard_leave") {
+    if (flashLastJob?.state === "running") return;
+    const needStandStop = Boolean(flashStarted || flashStarting || flashLastStand?.running);
+    const needHotspotStop = Boolean(flashHotspotInfo && !flashHotspotInfo.already_on);
+    if (!needStandStop && !needHotspotStop) return;
+    const br = B();
+    flashStarted = false;
+    flashStarting = false;
+    flashLastStand = null;
+    if (needHotspotStop) {
+      flashHotspotInfo = null;
+      br?.api("POST", "/api/provision/hotspot/stop", {}).catch(() => {});
+    }
+    if (needStandStop) {
+      br?.api("POST", "/api/provision/stand/stop", { restore_router: true, reason }).catch(() => {});
+    }
+  }
+
   function close({ markDone = false } = {}) {
     clearTimers();
+    stopFlashStandIfNeeded(markDone ? "wizard_done" : "wizard_close");
     isOpen = false;
     $("#setupWizardOverlay")?.classList.add("hidden");
     if (markDone) {
@@ -365,6 +384,9 @@
   function goToStep(stepId) {
     const idx = STEPS.indexOf(stepId);
     if (idx < 0) return;
+    if (STEPS[curIdx] === "flash_speaker" && stepId !== "flash_speaker") {
+      stopFlashStandIfNeeded("wizard_step_change");
+    }
     clearTimers();
     curIdx = idx;
     renderCurrentStep();
@@ -382,6 +404,9 @@
 
   function prevStep() {
     if (curIdx > 0) {
+      if (STEPS[curIdx] === "flash_speaker") {
+        stopFlashStandIfNeeded("wizard_prev_step");
+      }
       clearTimers();
       curIdx -= 1;
       renderCurrentStep();

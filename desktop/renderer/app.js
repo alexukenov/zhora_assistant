@@ -3324,6 +3324,7 @@
         updateSyncUI();
         refreshStatus();
         refreshSpeakerInspect();
+        ensureStandStoppedInControlCenter("open_control_center");
         if (activeCardId === "music") {
         const s1 = $("#cpSpStep1");
         if (s1) {
@@ -3384,6 +3385,10 @@
       }
     }
 
+    if (!window.ZHORA_WIZARD?.isOpen?.()) {
+      ensureStandStoppedInControlCenter("app_boot");
+    }
+
     statusTimer = setInterval(refreshStatus, 6000);
     speakerTimer = setInterval(() => {
       if ((config?.station?.ip || "").trim() && !document.hidden) {
@@ -3410,6 +3415,22 @@
       clearInterval(statusTimer);
       clearInterval(speakerTimer);
     });
+  }
+
+  async function ensureStandStoppedInControlCenter(reason = "control_center") {
+    if (window.ZHORA_WIZARD?.isOpen?.()) return;
+    try {
+      const [standRes, jobRes] = await Promise.all([
+        api("GET", "/api/provision/stand/status").catch(() => null),
+        api("GET", "/api/provision/status").catch(() => null),
+      ]);
+      if (standRes?.running && jobRes?.state !== "running") {
+        await api("POST", "/api/provision/stand/stop", { restore_router: true, reason }).catch(() => null);
+        refreshRouterStatus();
+      }
+    } catch {
+      // ignore transient status checks
+    }
   }
 
   document.addEventListener("DOMContentLoaded", init);

@@ -2225,7 +2225,12 @@ def make_handler(manager: ServiceManager, control_token: str):
                     return
 
                 if path == "/api/provision/stand/stop" and method == "POST":
-                    self._send(200, ROOT_STAND.stop())
+                    body = self._read_json()
+                    if bool(body.get("restore_router")):
+                        res = _safe_restore_router_and_stop_stand(str(body.get("reason") or "ui_leave"))
+                        self._send(200 if res.get("ok", True) else 400, {**res, "status": ROOT_STAND.status()})
+                    else:
+                        self._send(200, ROOT_STAND.stop())
                     return
 
                 if path == "/api/provision/stand/status" and method == "GET":
@@ -2328,7 +2333,9 @@ def make_handler(manager: ServiceManager, control_token: str):
                     return
 
                 if path == "/api/provision/cancel" and method == "POST":
-                    self._send(200, PROVISION_MGR.cancel())
+                    res = PROVISION_MGR.cancel()
+                    _safe_restore_router_and_stop_stand("provision_cancelled")
+                    self._send(200, res)
                     return
 
                 if path == "/api/provision/wakeword-info" and method == "GET":
@@ -2640,9 +2647,7 @@ def _safe_restore_router_and_stop_stand(reason: str) -> dict[str, Any]:
 
     if can_stop_stand:
         try:
-            if ROOT_STAND.status().get("running") or (
-                reason == "daemon_shutdown" and ROOT_STAND._own_equasar_running()
-            ):
+            if ROOT_STAND.status().get("running") or ROOT_STAND._own_equasar_running():
                 ROOT_STAND.stop()
                 result["stand_stopped"] = True
                 LOG_BUFFER.append(f"[stand] Стенд eQuasar остановлен ({reason}).", "info")
@@ -2653,7 +2658,7 @@ def _safe_restore_router_and_stop_stand(reason: str) -> dict[str, Any]:
 
 PROVISION_MGR = ZPROV.ProvisionJobManager(
     on_access_secured=lambda: _safe_restore_router_and_stop_stand("access_secured"),
-    on_finish=lambda state: _safe_restore_router_and_stop_stand(f"provision_{state}") if state == "done" else None,
+    on_finish=lambda state: _safe_restore_router_and_stop_stand(f"provision_{state}") if state in ("done", "cancelled", "error") else None,
 )
 
 
@@ -2725,6 +2730,14 @@ def main() -> int:
 
     srv = ThreadingControlServer(("127.0.0.1", args.control_port), make_handler(manager, control_token))
     LOG_BUFFER.append(f"[daemon] {ZC.APP_TITLE} v{ZC.APP_VERSION} ready on 127.0.0.1:{args.control_port}")
+
+    def _cleanup_orphan_stand() -> None:
+        try:
+            _safe_restore_router_and_stop_stand("daemon_startup")
+        except Exception:
+            pass
+
+    threading.Thread(target=_cleanup_orphan_stand, daemon=True, name="zhora-stand-startup-cleanup").start()
 
     stopping = threading.Event()
 
