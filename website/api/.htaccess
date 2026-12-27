@@ -1,6 +1,6 @@
 Options -Indexes
 
-<FilesMatch "^(config.*\.php|lib\.php|.*\.sqlite.*)$">
+<FilesMatch "^(config.*\.php|lib\.php|release\.local\.json|.*\.sqlite.*)$">
   Require all denied
 </FilesMatch>
 

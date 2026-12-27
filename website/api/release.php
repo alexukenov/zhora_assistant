@@ -62,8 +62,22 @@ if (!$allowed) {
     exit;
 }
 
+$releaseManifest = [];
+$manifestPath = __DIR__ . '/release.local.json';
+if (is_file($manifestPath) && is_readable($manifestPath)) {
+    $rawManifest = @file_get_contents($manifestPath);
+    if (is_string($rawManifest) && $rawManifest !== '') {
+        $decodedManifest = json_decode($rawManifest, true);
+        if (is_array($decodedManifest)) {
+            $releaseManifest = $decodedManifest;
+        }
+    }
+}
+
 $platformKeys = ['mac_arm64', 'mac_x64', 'win_x64', 'linux_appimage', 'linux_deb'];
-$rawDownloads = is_array($cfg['release_downloads'] ?? null) ? $cfg['release_downloads'] : [];
+$rawDownloads = is_array($releaseManifest['downloads'] ?? null)
+    ? $releaseManifest['downloads']
+    : (is_array($cfg['release_downloads'] ?? null) ? $cfg['release_downloads'] : []);
 $downloads = [];
 foreach ($platformKeys as $key) {
     $item = is_array($rawDownloads[$key] ?? null) ? $rawDownloads[$key] : [];
@@ -93,14 +107,16 @@ if ($go !== '') {
     exit;
 }
 
-$version = substr(trim((string)($cfg['release_version'] ?? '1.0.0-beta.1')), 0, 32);
-$versionCode = max(0, (int)($cfg['release_version_code'] ?? 10001));
-$channel = strtolower(trim((string)($cfg['release_channel'] ?? 'beta')));
+$version = substr(trim((string)($releaseManifest['version'] ?? $cfg['release_version'] ?? '1.0.0-beta.1')), 0, 32);
+$versionCode = max(0, (int)($releaseManifest['version_code'] ?? $cfg['release_version_code'] ?? 10001));
+$channel = strtolower(trim((string)($releaseManifest['channel'] ?? $cfg['release_channel'] ?? 'beta')));
 if ($channel === '') {
     $channel = 'beta';
 }
-$releasedAt = substr(trim((string)($cfg['release_date'] ?? '')), 0, 32);
-$rawNotes = is_array($cfg['release_notes'] ?? null) ? $cfg['release_notes'] : [];
+$releasedAt = substr(trim((string)($releaseManifest['released_at'] ?? $cfg['release_date'] ?? '')), 0, 32);
+$rawNotes = is_array($releaseManifest['notes'] ?? null)
+    ? $releaseManifest['notes']
+    : (is_array($cfg['release_notes'] ?? null) ? $cfg['release_notes'] : []);
 $notes = [];
 foreach (array_slice($rawNotes, 0, 12) as $line) {
     if (!is_string($line)) {

@@ -4,3 +4,4 @@ recurring-ical-events
 ddgs
 telethon
 tzdata
+certifi

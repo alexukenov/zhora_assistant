@@ -567,7 +567,7 @@ def find_binary(name: str, configured: str = "") -> str:
     """Locate an executable cross-platform across configured path, PATH, and standard dirs."""
     candidates: list[str] = []
     if configured:
-        candidates.append(str(Path(configured).expanduser()))
+        candidates.append(os.path.expanduser(configured))
     which = shutil.which(name)
     if which:
         candidates.append(which)
@@ -577,20 +577,20 @@ def find_binary(name: str, configured: str = "") -> str:
         if which_exe:
             candidates.append(which_exe)
         sys_root = os.environ.get("SystemRoot", r"C:\Windows")
-        candidates.append(str(Path(sys_root) / "System32" / "OpenSSH" / exe))
+        candidates.append(os.path.join(sys_root, "System32", "OpenSSH", exe))
         for base in (
             os.environ.get("ProgramFiles", ""),
             os.environ.get("ProgramFiles(x86)", ""),
             os.environ.get("LOCALAPPDATA", ""),
         ):
             if base:
-                candidates.append(str(Path(base) / name / "bin" / exe))
-                candidates.append(str(Path(base) / name / exe))
+                candidates.append(os.path.join(base, name, "bin", exe))
+                candidates.append(os.path.join(base, name, exe))
     else:
         for prefix in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"):
-            candidates.append(str(Path(prefix) / name))
+            candidates.append(os.path.join(prefix, name))
     for cand in candidates:
-        if cand and Path(cand).is_file():
+        if cand and os.path.isfile(cand):
             return cand
     return configured or name
 

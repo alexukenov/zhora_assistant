@@ -1,0 +1,92 @@
+name: Deploy Website
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "website/**"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-website
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy website/ to McHost
+    runs-on: ubuntu-latest
+    env:
+      MCHOST_FTP_HOST: ${{ secrets.MCHOST_FTP_HOST }}
+      MCHOST_FTP_USER: ${{ secrets.MCHOST_FTP_USER }}
+      MCHOST_FTP_PASS: ${{ secrets.MCHOST_FTP_PASS }}
+      MCHOST_WEBROOT: ${{ secrets.MCHOST_WEBROOT }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate website JS and PHP
+        run: |
+          node --check website/app.js
+          for f in website/api/*.php website/admin/*.php; do
+            php -l "$f"
+          done
+
+      - name: Check McHost secrets
+        id: check_secrets
+        run: |
+          if [ -z "$MCHOST_FTP_HOST" ] || [ -z "$MCHOST_FTP_USER" ] || [ -z "$MCHOST_FTP_PASS" ]; then
+            echo "::notice::McHost FTP secrets not configured (MCHOST_FTP_HOST, MCHOST_FTP_USER, MCHOST_FTP_PASS). Skipping deploy."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install lftp
+        if: steps.check_secrets.outputs.ready == 'true'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lftp
+
+      - name: Upload website via FTPS
+        if: steps.check_secrets.outputs.ready == 'true'
+        run: |
+          WEBROOT="${MCHOST_WEBROOT:-/www/zhora.pro}"
+          lftp -u "$MCHOST_FTP_USER","$MCHOST_FTP_PASS" "$MCHOST_FTP_HOST" <<EOF
+          set ssl:verify-certificate no
+          set ftp:ssl-allow true
+          set ftp:passive-mode true
+          set net:max-retries 3
+          set net:timeout 20
+          mirror -R --verbose --only-newer \
+            --exclude-glob api/config.local.php \
+            --exclude-glob api/release.local.json \
+            --exclude-glob api/storage/* \
+            --exclude-glob api/storage/** \
+            --exclude-glob downloads/* \
+            --exclude-glob downloads/** \
+            --exclude-glob .git* \
+            website/ "$WEBROOT"
+          bye
+          EOF
+
+      - name: Live smoke checks
+        if: steps.check_secrets.outputs.ready == 'true'
+        run: |
+          check_code() {
+            local url="$1"
+            local expected="$2"
+            local code
+            code=$(curl -sS -o /dev/null -w "%{http_code}" "$url")
+            echo "$url -> HTTP $code (expected $expected)"
+            test "$code" -eq "$expected"
+          }
+          check_code "https://zhora.pro/" 200
+          check_code "https://zhora.pro/api/release" 200
+          check_code "https://zhora.pro/admin/" 200
+          check_code "https://zhora.pro/api/config.local.php" 403
+          check_code "https://zhora.pro/api/release.local.json" 403
+          check_code "https://zhora.pro/downloads/" 403

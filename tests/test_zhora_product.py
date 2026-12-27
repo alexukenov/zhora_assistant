@@ -1300,6 +1300,64 @@ class StandaloneConfigTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_release_artifact_collection_and_manifest_generation(self):
+        import importlib.util
+
+        spec_col = importlib.util.spec_from_file_location("collect_release_artifacts", "packaging/collect_release_artifacts.py")
+        col = importlib.util.module_from_spec(spec_col)
+        spec_col.loader.exec_module(col)
+
+        spec_gen = importlib.util.spec_from_file_location("generate_release_manifest", "packaging/generate_release_manifest.py")
+        gen = importlib.util.module_from_spec(spec_gen)
+        spec_gen.loader.exec_module(gen)
+
+        vm = {"version": "1.0.0-beta.2", "version_code": 10003, "channel": "beta"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mac_dist = root / "mac-dist"
+            win_dist = root / "win-dist"
+            lin_dist = root / "lin-dist"
+            out = root / "out"
+            manifest_dir = root / "manifest"
+            for d in (mac_dist, win_dist, lin_dist):
+                d.mkdir(parents=True)
+
+            (mac_dist / "Станция Жора-1.0.0-beta.2-arm64.dmg").write_bytes(b"dmg-data" * 100)
+            (win_dist / "Станция Жора Setup 1.0.0-beta.2.exe").write_bytes(b"exe-data" * 100)
+            (win_dist / "Uninstall Станция Жора.exe").write_bytes(b"uninst")
+            (lin_dist / "StationZhora-1.0.0-beta.2.AppImage").write_bytes(b"appimg" * 100)
+            (lin_dist / "station-zhora_1.0.0-beta.2_amd64.deb").write_bytes(b"deb" * 100)
+
+            col.collect_artifacts("mac_arm64", mac_dist, out / "mac", meta=vm)
+            col.collect_artifacts("win_x64", win_dist, out / "win", meta=vm)
+            col.collect_artifacts("linux", lin_dist, out / "linux", meta=vm)
+
+            manifest = gen.generate_manifest(
+                out,
+                "https://zhora.pro/downloads/testdir",
+                manifest_dir,
+                notes_raw="Пункт 1; Пункт 2",
+                meta=vm,
+                released_at="2026-12-28",
+            )
+            self.assertEqual(manifest["version"], "1.0.0-beta.2")
+            self.assertEqual(manifest["version_code"], 10003)
+            self.assertEqual(manifest["notes"], ["Пункт 1", "Пункт 2"])
+            self.assertEqual(
+                manifest["downloads"]["mac_arm64"]["url"],
+                "https://zhora.pro/downloads/testdir/StationZhora-1.0.0-beta.2-b10003-arm64.dmg",
+            )
+            self.assertEqual(
+                manifest["downloads"]["win_x64"]["filename"],
+                "StationZhora-Setup-1.0.0-beta.2-b10003-x64.exe",
+            )
+            self.assertEqual(len(manifest["downloads"]["win_x64"]["sha256"]), 64)
+            self.assertTrue(manifest["downloads"]["linux_appimage"]["filename"].endswith(".AppImage"))
+            self.assertTrue(manifest["downloads"]["linux_deb"]["filename"].endswith(".deb"))
+            self.assertTrue((manifest_dir / "release.local.json").is_file())
+            sums = (manifest_dir / "SHA256SUMS.txt").read_text(encoding="utf-8")
+            self.assertEqual(len([ln for ln in sums.splitlines() if ln.strip()]), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

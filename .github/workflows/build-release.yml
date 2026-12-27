@@ -5,25 +5,338 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Версия SemVer, например 1.0.0-beta.2 (пусто = из version.json или тега)"
+        required: false
+        default: ""
+        type: string
+      channel:
+        description: "Канал релиза (пусто = из version.json)"
+        required: false
+        default: ""
+        type: choice
+        options:
+          - ""
+          - beta
+          - stable
+      release_notes:
+        description: "Пункты изменений через точку с запятой (;)"
+        required: false
+        default: ""
+        type: string
+      deploy_mchost:
+        description: "Выложить сборки и release.local.json на zhora.pro"
+        required: false
+        default: true
+        type: boolean
+      create_github_release:
+        description: "Создать GitHub Release"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build (${{ matrix.os }})
+  build-go-standalone:
+    name: Build Go standalone (Linux ARM)
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve_version.outputs.version }}
+      version_code: ${{ steps.resolve_version.outputs.version_code }}
+      channel: ${{ steps.resolve_version.outputs.channel }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release version & auto version_code
+        id: resolve_version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re
+
+          meta = json.loads(pathlib.Path("version.json").read_text(encoding="utf-8"))
+          base_ver = str(meta.get("version") or "1.0.0-beta.1").strip()
+          base_code = int(meta.get("version_code") or 10001)
+          base_ch = str(meta.get("channel") or "beta").strip().lower()
+
+          inp_ver = (os.environ.get("INPUT_VERSION") or "").strip().lstrip("v")
+          inp_ch = (os.environ.get("INPUT_CHANNEL") or "").strip().lower()
+          ref = os.environ.get("GITHUB_REF") or ""
+          ref_name = os.environ.get("GITHUB_REF_NAME") or ""
+          run_num = int(os.environ.get("RUN_NUMBER") or "1")
+
+          if inp_ver:
+              ver = inp_ver
+          elif ref.startswith("refs/tags/v"):
+              ver = ref_name.lstrip("v")
+          else:
+              ver = base_ver
+
+          if not re.match(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$", ver):
+              raise SystemExit(f"Invalid version format: {ver}")
+
+          if inp_ch in ("beta", "stable"):
+              ch = inp_ch
+          elif "-" in ver:
+              ch = "beta"
+          elif ref.startswith("refs/tags/v"):
+              ch = "stable"
+          else:
+              ch = base_ch if base_ch in ("beta", "stable") else "beta"
+
+          code = base_code + max(1, run_num)
+          print(f"Resolved release: version={ver}, version_code={code} (base={base_code} + run={run_num}), channel={ch}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={ver}\n")
+              out.write(f"version_code={code}\n")
+              out.write(f"channel={ch}\n")
+          PY
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: standalone/go.mod
+          cache-dependency-path: standalone/go.sum
+
+      - name: Test Go standalone
+        working-directory: standalone
+        run: go test ./...
+
+      - name: Cross-compile ARM binaries
+        working-directory: standalone
+        run: |
+          mkdir -p ../provisioner/standalone
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -tags with_utls -ldflags="-s -w" -o ../provisioner/standalone/zhora-standalone-linux-arm64 ./cmd/zhora-standalone
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -tags with_utls -ldflags="-s -w" -o ../provisioner/standalone/zhora-standalone-linux-armv7 ./cmd/zhora-standalone
+          ls -lh ../provisioner/standalone/
+
+      - name: Upload ARM binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-linux-bins
+          path: |
+            provisioner/standalone/zhora-standalone-linux-arm64
+            provisioner/standalone/zhora-standalone-linux-armv7
+          retention-days: 1
+
+  build-desktop:
+    name: Build (${{ matrix.platform_id }})
+    needs: build-go-standalone
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-latest
+            platform_id: mac_arm64
             dist_cmd: npm run dist:mac
-            artifact_name: station-zhora-macos
           - os: windows-latest
+            platform_id: win_x64
             dist_cmd: npm run dist:win
-            artifact_name: station-zhora-windows
           - os: ubuntu-latest
+            platform_id: linux
             dist_cmd: npm run dist:linux
-            artifact_name: station-zhora-linux
 
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download standalone ARM binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: standalone-linux-bins
+          path: provisioner/standalone
+
+      - name: Ensure executable bits on ARM binaries
+        if: runner.os != 'Windows'
+        run: chmod +x provisioner/standalone/zhora-standalone-linux-*
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: standalone/go.mod
+          cache-dependency-path: standalone/go.sum
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Apply resolved version & version_code
+        run: |
+          python packaging/bump_version.py \
+            --version "${{ needs.build-go-standalone.outputs.version }}" \
+            --code "${{ needs.build-go-standalone.outputs.version_code }}" \
+            --channel "${{ needs.build-go-standalone.outputs.channel }}"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Run Python product tests
+        env:
+          PYTHONPATH: .
+        run: python -m unittest tests.test_zhora_product -v
+
+      - name: Build Python & host Go engine
+        run: python packaging/build_engine.py
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install Electron dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Build desktop installer
+        working-directory: desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: ${{ matrix.dist_cmd }}
+
+      - name: Collect and hash release artifacts
+        run: python packaging/collect_release_artifacts.py --platform ${{ matrix.platform_id }} --dist-dir desktop/dist --out-dir release-out
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform_id }}
+          path: release-out/*
+          if-no-files-found: error
+
+  publish-mchost:
+    name: Publish to McHost (zhora.pro)
+    needs: [build-go-standalone, build-desktop]
+    if: github.event_name == 'push' || inputs.deploy_mchost == true
+    runs-on: ubuntu-latest
+    env:
+      MCHOST_FTP_HOST: ${{ secrets.MCHOST_FTP_HOST }}
+      MCHOST_FTP_USER: ${{ secrets.MCHOST_FTP_USER }}
+      MCHOST_FTP_PASS: ${{ secrets.MCHOST_FTP_PASS }}
+      MCHOST_DL_SUBDIR: ${{ secrets.MCHOST_DL_SUBDIR }}
+      MCHOST_WEBROOT: ${{ secrets.MCHOST_WEBROOT }}
+      RELEASE_NOTES: ${{ inputs.release_notes }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check McHost secrets
+        id: check_secrets
+        run: |
+          if [ -z "$MCHOST_FTP_HOST" ] || [ -z "$MCHOST_FTP_USER" ] || [ -z "$MCHOST_FTP_PASS" ] || [ -z "$MCHOST_DL_SUBDIR" ]; then
+            echo "::notice::McHost secrets missing (MCHOST_FTP_HOST, MCHOST_FTP_USER, MCHOST_FTP_PASS, MCHOST_DL_SUBDIR). Skipping McHost publish."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download all release artifacts
+        if: steps.check_secrets.outputs.ready == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Setup Python 3.12
+        if: steps.check_secrets.outputs.ready == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Apply resolved version & version_code
+        if: steps.check_secrets.outputs.ready == 'true'
+        run: |
+          python packaging/bump_version.py \
+            --version "${{ needs.build-go-standalone.outputs.version }}" \
+            --code "${{ needs.build-go-standalone.outputs.version_code }}" \
+            --channel "${{ needs.build-go-standalone.outputs.channel }}"
+
+      - name: Generate release.local.json and SHA256SUMS.txt
+        if: steps.check_secrets.outputs.ready == 'true'
+        run: |
+          python packaging/generate_release_manifest.py \
+            --artifacts-dir artifacts \
+            --base-url "https://zhora.pro/downloads/${MCHOST_DL_SUBDIR}" \
+            --notes "$RELEASE_NOTES" \
+            --out-dir manifest
+          cat manifest/release.local.json
+
+      - name: Install lftp
+        if: steps.check_secrets.outputs.ready == 'true'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lftp
+
+      - name: Upload installers then release.local.json
+        if: steps.check_secrets.outputs.ready == 'true'
+        run: |
+          WEBROOT="${MCHOST_WEBROOT:-/www/zhora.pro}"
+          DL_DIR="${WEBROOT}/downloads/${MCHOST_DL_SUBDIR}"
+          lftp -u "$MCHOST_FTP_USER","$MCHOST_FTP_PASS" "$MCHOST_FTP_HOST" <<EOF
+          set ssl:verify-certificate no
+          set ftp:ssl-allow true
+          set ftp:passive-mode true
+          set net:max-retries 3
+          set net:timeout 30
+          mkdir -p "$DL_DIR"
+          cd "$DL_DIR"
+          mput artifacts/*.dmg artifacts/*.exe artifacts/*.AppImage artifacts/*.deb
+          put manifest/release.local.json -o "${WEBROOT}/api/release.local.json"
+          bye
+          EOF
+
+      - name: Smoke check live release API and installers
+        if: steps.check_secrets.outputs.ready == 'true'
+        run: |
+          python - <<'PY'
+          import json, pathlib, sys, urllib.request
+
+          manifest = json.loads(pathlib.Path("manifest/release.local.json").read_text(encoding="utf-8"))
+          channel = manifest["channel"]
+          expected_code = int(manifest["version_code"])
+
+          api_url = f"https://zhora.pro/api/release?client=app&channel={channel}&code=10000"
+          with urllib.request.urlopen(api_url, timeout=10) as r:
+              data = json.loads(r.read().decode("utf-8"))
+          print("API:", data.get("version"), data.get("version_code"), "available=", data.get("available"))
+          assert data.get("ok") and data.get("available"), f"Unexpected API response: {data}"
+          assert int(data.get("version_code", 0)) == expected_code, f"version_code mismatch: {data.get('version_code')} != {expected_code}"
+
+          for key, item in (manifest.get("downloads") or {}).items():
+              url = (item or {}).get("url") or ""
+              if not url:
+                  continue
+              req = urllib.request.Request(url, method="HEAD")
+              with urllib.request.urlopen(req, timeout=10) as hr:
+                  print(f"HEAD {key} -> {hr.status} ({hr.headers.get('Content-Length')} bytes)")
+                  assert hr.status == 200
+          PY
+          code=$(curl -sS -o /dev/null -w "%{http_code}" "https://zhora.pro/api/release.local.json")
+          echo "/api/release.local.json -> HTTP $code (expected 403)"
+          test "$code" -eq 403
+
+  github-release:
+    name: Create GitHub Release
+    needs: [build-go-standalone, build-desktop]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.create_github_release == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -33,58 +346,51 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Python dependencies
+      - name: Apply resolved version & version_code
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
+          python packaging/bump_version.py \
+            --version "${{ needs.build-go-standalone.outputs.version }}" \
+            --code "${{ needs.build-go-standalone.outputs.version_code }}" \
+            --channel "${{ needs.build-go-standalone.outputs.channel }}"
 
-      - name: Run Python tests
-        env:
-          PYTHONPATH: .
-        run: python -m unittest discover -s tests -v
-
-      - name: Build Python engine
-        run: python packaging/build_engine.py
-
-      - name: Setup Node 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Install Electron dependencies
-        working-directory: desktop
-        run: npm install
-
-      - name: Build desktop installer
-        working-directory: desktop
-        run: ${{ matrix.dist_cmd }}
-
-      - name: Upload installers
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact_name }}
-          path: |
-            desktop/dist/*.dmg
-            desktop/dist/*.zip
-            desktop/dist/*.exe
-            desktop/dist/*.AppImage
-            desktop/dist/*.deb
-          if-no-files-found: warn
-
-  release:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download all artifacts
+      - name: Download all release artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: artifacts
+          merge-multiple: true
+
+      - name: Compute SHA256SUMS and prerelease flag
+        id: meta
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, pathlib
+          v = json.loads(pathlib.Path("version.json").read_text(encoding="utf-8"))
+          ver = str(v.get("version", ""))
+          code = int(v.get("version_code", 0))
+          is_pre = "true" if ("-" in ver or v.get("channel") == "beta") else "false"
+          sums = []
+          for p in sorted(pathlib.Path("artifacts").iterdir()):
+              if p.is_file() and p.suffix.lower() in (".dmg", ".exe", ".appimage", ".deb"):
+                  h = hashlib.sha256(p.read_bytes()).hexdigest()
+                  sums.append(f"{h}  {p.name}")
+          pathlib.Path("artifacts/SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"prerelease={is_pre}\n")
+              out.write(f"tag=v{ver}\n")
+              out.write(f"title=Станция Жора v{ver} (#{code})\n")
+          PY
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/**/*
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.title }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          files: |
+            artifacts/*.dmg
+            artifacts/*.exe
+            artifacts/*.AppImage
+            artifacts/*.deb
+            artifacts/SHA256SUMS.txt
           generate_release_notes: true
