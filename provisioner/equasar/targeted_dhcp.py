@@ -61,6 +61,12 @@ def _is_ipv4(ip: str) -> bool:
         return False
 
 
+def _same_slash24(ip_a: str, ip_b: str) -> bool:
+    if not (_is_ipv4(ip_a) and _is_ipv4(ip_b)):
+        return False
+    return ip_a.strip().rsplit(".", 1)[0] == ip_b.strip().rsplit(".", 1)[0]
+
+
 def parse_dhcp_packet(data: bytes) -> dict | None:
     """Parse a DHCPv4 client request packet (BOOTREQUEST). Returns None if invalid."""
     if not data or len(data) < 240:
@@ -423,6 +429,7 @@ class TargetedDhcpServer:
         self._started = False
         self._stopped = False
         self._last_dhcp_ip_update: float = 0.0
+        self._hotspot_active_until: float = 0.0
 
     def _learn_mac(self, mac: bytes, reason: str = "") -> None:
         self.target_mac = mac
@@ -581,6 +588,11 @@ class TargetedDhcpServer:
             except Exception:
                 pass
         if msg_type == DHCP_DISCOVER:
+            if _time.monotonic() < self._hotspot_active_until or not _same_slash24(self.target_ip, self.local_ip):
+                self._log(
+                    f"[dhcp] {ts} пропускаю OFFER для {self.target_ip} — колонка работает через хот-спот/другую подсеть"
+                )
+                return
             reply = build_dhcp_reply(
                 pkt,
                 DHCP_OFFER,
@@ -598,25 +610,26 @@ class TargetedDhcpServer:
             req_ip = str(pkt.get("requested_ip") or "").strip()
             ciaddr = str(pkt.get("ciaddr") or "").strip()
             seen_ip = req_ip if _is_ipv4(req_ip) else (ciaddr if _is_ipv4(ciaddr) else "")
+            sid = pkt.get("server_id") or ""
+            is_hotspot_req = sid == "192.168.137.1" or (
+                bool(seen_ip) and seen_ip.startswith("192.168.137.")
+            )
+            if is_hotspot_req:
+                self._hotspot_active_until = _time.monotonic() + 180.0
+                self._log(
+                    f"[dhcp] {ts} колонка в подсети хот-спота ({seen_ip or sid}) — перехват идёт через WinDivert"
+                )
+                return
             if seen_ip:
                 self._last_dhcp_ip_update = _time.monotonic()
             if seen_ip and seen_ip != self.target_ip:
                 self.target_ip = seen_ip
                 self._log(f"[dhcp] {ts} target_ip updated -> {seen_ip}")
-            sid = pkt.get("server_id") or ""
-            is_hotspot_req = sid == "192.168.137.1" or (
-                bool(seen_ip) and seen_ip.startswith("192.168.137.")
-            )
-            if seen_ip and not is_hotspot_req and callable(self._on_ip_learned):
+            if seen_ip and callable(self._on_ip_learned):
                 try:
                     self._on_ip_learned(seen_ip)
                 except Exception:
                     pass
-            if is_hotspot_req:
-                self._log(
-                    f"[dhcp] {ts} колонка в подсети хот-спота ({seen_ip or sid}) — перехват идёт через WinDivert"
-                )
-                return
             if sid and sid != self.local_ip:
                 self._log(
                     f"[dhcp] {ts} роутер {sid} ответил быстрее — попробуй перезагрузить колонку ещё раз "

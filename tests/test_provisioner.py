@@ -4720,13 +4720,14 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
         pkt_net = wd.build_ipv4_udp_packet("192.168.137.10", "192.168.137.1", 51000, 53, dns_q)
         pkt_fwd = wd.build_ipv4_udp_packet("192.168.137.11", "77.88.8.8", 52000, 53, dns_q)
 
-        events = {"sent": [], "shutdown": [], "closed": [], "checksums": 0}
+        events = {"sent": [], "shutdown": [], "closed": [], "checksums": 0, "filters": []}
         queues = {1001: [pkt_net], 1002: [pkt_fwd]}
         done_event = threading.Event()
         sent_lock = threading.Lock()
 
         class FakeDll:
             def WinDivertOpen(self, filt, layer, priority, flags):
+                events["filters"].append((layer, filt.decode("ascii")))
                 return 1001 if layer == wd.WINDIVERT_LAYER_NETWORK else 1002
 
             def WinDivertRecv(self, handle, buf, buf_len, recv_len_ptr, addr_ptr):
@@ -4735,7 +4736,9 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
                     raw = q.pop(0)
                     ctypes.memmove(buf, raw, len(raw))
                     recv_len_ptr._obj.value = len(raw)
-                    addr_ptr._obj.Data.Network.IfIdx = 15
+                    # Simulate real Windows: NETWORK arrives on hotspot IfIdx=20,
+                    # NETWORK_FORWARD arrives with uplink IfIdx=10!
+                    addr_ptr._obj.Data.Network.IfIdx = 20 if handle == 1001 else 10
                     addr_ptr._obj.Data.Network.SubIfIdx = 0
                     return 1
                 time.sleep(0.05)
@@ -4749,7 +4752,16 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
                 raw = ctypes.string_at(buf, length)
                 send_len_ptr._obj.value = length
                 with sent_lock:
-                    events["sent"].append((handle, addr_ptr._obj.Layer, addr_ptr._obj.Outbound, addr_ptr._obj.Impostor, raw))
+                    events["sent"].append(
+                        (
+                            handle,
+                            addr_ptr._obj.Layer,
+                            addr_ptr._obj.Outbound,
+                            addr_ptr._obj.Impostor,
+                            int(addr_ptr._obj.Data.Network.IfIdx),
+                            raw,
+                        )
+                    )
                     if len(events["sent"]) >= 2:
                         done_event.set()
                 return 1
@@ -4778,6 +4790,8 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
         with (
             mock.patch.object(wd, "_is_windows", return_value=True),
             mock.patch.object(wd, "load_windivert", return_value=FakeDll()),
+            mock.patch.object(wd, "find_ipv4_interface_index", return_value=20),
+            mock.patch.object(wd, "_resolve_real_quasar_ipv4s", return_value=["213.180.193.230"]),
             mock.patch.object(wd, "_ensure_hotspot_firewall_rule", return_value=True) as m_fw_add,
             mock.patch.object(wd, "_remove_hotspot_firewall_rule") as m_fw_del,
         ):
@@ -4790,13 +4804,153 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
         self.assertEqual(sorted(learned), ["192.168.137.10", "192.168.137.11"])
         self.assertEqual(sorted(handled), [("192.168.137.10", "192.168.137.1"), ("192.168.137.11", "77.88.8.8")])
         self.assertEqual(len(events["sent"]), 2)
-        sent_by_handle = {h: (layer, outbound, impostor, raw) for h, layer, outbound, impostor, raw in events["sent"]}
-        self.assertEqual(sent_by_handle[1001][:3], (0, 1, 0))
-        self.assertEqual(sent_by_handle[1002][:3], (1, 1, 1))
+        sent_by_handle = {h: (layer, outbound, impostor, if_idx, raw) for h, layer, outbound, impostor, if_idx, raw in events["sent"]}
+        self.assertEqual(sent_by_handle[1001][:4], (0, 1, 0, 20))
+        # Spoofed NETWORK_FORWARD DNS reply MUST go out hotspot IfIdx=20, NOT uplink IfIdx=10!
+        self.assertEqual(sent_by_handle[1002][:4], (1, 1, 1, 20))
         self.assertEqual(sorted(events["closed"]), [1001, 1002])
         self.assertEqual(len(events["shutdown"]), 2)
         self.assertGreaterEqual(events["checksums"], 2)
         self.assertTrue(any("[windivert-dns] активен для" in ln for ln in logs))
+        self.assertTrue(any("fwd-reply 77.88.8.8:53 -> 192.168.137.11:52000 (rx_if=10 -> tx_if=20, ok=True)" in ln for ln in logs))
+
+    def test_windivert_forward_filter_guards_and_tcp_rst(self):
+        import ctypes
+        import struct
+        import threading
+        import time
+        from unittest import mock
+        from provisioner.equasar import windivert_dns as wd
+
+        flt = wd.build_hotspot_fwd_filter(["213.180.193.230", "192.168.1.5"])
+        self.assertIn("udp.DstPort == 53", flt)
+        self.assertIn("tcp.DstPort == 53", flt)
+        self.assertIn("tcp.DstPort == 853", flt)
+        self.assertIn("77.88.8.2", flt)
+        self.assertIn("213.180.193.230", flt)
+        self.assertNotIn("192.168.1.5", flt)
+
+        def make_syn(src_ip: str, dst_ip: str, sp: int, dp: int, seq: int = 100) -> bytes:
+            import socket
+            sip_b = socket.inet_aton(src_ip)
+            dip_b = socket.inet_aton(dst_ip)
+            ip_hdr = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 40, 1, 0, 64, 6, 0, sip_b, dip_b)
+            tcp_hdr = struct.pack("!HHIIBBHHH", sp, dp, seq, 0, 0x50, 0x02, 64240, 0, 0)
+            return ip_hdr + tcp_hdr
+
+        pkt_fwd_dns = wd.build_ipv4_udp_packet(
+            "192.168.137.11",
+            "77.88.8.8",
+            52000,
+            53,
+            b"\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06quasar\x06yandex\x03net\x00\x00\x01\x00\x01",
+        )
+        pkt_syn_quasar = make_syn("192.168.137.11", "213.180.193.230", 54000, 443, seq=42)
+        queues = {1001: [], 1002: [pkt_fwd_dns, pkt_syn_quasar]}
+        sent = []
+        done = threading.Event()
+        lock = threading.Lock()
+
+        class FakeDll:
+            def WinDivertOpen(self, filt, layer, priority, flags):
+                return 1001 if layer == wd.WINDIVERT_LAYER_NETWORK else 1002
+
+            def WinDivertRecv(self, handle, buf, buf_len, recv_len_ptr, addr_ptr):
+                q = queues.get(handle)
+                if q:
+                    raw = q.pop(0)
+                    ctypes.memmove(buf, raw, len(raw))
+                    recv_len_ptr._obj.value = len(raw)
+                    # Simulate uplink IfIdx=10 on NETWORK_FORWARD with NO NETWORK packet seen first!
+                    addr_ptr._obj.Data.Network.IfIdx = 10
+                    addr_ptr._obj.Data.Network.SubIfIdx = 0
+                    return 1
+                time.sleep(0.05)
+                return 0
+
+            def WinDivertHelperCalcChecksums(self, buf, length, addr_ptr, flags):
+                return 1
+
+            def WinDivertSend(self, handle, buf, length, send_len_ptr, addr_ptr):
+                raw = ctypes.string_at(buf, length)
+                send_len_ptr._obj.value = length
+                with lock:
+                    sent.append((handle, int(addr_ptr._obj.Data.Network.IfIdx), raw))
+                    if len(sent) >= 2:
+                        done.set()
+                return 1
+
+            def WinDivertShutdown(self, handle, how):
+                return 1
+
+            def WinDivertClose(self, handle):
+                return 1
+
+        logs = []
+        interceptor = wd.WinDivertHotspotDnsInterceptor(
+            dns_handler=lambda q, cip, dip: b"\xab\xcd\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00reply",
+            log_fn=logs.append,
+        )
+        with (
+            mock.patch.object(wd, "_is_windows", return_value=True),
+            mock.patch.object(wd, "load_windivert", return_value=FakeDll()),
+            mock.patch.object(wd, "find_ipv4_interface_index", return_value=20),
+            mock.patch.object(wd, "_resolve_real_quasar_ipv4s", return_value=["213.180.193.230"]),
+            mock.patch.object(wd, "_ensure_hotspot_firewall_rule", return_value=True),
+            mock.patch.object(wd, "_remove_hotspot_firewall_rule"),
+        ):
+            self.assertTrue(interceptor.start())
+            self.assertTrue(done.wait(timeout=3.0))
+            interceptor.stop()
+
+        self.assertEqual(len(sent), 2)
+        for _h, tx_if, _raw in sent:
+            self.assertEqual(tx_if, 20)
+        tcp_replies = [wd.parse_ipv4_tcp(raw) for _h, _if, raw in sent]
+        tcp_replies = [p for p in tcp_replies if p is not None]
+        self.assertEqual(len(tcp_replies), 1)
+        src_ip, dst_ip, sp, dp, seq, ack, flags, _plen = tcp_replies[0]
+        self.assertEqual((src_ip, dst_ip, sp, dp, seq, ack, flags), ("213.180.193.230", "192.168.137.11", 443, 54000, 0, 43, 0x14))
+        self.assertTrue(any("blocked direct hotspot TCP 192.168.137.11:54000 -> 213.180.193.230:443" in ln for ln in logs))
+
+    def test_targeted_dhcp_hotspot_does_not_overwrite_target_ip_or_offer(self):
+        from provisioner.equasar import targeted_dhcp as td
+
+        logs = []
+        srv = td.TargetedDhcpServer(
+            target_ip="192.168.0.115",
+            local_ip="192.168.0.133",
+            gateway_ip="192.168.0.1",
+            target_mac="3c:0b:4f:dd:51:f2",
+            log_fn=logs.append,
+        )
+        sent_offers = []
+        srv._send_reply = lambda payload, req: (sent_offers.append(payload) or (["255.255.255.255"], []))
+
+        def make_dhcp(msg_type: int, req_ip: str = "", server_id: str = "") -> bytes:
+            import socket
+            import struct
+            hdr = bytearray(236)
+            hdr[0] = 1
+            hdr[1] = 1
+            hdr[2] = 6
+            hdr[4:8] = struct.pack("!I", 0x12345678)
+            hdr[28:34] = td.parse_mac("3c:0b:4f:dd:51:f2")
+            opts = bytearray(td._MAGIC_COOKIE)
+            opts.extend(bytes([53, 1, msg_type]))
+            if req_ip:
+                opts.extend(bytes([50, 4]) + socket.inet_aton(req_ip))
+            if server_id:
+                opts.extend(bytes([54, 4]) + socket.inet_aton(server_id))
+            opts.append(255)
+            return bytes(hdr + opts)
+
+        srv._handle_packet(make_dhcp(td.DHCP_REQUEST, req_ip="192.168.137.135", server_id="192.168.137.1"), ("0.0.0.0", 68))
+        self.assertEqual(srv.target_ip, "192.168.0.115")
+        self.assertTrue(any("перехват идёт через WinDivert" in ln for ln in logs))
+
+        srv._handle_packet(make_dhcp(td.DHCP_DISCOVER), ("0.0.0.0", 68))
+        self.assertEqual(sent_offers, [])
 
     def test_stand_status_windivert_and_hotspot_gateway_excluded(self):
         import tempfile
