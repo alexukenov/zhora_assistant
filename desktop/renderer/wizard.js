@@ -2902,6 +2902,7 @@
     const cfg = br.getConfig();
     const mode = cfg?.station?.mode === "pc_bridge" ? "pc_bridge" : "standalone";
     br.setConfigPath("station.mode", mode);
+    const hasAppVpn = Boolean(cfg?.station?.vpn_enabled && String(cfg?.station?.vpn_config || "").trim());
     const wwCb = $("#optProvWakeword");
     const wwEnabled = wwCb ? wwCb.checked : true;
     const wwModeEl = $("#optProvWakewordMode");
@@ -2934,9 +2935,15 @@
             <span class="wiz-pill">Опционально</span>
           </div>
           <div class="wiz-choice-title">Вместе с компьютером</div>
-          <div class="wiz-choice-desc">ПК выступает мостом: позволяет управлять компьютером голосом и делит VPN компьютера с колонкой.</div>
+          <div class="wiz-choice-desc">ПК выступает мостом: позволяет управлять компьютером голосом и делит VPN компьютера с колонкой (включая Spotify).</div>
         </button>
       </div>
+
+      ${mode === "pc_bridge" && !hasAppVpn ? `
+        <div class="notice" style="margin:0 0 12px">
+          <strong>Как работает VPN в режиме моста:</strong> на следующем шаге попросим поставить VPN на компьютере на паузу всего на 2–3 минуты (файлы установки скачиваются напрямую без VPN). Сразу после настройки включи его обратно — Жора автоматически раздаст VPN компьютера на колонку через локальный прокси, включая Spotify и нейросеть.
+        </div>
+      ` : ""}
 
       <div class="wiz-card">
         <label class="switch-row" for="wizWwToggle" style="border:none;padding:2px 0">
@@ -2977,24 +2984,32 @@
 
   function renderPreflight(body) {
     const br = B();
+    const cfg = br.getConfig();
     const st = br.getStatus() || {};
     const lanIp = st.lan_ip || "определяется…";
+    const hasAppVpn = Boolean(cfg?.station?.vpn_enabled && String(cfg?.station?.vpn_config || "").trim());
     setMascot(
       "shield",
-      "Два важных пункта на 2 минуты, чтобы всё прошло с первого раза. Если ты добавил ключ VPN — Жора сам скачает всё нужное без системного VPN!",
+      hasAppVpn
+        ? "Два важных пункта на 2 минуты, чтобы всё прошло с первого раза. Если ты добавил ключ VPN — Жора сам скачает всё нужное без системного VPN!"
+        : "Два важных пункта на 2 минуты, чтобы всё прошло с первого раза. Выключи системный VPN на время перехвата — сразу после настройки его можно вернуть!",
       "warn"
     );
 
     body.innerHTML = `<div class="wiz-inner">
       <div class="wiz-eyebrow">Перед поиском</div>
       <h1 class="wiz-title">Быстрая проверка за 10 секунд</h1>
-      <p class="wiz-lead">Из-за стороннего VPN на компьютере локальная сеть и порт 53 блокируются — поставь его на паузу. Встроенный VPN Жоры продолжит работать тихо внутри приложения.</p>
+      <p class="wiz-lead">${hasAppVpn
+        ? "Из-за стороннего VPN на компьютере локальная сеть и порт 53 блокируются — поставь его на паузу. Встроенный VPN Жоры продолжит работать тихо внутри приложения."
+        : "Из-за стороннего VPN на компьютере локальная сеть и порт 53 блокируются — поставь его на паузу на 2–3 минуты. Файлы установки обычно скачиваются напрямую, а после настройки VPN можно включить обратно."}</p>
 
       <div class="wiz-check-card">
         <span class="wiz-check-num">1</span>
         <div>
           <h3>Выключи сторонние VPN-клиенты на этом компьютере</h3>
-          <p>Happ, Amnezia, Clash, Outline, WireGuard — поставь на паузу или закрой в трее. Встроенный VPN Жоры не мешает прошивке и сам скачает компоненты установки.</p>
+          <p>${hasAppVpn
+            ? "Happ, Amnezia, Clash, Outline, WireGuard — поставь на паузу или закрой в трее. Встроенный VPN Жоры не мешает прошивке и сам скачает компоненты установки."
+            : "Happ, Amnezia, Clash, Outline, WireGuard — поставь на паузу или закрой в трее. После завершения настройки колонки VPN можно сразу включить обратно."}</p>
         </div>
       </div>
 
@@ -3557,6 +3572,9 @@
         return `<i style="left:${left}%;bottom:8px;background:${c};animation-delay:${delay}s"></i>`;
       }).join("");
 
+      const doneCfg = br.getConfig();
+      const doneIsBridgeNoAppVpn = doneCfg?.station?.mode === "pc_bridge" && !(doneCfg?.station?.vpn_enabled && String(doneCfg?.station?.vpn_config || "").trim());
+
       extraHtml = `
         <div class="wiz-celebrate">
           <div class="wiz-confetti" aria-hidden="true">${confetti}</div>
@@ -3565,6 +3583,11 @@
           <div class="wiz-celebrate-phrase">«Жора, привет! Какая погода?»</div>
           <button type="button" class="btn ghost sm wiz-donate-btn" id="wizOpenDonate">Угостить бобрика кофе ☕</button>
         </div>
+        ${doneIsBridgeNoAppVpn ? `
+          <div class="wiz-card">
+            <div class="wiz-card-title">Включи VPN на компьютере обратно</div>
+            <p class="muted small">Настройка колонки завершена — теперь можно снова включить свой VPN на компьютере (Happ, Amnezia и др.). Жора автоматически поделится им с колонкой для нейросети, Telegram и Spotify.</p>
+          </div>` : ""}
         ${br.getConfig()?.spotify?.enabled ? `
           <div class="wiz-card">
             <div class="wiz-card-title">Один шаг для музыки в Spotify</div>
