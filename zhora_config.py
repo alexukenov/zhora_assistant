@@ -140,6 +140,16 @@ DEFAULT_CONFIG: dict = {
         "default_lead_minutes": 30,
         "speak_reminders": True,
     },
+    "alarms": {
+        "engine": "zhora",  # zhora | alice
+        "default_sound_type": "music",
+        "default_music_query": "",
+        "default_music_kind": "mix",
+        "snooze_minutes": 10,
+        "fade_in_seconds": 25,
+        "max_ring_minutes": 15,
+        "notify_telegram": True,
+    },
     "telegram_bot": {
         "enabled": False,
         "bot_token": "",
@@ -1049,27 +1059,48 @@ def generate_quasar_bridge_config(cfg: dict | None = None) -> dict:
                 },
             }
         )
+    alm_engine = str((data.get("alarms") or {}).get("engine") or "zhora").strip().lower()
+    if alm_engine != "alice":
+        alm_engine = "zhora"
+    hw_terms = [
+        "таймер",
+        "засеки",
+        "отсчитай",
+        "блютуз",
+        "bluetooth",
+        "громкость",
+        "громче",
+        "тише",
+        "потише",
+        "погромче",
+        "прибавь звук",
+        "убавь звук",
+        "сделай звук",
+        "звук на",
+        "хватит громкости",
+    ]
+    if alm_engine == "alice":
+        hw_terms.extend(["будильник", "разбуд", "побудк"])
+    else:
+        rules.append(
+            {
+                "name": "zhora_alarms",
+                "route": "llm",
+                "match": {
+                    "contains_any": [
+                        "будильник",
+                        "разбуд",
+                        "побудк",
+                    ]
+                },
+            }
+        )
     rules.extend([
         {
             "name": "speaker_hardware",
             "route": "yandex",
             "match": {
-                "contains_any": [
-                    "таймер",
-                    "будильник",
-                    "блютуз",
-                    "bluetooth",
-                    "громкость",
-                    "громче",
-                    "тише",
-                    "потише",
-                    "погромче",
-                    "прибавь звук",
-                    "убавь звук",
-                    "сделай звук",
-                    "звук на",
-                    "хватит громкости",
-                ]
+                "contains_any": hw_terms
             },
         },
         {
@@ -1201,6 +1232,28 @@ def generate_standalone_config(cfg: dict | None = None) -> dict:
         rem_lead = 30
     if rem_lead < 0:
         rem_lead = 0
+    alm = data.get("alarms") or {}
+    alm_engine = str(alm.get("engine") or "zhora").strip().lower()
+    if alm_engine != "alice":
+        alm_engine = "zhora"
+    alm_sound = str(alm.get("default_sound_type") or "music").strip().lower()
+    if alm_sound not in ("music", "chime"):
+        alm_sound = "music"
+    alm_kind = str(alm.get("default_music_kind") or "mix").strip().lower()
+    if alm_kind not in ("auto", "track", "artist", "playlist", "mix"):
+        alm_kind = "mix"
+    try:
+        alm_snooze = max(1, min(60, int(alm.get("snooze_minutes", 10))))
+    except (TypeError, ValueError):
+        alm_snooze = 10
+    try:
+        alm_fade = max(0, min(120, int(alm.get("fade_in_seconds", 25))))
+    except (TypeError, ValueError):
+        alm_fade = 25
+    try:
+        alm_max_ring = max(1, min(60, int(alm.get("max_ring_minutes", 15))))
+    except (TypeError, ValueError):
+        alm_max_ring = 15
     cal_leads_out = []
     for x in (cal.get("remind_leads") or [10, 2]):
         try:
@@ -1282,6 +1335,16 @@ def generate_standalone_config(cfg: dict | None = None) -> dict:
         "reminders": {
             "default_lead_minutes": rem_lead,
             "speak_reminders": bool(rem.get("speak_reminders", True)),
+        },
+        "alarms": {
+            "engine": alm_engine,
+            "default_sound_type": alm_sound,
+            "default_music_query": str(alm.get("default_music_query") or "").strip(),
+            "default_music_kind": alm_kind,
+            "snooze_minutes": alm_snooze,
+            "fade_in_seconds": alm_fade,
+            "max_ring_minutes": alm_max_ring,
+            "notify_telegram": bool(alm.get("notify_telegram", True)),
         },
         "pc_control": {
             "enabled": bool(pc_enabled and pc_tok and pc_host),
@@ -1528,6 +1591,35 @@ def merge_standalone_config_into_local(
         if "speak_reminders" in sa_rem:
             rem["speak_reminders"] = bool(sa_rem.get("speak_reminders", True))
     _mark_if_changed("reminders")
+
+    # alarms
+    if isinstance(sa.get("alarms"), dict):
+        sa_alm = sa["alarms"]
+        alm = merged.setdefault("alarms", {})
+        if "engine" in sa_alm:
+            ev = str(sa_alm.get("engine") or "zhora").strip().lower()
+            alm["engine"] = "alice" if ev == "alice" else "zhora"
+        if "default_sound_type" in sa_alm:
+            sv = str(sa_alm.get("default_sound_type") or "music").strip().lower()
+            alm["default_sound_type"] = sv if sv in ("music", "chime") else "music"
+        if "default_music_query" in sa_alm:
+            alm["default_music_query"] = str(sa_alm.get("default_music_query") or "").strip()
+        if "default_music_kind" in sa_alm:
+            kv = str(sa_alm.get("default_music_kind") or "mix").strip().lower()
+            alm["default_music_kind"] = kv if kv in ("auto", "track", "artist", "playlist", "mix") else "mix"
+        for k, lo, hi in (
+            ("snooze_minutes", 1, 60),
+            ("fade_in_seconds", 0, 120),
+            ("max_ring_minutes", 1, 60),
+        ):
+            if k in sa_alm:
+                try:
+                    alm[k] = max(lo, min(hi, int(sa_alm.get(k))))
+                except (TypeError, ValueError):
+                    pass
+        if "notify_telegram" in sa_alm:
+            alm["notify_telegram"] = bool(sa_alm.get("notify_telegram", True))
+    _mark_if_changed("alarms")
 
     # station (only mode & vpn fields; preserve local ip/ssh_*/proxy_port)
     st = merged.setdefault("station", {})

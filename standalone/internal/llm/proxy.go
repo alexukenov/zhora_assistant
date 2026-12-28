@@ -104,8 +104,44 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/health/diag", s.handleDiag)
 	mux.HandleFunc("/status", s.handleStatus)
+	mux.HandleFunc("/alarms/status", s.handleAlarmStatus)
+	mux.HandleFunc("/alarms/stop", s.handleAlarmStop)
+	mux.HandleFunc("/alarms/snooze", s.handleAlarmSnooze)
 	mux.HandleFunc("/v1/chat/completions", s.handleChatCompletions)
 	return mux
+}
+
+func (s *Server) handleAlarmStatus(w http.ResponseWriter, _ *http.Request) {
+	st := s.tools.ActiveAlarmStatus()
+	st["ok"] = true
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleAlarmStop(w http.ResponseWriter, r *http.Request) {
+	ok, msg := s.tools.StopRingingAlarm(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{"ok": ok, "summary": msg, "ringing": s.tools.IsAlarmRinging()})
+}
+
+func (s *Server) handleAlarmSnooze(w http.ResponseWriter, r *http.Request) {
+	mins := 0
+	if q := strings.TrimSpace(r.URL.Query().Get("minutes")); q != "" {
+		_, _ = fmt.Sscanf(q, "%d", &mins)
+	}
+	if mins <= 0 && r.Body != nil {
+		var body struct {
+			Minutes int `json:"minutes"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err == nil && body.Minutes > 0 {
+			mins = body.Minutes
+		}
+	}
+	ok, hhmm, msg := s.tools.SnoozeRingingAlarm(r.Context(), mins)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                ok,
+		"snooze_until_time": hhmm,
+		"summary":           msg,
+		"ringing":           s.tools.IsAlarmRinging(),
+	})
 }
 
 func (s *Server) handleDiag(w http.ResponseWriter, r *http.Request) {
@@ -219,6 +255,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		duckGen = s.tools.BeginVoiceDuck(r.Context())
 		replyText = spoken
 		log.Printf("[llm] voice=true fast_path=reminder_tts elapsed=%dms", time.Since(start).Milliseconds())
+	} else if fastReply, ok := s.tools.TryAlarmRingFastPath(r.Context(), lastUser); ok {
+		replyText = fastReply
+		duckShortConfirm = true
+		log.Printf("[llm] voice=true fast_path=alarm elapsed=%dms", time.Since(start).Milliseconds())
 	} else if s.tools.MusicEnabled() {
 		if fastReply, ok := s.tools.TryLocalSpotifyFastPath(r.Context(), lastUser, prevAssistant); ok {
 			replyText = fastReply
@@ -618,6 +658,8 @@ func fallbackReplyForTool(toolName, toolJSON string) string {
 		return "Ищу песню по словам."
 	case "notes_manage":
 		return "Записал заметку."
+	case "alarms_manage":
+		return "Готово."
 	case "reminders_manage":
 		if remAt, _ := parsed["remind_at_local"].(string); strings.TrimSpace(remAt) != "" {
 			return "Сохранил напоминание на " + strings.TrimSpace(remAt) + "."
@@ -1158,7 +1200,7 @@ func (s *Server) buildSystemPromptForTools(forTelegram bool, selectedTools []too
 		prof,
 		fmtRule,
 		"Никогда не пиши в тексте ответа JSON, блоки action/parameters, tool_call или служебный код. Если нужная интеграция не подключена — просто скажи об этом обычными словами.",
-		"Никогда не утверждай, что ты выполнил действие (отправил сообщение или список в Telegram, проверил календарь, трекер или задачи, включил или сменил музыку, открыл сайт), если ты НЕ вызывал соответствующий инструмент в этом ходе и не получил успешный ответ ok=true.",
+		"Никогда не утверждай, что ты выполнил действие (отправил сообщение или список в Telegram, проверил календарь, трекер или задачи, поставил, изменил или отменил будильник или таймер, включил или сменил музыку, открыл сайт), если ты НЕ вызывал соответствующий инструмент в этом ходе и не получил успешный ответ ok=true.",
 		"НИКОГДА не обещай пользователю «сейчас поищу / сейчас включу / сейчас поставлю / подожди секундочку», если ты не вызываешь инструмент прямо в этом ходе!",
 	}
 	if toolSet["web_search"] || toolSet["get_news"] {
@@ -1211,6 +1253,11 @@ func (s *Server) buildSystemPromptForTools(forTelegram bool, selectedTools []too
 			"Для создания, просмотра, переноса или удаления напоминаний ВСЕГДА вызывай reminders_manage. НИКОГДА не говори «я записал / напомню / перенёс / удалил», если ты не вызвал reminders_manage в этом ходе и не получил ok=true. Если пользователь просит сохранить напоминание, но НЕ назвал точное время (например «напомни поехать на каток») — НЕ выдумывай время, коротко уточни день и время. Для событий с началом («завтра в 16:00 ехать на каток») передавай at в формате YYYY-MM-DD HH:MM и is_exact_time=false (сработает отступ по умолчанию — за %d мин, либо передай lead_minutes, если пользователь назвал другой отступ вроде «за час» или «ровно в 16:00»). Для «через N минут» передавай in_minutes. В ответе называй точное время срабатывания из поля remind_at_local ответа инструмента. На вопросы «что у меня завтра / сегодня» обязательно сначала вызови reminders_manage(action=\"list\"), чтобы проверить сохранённые напоминания.",
 			s.cfg.Reminders.EffectiveLeadMinutes(),
 		))
+	}
+	if toolSet["alarms_manage"] {
+		parts = append(parts, "Для создания, просмотра, изменения, включения/выключения, удаления, остановки или откладывания будильников ВСЕГДА вызывай alarms_manage. НИКОГДА не говори «поставил будильник / разбужу / отложил / выключил / удалил», если ты не вызвал alarms_manage в этом ходе и не получил ok=true. Если пользователь попросил разбудить, но НЕ назвал время — НЕ выдумывай время, коротко уточни во сколько. Дни повторения: «по будням» → [1,2,3,4,5], «по выходным» → [6,7], «каждый день» → [1,2,3,4,5,6,7]. Если пользователь просит конкретную песню, артиста, плейлист или настроение («под Ассаи», «под бодрый рок») — передавай sound_type=\"music\", music_query и music_kind (track/artist/playlist/mix/auto). Если просит «без музыки / обычный звонок / мелодия» — sound_type=\"chime\".")
+	} else if s.cfg.Alarms.UseAlice() {
+		parts = append(parts, "Будильники сейчас переданы встроенной Алисе — у тебя нет доступа к их постановке, изменению или отмене. Никогда не говори, что поставил или изменил будильник; если пользователь просит будильник — коротко попроси повторить фразу со словом «будильник».")
 	}
 	if strings.TrimSpace(liveContext) != "" {
 		parts = append(parts, strings.TrimSpace(liveContext))

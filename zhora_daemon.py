@@ -2313,6 +2313,7 @@ def make_handler(manager: ServiceManager, control_token: str):
                                 pass
                         tz_name = str((fresh_cfg.get("assistant") or {}).get("timezone") or "Europe/Moscow").strip()
                         formatted_rem = _format_active_reminders(res.get("reminders") or [], tz_name)
+                        formatted_alarms = _format_alarms(res.get("alarms") or [], tz_name)
                         self._send(200, {
                             "ok": True,
                             "has_standalone_config": True,
@@ -2322,6 +2323,7 @@ def make_handler(manager: ServiceManager, control_token: str):
                             "changed_sections": res.get("changed_sections") or [],
                             "config": fresh_cfg,
                             "reminders": formatted_rem,
+                            "alarms": formatted_alarms,
                             "notes": res.get("notes") or [],
                         })
                         return
@@ -2455,6 +2457,170 @@ def make_handler(manager: ServiceManager, control_token: str):
                             "reminders": _format_active_reminders(items, tz_name),
                         })
                         return
+
+                if path == "/api/alarms":
+                    cfg = ZC.load_config()
+                    tz_name = str((cfg.get("assistant") or {}).get("timezone") or "Europe/Moscow").strip()
+                    st_mode = str((cfg.get("station") or {}).get("mode") or "").strip().lower()
+                    if method == "GET":
+                        loaded = _alarms_load(cfg)
+                        if not loaded.get("ok"):
+                            self._send(200, loaded)
+                            return
+                        ringing = None
+                        if st_mode == "standalone":
+                            st_res = ZPROV.control_station_alarm("status", cfg=cfg)
+                            if st_res.get("ok") and st_res.get("ringing"):
+                                ringing = st_res
+                        self._send(200, {
+                            "ok": True,
+                            "source": loaded.get("source", "local"),
+                            "alarms": _format_alarms(loaded.get("alarms") or [], tz_name),
+                            "ringing": ringing,
+                        })
+                        return
+
+                    if method == "POST":
+                        body = self._read_json()
+                        t_norm = _normalize_alarm_time(str(body.get("time") or ""))
+                        if not t_norm:
+                            self._send(400, {"ok": False, "error": "Укажи время будильника в формате ЧЧ:ММ."})
+                            return
+                        rep = _normalize_alarm_repeat_days(body.get("repeat_days"))
+                        date_str = str(body.get("date") or "").strip()
+                        if not rep:
+                            if not date_str:
+                                date_str = _next_alarm_date(t_norm, tz_name)
+                        else:
+                            date_str = ""
+                        sound_type = str(body.get("sound_type") or "default").strip().lower()
+                        if sound_type not in ("default", "music", "chime"):
+                            sound_type = "default"
+                        music_query = str(body.get("music_query") or "").strip()
+                        music_kind = str(body.get("music_kind") or "auto").strip().lower()
+                        if music_kind not in ("auto", "track", "artist", "playlist", "mix"):
+                            music_kind = "auto"
+                        if music_query and sound_type == "default":
+                            sound_type = "music"
+                        loaded = _alarms_load(cfg)
+                        if not loaded.get("ok"):
+                            self._send(200, loaded)
+                            return
+                        items = list(loaded.get("alarms") or [])
+                        now_utc = datetime.datetime.now(datetime.timezone.utc)
+                        items.append({
+                            "id": str(time.time_ns()),
+                            "time": t_norm,
+                            "date": date_str,
+                            "repeat_days": rep,
+                            "label": str(body.get("label") or "").strip(),
+                            "sound_type": sound_type,
+                            "music_query": music_query,
+                            "music_kind": music_kind,
+                            "enabled": bool(body.get("enabled", True)),
+                            "created_at": now_utc.isoformat().replace("+00:00", "Z"),
+                        })
+                        saved = _alarms_save(cfg, items)
+                        if not saved.get("ok"):
+                            self._send(200, saved)
+                            return
+                        self._send(200, {
+                            "ok": True,
+                            "source": saved.get("source", "local"),
+                            "alarms": _format_alarms(items, tz_name),
+                        })
+                        return
+
+                    if method == "PUT":
+                        body = self._read_json()
+                        aid = str(body.get("id") or "").strip()
+                        if not aid:
+                            self._send(400, {"ok": False, "error": "Не указан ID будильника."})
+                            return
+                        loaded = _alarms_load(cfg)
+                        if not loaded.get("ok"):
+                            self._send(200, loaded)
+                            return
+                        items = list(loaded.get("alarms") or [])
+                        idx = next((i for i, it in enumerate(items) if str(it.get("id") or "") == aid), -1)
+                        if idx < 0:
+                            self._send(404, {"ok": False, "error": "Будильник не найден."})
+                            return
+                        it = dict(items[idx])
+                        if "time" in body:
+                            t_norm = _normalize_alarm_time(str(body.get("time") or ""))
+                            if not t_norm:
+                                self._send(400, {"ok": False, "error": "Укажи время будильника в формате ЧЧ:ММ."})
+                                return
+                            it["time"] = t_norm
+                            it.pop("last_fired_key", None)
+                            it.pop("snooze_until", None)
+                        if "repeat_days" in body:
+                            rep = _normalize_alarm_repeat_days(body.get("repeat_days"))
+                            it["repeat_days"] = rep
+                            if rep:
+                                it["date"] = ""
+                            elif not body.get("date") and not it.get("date"):
+                                it["date"] = _next_alarm_date(str(it.get("time") or "08:00"), tz_name)
+                        if "date" in body and not (it.get("repeat_days") or []):
+                            d = str(body.get("date") or "").strip()
+                            it["date"] = d or _next_alarm_date(str(it.get("time") or "08:00"), tz_name)
+                            it.pop("last_fired_key", None)
+                        if "label" in body:
+                            it["label"] = str(body.get("label") or "").strip()
+                        if "sound_type" in body:
+                            sv = str(body.get("sound_type") or "default").strip().lower()
+                            it["sound_type"] = sv if sv in ("default", "music", "chime") else "default"
+                        if "music_query" in body:
+                            it["music_query"] = str(body.get("music_query") or "").strip()
+                        if "music_kind" in body:
+                            kv = str(body.get("music_kind") or "auto").strip().lower()
+                            it["music_kind"] = kv if kv in ("auto", "track", "artist", "playlist", "mix") else "auto"
+                        if "enabled" in body:
+                            it["enabled"] = bool(body.get("enabled"))
+                            it.pop("snooze_until", None)
+                        items[idx] = it
+                        saved = _alarms_save(cfg, items)
+                        if not saved.get("ok"):
+                            self._send(200, saved)
+                            return
+                        self._send(200, {
+                            "ok": True,
+                            "source": saved.get("source", "local"),
+                            "alarms": _format_alarms(items, tz_name),
+                        })
+                        return
+
+                    if method == "DELETE":
+                        body = self._read_json()
+                        aid = str(body.get("id") or "").strip()
+                        if not aid:
+                            self._send(400, {"ok": False, "error": "Не указан ID будильника."})
+                            return
+                        loaded = _alarms_load(cfg)
+                        if not loaded.get("ok"):
+                            self._send(200, loaded)
+                            return
+                        items = [it for it in (loaded.get("alarms") or []) if str(it.get("id") or "") != aid]
+                        saved = _alarms_save(cfg, items)
+                        if not saved.get("ok"):
+                            self._send(200, saved)
+                            return
+                        self._send(200, {
+                            "ok": True,
+                            "source": saved.get("source", "local"),
+                            "alarms": _format_alarms(items, tz_name),
+                        })
+                        return
+
+                if path == "/api/alarms/control" and method == "POST":
+                    cfg = ZC.load_config()
+                    body = self._read_json()
+                    action = str(body.get("action") or "status").strip().lower()
+                    minutes = int(body.get("minutes") or 0)
+                    res = ZPROV.control_station_alarm(action, minutes=minutes, cfg=cfg)
+                    self._send(200, res)
+                    return
 
                 if path == "/api/spotify/check-station" and method == "POST":
                     res = JT.check_station_spotify_auth(timeout=5.0, auto_repair_proxy=True)
@@ -2934,6 +3100,90 @@ def _reminders_save(cfg: dict[str, Any], items: list[dict[str, Any]]) -> dict[st
     if str(st.get("mode") or "").strip().lower() == "standalone":
         return ZPROV.write_station_reminders(items, ip=str(st.get("ip") or ""), cfg=cfg)
     path = _local_reminders_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    return {"ok": True, "source": "local"}
+
+
+def _normalize_alarm_time(raw: str) -> str:
+    s = str(raw or "").strip().replace(".", ":")
+    parts = s.split(":")
+    if len(parts) != 2:
+        return ""
+    try:
+        h, m = int(parts[0]), int(parts[1])
+    except ValueError:
+        return ""
+    if 0 <= h <= 23 and 0 <= m <= 59:
+        return f"{h:02d}:{m:02d}"
+    return ""
+
+
+def _normalize_alarm_repeat_days(raw: Any) -> list[int]:
+    if not isinstance(raw, list):
+        return []
+    out = sorted({int(x) for x in raw if str(x).isdigit() and 1 <= int(x) <= 7})
+    return out
+
+
+def _next_alarm_date(hhmm: str, tz_name: str) -> str:
+    tz = _reminder_tz(tz_name)
+    now = datetime.datetime.now(tz)
+    h, m = (int(x) for x in hhmm.split(":"))
+    cand = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    if cand <= now + datetime.timedelta(seconds=10):
+        cand += datetime.timedelta(days=1)
+    return cand.strftime("%Y-%m-%d")
+
+
+def _format_alarms(items: list[dict[str, Any]], tz_name: str) -> list[dict[str, Any]]:
+    tz = _reminder_tz(tz_name)
+    now = datetime.datetime.now(tz)
+    out = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        row = dict(it)
+        rep = _normalize_alarm_repeat_days(it.get("repeat_days"))
+        row["repeat_days"] = rep
+        row["enabled"] = bool(it.get("enabled", True))
+        su = str(it.get("snooze_until") or "").strip()
+        if su:
+            dt = _parse_reminder_dt(su, tz)
+            if dt is not None and dt > now:
+                row["snooze_until_local"] = dt.strftime("%H:%M")
+            else:
+                row.pop("snooze_until", None)
+        out.append(row)
+    out.sort(key=lambda r: (0 if r.get("enabled") else 1, str(r.get("time") or ""), str(r.get("created_at") or "")))
+    return out
+
+
+def _local_alarms_path() -> Path:
+    return ZC.get_data_dir() / "alarms.json"
+
+
+def _alarms_load(cfg: dict[str, Any]) -> dict[str, Any]:
+    st = cfg.get("station") or {}
+    if str(st.get("mode") or "").strip().lower() == "standalone":
+        return ZPROV.read_station_alarms(ip=str(st.get("ip") or ""), cfg=cfg)
+    path = _local_alarms_path()
+    if not path.exists():
+        return {"ok": True, "source": "local", "alarms": []}
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return {"ok": True, "source": "local", "alarms": parsed if isinstance(parsed, list) else []}
+    except Exception:
+        return {"ok": True, "source": "local", "alarms": []}
+
+
+def _alarms_save(cfg: dict[str, Any], items: list[dict[str, Any]]) -> dict[str, Any]:
+    st = cfg.get("station") or {}
+    if str(st.get("mode") or "").strip().lower() == "standalone":
+        return ZPROV.write_station_alarms(items, ip=str(st.get("ip") or ""), cfg=cfg)
+    path = _local_alarms_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")

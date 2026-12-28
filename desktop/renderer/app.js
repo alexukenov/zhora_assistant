@@ -96,6 +96,7 @@
     brain: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5a2.5 2.5 0 0 0-4.96-.46 2.5 2.5 0 0 0-1.98 3 2.5 2.5 0 0 0 1.32 4.24 3 3 0 0 0 .34 5.58 2.5 2.5 0 0 0 2.96 3.08A2.5 2.5 0 0 0 12 19.5"/><path d="M12 4.5a2.5 2.5 0 0 1 4.96-.46 2.5 2.5 0 0 1 1.98 3 2.5 2.5 0 0 1-1.32 4.24 3 3 0 0 1-.34 5.58 2.5 2.5 0 0 1-2.96 3.08A2.5 2.5 0 0 1 12 19.5"/><path d="M12 4.5v15"/></svg>`,
     shield: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>`,
     music: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`,
+    alarm: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2 2"/><path d="M5 3 2 6"/><path d="m22 6-3-3"/><path d="M6.38 18.7 4 21"/><path d="M17.64 18.67 20 21"/></svg>`,
     bell: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>`,
     send: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>`,
     calendar: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="3"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>`,
@@ -112,7 +113,7 @@
   const POSE_BASE = "../assets/mascot";
   const POSES = ["welcome", "map", "brain", "shield", "music", "telegram", "engineer", "party", "troubleshoot"];
 
-  const CORE_CARDS = ["assistant", "llm", "vpn", "music", "reminders"];
+  const CORE_CARDS = ["assistant", "llm", "vpn", "music", "alarms", "reminders"];
   const INT_CARDS = ["telegram", "calendar", "tracker", "gitlab", "pc"];
   const ALL_CARDS = [...CORE_CARDS, ...INT_CARDS];
 
@@ -163,6 +164,14 @@
   let remindersLoading = false;
   let remAddOpen = false;
   let remEditingId = null;
+  let alarmsCache = null;
+  let alarmsOffline = false;
+  let alarmsError = "";
+  let alarmsLoading = false;
+  let alarmAddOpen = false;
+  let alarmEditingId = null;
+  let alarmFormDraft = null;
+  let alarmRinging = null;
   let calAddOpen = false;
   let calProvider = "google";
   let trkEditing = false;
@@ -673,6 +682,10 @@
       setCpMascot("music", "Выбирай Яндекс Музыку из коробки или Spotify. Умная волна и поиск по словам работают с обоими!", "cyan");
       return;
     }
+    if (activeCardId === "alarms") {
+      setCpMascot("music", "Могу разбудить тебя любимой песней из Spotify или Яндекс Музыки — с плавным подъёмом и кнопками в Telegram!", "warm");
+      return;
+    }
     if (activeCardId === "reminders") {
       setCpMascot("welcome", "Все твои напоминания живут прямо на колонке 24/7 — присылаю в Telegram и озвучиваю голосом.", "warm");
       return;
@@ -918,6 +931,11 @@
         remindersCache = Array.isArray(res.reminders) ? res.reminders : [];
         remindersOffline = false;
         remindersError = "";
+        if (Array.isArray(res.alarms)) {
+          alarmsCache = res.alarms;
+          alarmsOffline = false;
+          alarmsError = "";
+        }
         if (force) standaloneNeedsSync = false;
         lastStationPullAt = Date.now();
         initialStationPulled = true;
@@ -929,7 +947,7 @@
         updateSyncUI();
         updateContextualBanners();
         updateMascotForContext();
-        if (activeCardId && activeCardId !== "speaker" && (res.changed || force || activeCardId === "reminders")) {
+        if (activeCardId && activeCardId !== "speaker" && (res.changed || force || activeCardId === "reminders" || activeCardId === "alarms")) {
           renderCardBody(activeCardId, { skipAutoFetch: true });
         }
         if (!silent) {
@@ -1161,6 +1179,32 @@
           badgeCls: (ymOn || spOn) ? "ok" : "warn",
           isOn: ymOn || spOn,
         };
+      case "alarms": {
+        const almEngine = (config?.alarms?.engine || "zhora") === "alice" ? "alice" : "zhora";
+        if (almEngine === "alice") {
+          return {
+            title: "Будильники",
+            sub: "Встроенный будильник Алисы (выключается кнопкой на корпусе колонки).",
+            icon: ICONS.alarm,
+            badge: alarmRinging ? "Звонит!" : "Алиса",
+            badgeCls: alarmRinging ? "warn" : "",
+            isOn: true,
+          };
+        }
+        const list = Array.isArray(alarmsCache) ? alarmsCache : null;
+        const activeList = list ? list.filter((x) => x.enabled !== false) : null;
+        const earliest = activeList && activeList.length
+          ? activeList.slice().sort((a, b) => String(a.time || "").localeCompare(String(b.time || "")))[0].time
+          : "";
+        return {
+          title: "Будильники",
+          sub: "Под песню из Spotify / Яндекс Музыки, повторы по дням и кнопки в Telegram.",
+          icon: ICONS.alarm,
+          badge: alarmRinging ? "Звонит!" : activeList !== null ? (activeList.length > 0 ? `${activeList.length} активн.${earliest ? ` · ${earliest}` : ""}` : "Пусто") : "24/7",
+          badgeCls: alarmRinging ? "warn" : (activeList && activeList.length > 0) ? "ok" : "",
+          isOn: true,
+        };
+      }
       case "reminders": {
         const remLead = Number.isFinite(Number(config?.reminders?.default_lead_minutes)) ? Number(config.reminders.default_lead_minutes) : 30;
         const remCount = Array.isArray(remindersCache) ? remindersCache.length : null;
@@ -1349,6 +1393,7 @@
       case "llm": renderLlmBody(body); break;
       case "vpn": renderVpnBody(body); break;
       case "music": renderMusicBody(body); break;
+      case "alarms": renderAlarmsBody(body, Boolean(opts.skipAutoFetch)); break;
       case "reminders": renderRemindersBody(body, Boolean(opts.skipAutoFetch)); break;
       case "telegram": renderTelegramBody(body); break;
       case "calendar": renderCalendarBody(body); break;
@@ -2319,6 +2364,475 @@
       return `${get("year")}-${get("month")}-${get("day")}T${hh}:${get("minute")}`;
     } catch {
       return "";
+    }
+  }
+
+  function formatAlarmRepeatRu(days) {
+    const arr = Array.isArray(days) ? days.map(Number).filter((d) => d >= 1 && d <= 7).sort((a, b) => a - b) : [];
+    if (!arr.length) return "один раз";
+    if (arr.length === 7) return "каждый день";
+    if (arr.length === 5 && arr.join(",") === "1,2,3,4,5") return "по будням";
+    if (arr.length === 2 && arr.join(",") === "6,7") return "по выходным";
+    const names = ["", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+    return arr.map((d) => names[d]).join(", ");
+  }
+
+  function newAlarmDraft(it = null) {
+    if (it) {
+      return {
+        id: it.id,
+        time: it.time || "08:00",
+        date: it.date || "",
+        repeat_days: Array.isArray(it.repeat_days) ? it.repeat_days.map(Number).filter((d) => d >= 1 && d <= 7) : [],
+        label: it.label || "",
+        sound_type: it.sound_type || "default",
+        music_query: it.music_query || "",
+        music_kind: it.music_kind || "auto",
+        enabled: it.enabled !== false,
+      };
+    }
+    return {
+      id: null,
+      time: "08:00",
+      date: "",
+      repeat_days: [1, 2, 3, 4, 5],
+      label: "",
+      sound_type: "default",
+      music_query: "",
+      music_kind: "auto",
+      enabled: true,
+    };
+  }
+
+  function formatAlarmSoundTag(it, almCfg) {
+    const st = it.sound_type || "default";
+    const effType = st === "chime" ? "chime" : (st === "default" && (almCfg.default_sound_type || "music") === "chime") ? "chime" : "music";
+    if (effType === "chime") return "🔔 Мелодия колонки";
+    const q = (it.music_query || almCfg.default_music_query || "").trim();
+    return q ? `🎵 ${q}` : "🎵 Бодрый микс";
+  }
+
+  async function loadAlarmsFromApi(body) {
+    alarmsLoading = true;
+    renderAlarmsBody(body, true);
+    try {
+      const res = await api("GET", "/api/alarms");
+      if (res?.ok) {
+        alarmsCache = Array.isArray(res.alarms) ? res.alarms : [];
+        alarmRinging = res.ringing && res.ringing.ringing ? res.ringing : null;
+        alarmsOffline = false;
+        alarmsError = "";
+      } else {
+        alarmsOffline = Boolean(res?.offline);
+        alarmsError = res?.error || "Не удалось загрузить будильники.";
+        if (!Array.isArray(alarmsCache)) alarmsCache = null;
+      }
+    } catch {
+      alarmsOffline = true;
+      alarmsError = "Не удалось связаться с приложением.";
+    } finally {
+      alarmsLoading = false;
+      updateAllCardHeaders();
+      if (activeCardId === "alarms") {
+        const curBody = $("#cpBody-alarms");
+        if (curBody) renderAlarmsBody(curBody, true);
+      }
+    }
+  }
+
+  function renderAlarmFormHtml(draft) {
+    const dayLabels = [[1, "Пн"], [2, "Вт"], [3, "Ср"], [4, "Чт"], [5, "Пт"], [6, "Сб"], [7, "Вс"]];
+    const days = Array.isArray(draft.repeat_days) ? draft.repeat_days : [];
+    const sortedKey = days.slice().sort((a, b) => a - b).join(",");
+    const isOneShot = days.length === 0;
+    const isWeekdays = sortedKey === "1,2,3,4,5";
+    const isWeekends = sortedKey === "6,7";
+    const isDaily = sortedKey === "1,2,3,4,5,6,7";
+    const showMusic = draft.sound_type === "music";
+
+    return `
+      <div class="rem-form alarm-form" style="margin-bottom:12px">
+        <div class="alarm-form-top">
+          <input type="time" id="cpAlarmTime" class="alarm-time-input" value="${esc(draft.time || "08:00")}" />
+          <input type="text" id="cpAlarmLabel" value="${esc(draft.label || "")}" placeholder="Название (например: На работу)" autocomplete="off" />
+        </div>
+        <div class="alarm-presets">
+          <button type="button" class="wiz-chip ${isOneShot ? "active" : ""}" data-alm-preset="once">Один раз</button>
+          <button type="button" class="wiz-chip ${isWeekdays ? "active" : ""}" data-alm-preset="weekdays">Будни</button>
+          <button type="button" class="wiz-chip ${isWeekends ? "active" : ""}" data-alm-preset="weekends">Выходные</button>
+          <button type="button" class="wiz-chip ${isDaily ? "active" : ""}" data-alm-preset="daily">Каждый день</button>
+        </div>
+        <div class="alarm-days">
+          ${dayLabels.map(([d, lbl]) => `<button type="button" class="alarm-day-chip ${days.includes(d) ? "active" : ""}" data-alm-day="${d}">${esc(lbl)}</button>`).join("")}
+        </div>
+        ${isOneShot ? `
+          <div class="field" style="margin:2px 0">
+            <label>Дата (оставь пустым — ближайшее срабатывание)</label>
+            <input type="date" id="cpAlarmDate" value="${esc(draft.date || "")}" />
+          </div>
+        ` : ""}
+        <div class="rem-form-row">
+          <select id="cpAlarmSoundType">
+            <option value="default" ${draft.sound_type === "default" ? "selected" : ""}>Звук: по умолчанию</option>
+            <option value="music" ${draft.sound_type === "music" ? "selected" : ""}>Звук: своя музыка</option>
+            <option value="chime" ${draft.sound_type === "chime" ? "selected" : ""}>Звук: мелодия колонки</option>
+          </select>
+          ${showMusic ? `
+            <select id="cpAlarmMusicKind">
+              <option value="auto" ${draft.music_kind === "auto" ? "selected" : ""}>Авто</option>
+              <option value="track" ${draft.music_kind === "track" ? "selected" : ""}>Трек</option>
+              <option value="artist" ${draft.music_kind === "artist" ? "selected" : ""}>Исполнитель</option>
+              <option value="playlist" ${draft.music_kind === "playlist" ? "selected" : ""}>Плейлист</option>
+              <option value="mix" ${draft.music_kind === "mix" ? "selected" : ""}>Умный микс</option>
+            </select>
+          ` : `<div></div>`}
+        </div>
+        ${showMusic ? `
+          <input type="text" id="cpAlarmMusicQuery" value="${esc(draft.music_query || "")}" placeholder="Песня, артист или настроение (например: Ассаи или бодрый инди)" autocomplete="off" />
+        ` : ""}
+        <div class="action-row compact">
+          <button type="button" class="btn primary sm" id="cpAlarmSave">${draft.id ? "Сохранить" : "Добавить"}</button>
+          <button type="button" class="btn secondary sm" id="cpAlarmCancel">Отмена</button>
+        </div>
+      </div>`;
+  }
+
+  function renderAlarmsBody(body, skipAutoFetch = false) {
+    const almCfg = config.alarms || {};
+    const almEngine = almCfg.engine === "alice" ? "alice" : "zhora";
+    const defSound = almCfg.default_sound_type === "chime" ? "chime" : "music";
+    const defFade = Number.isFinite(Number(almCfg.fade_in_seconds)) ? Number(almCfg.fade_in_seconds) : 25;
+    const defSnooze = Number.isFinite(Number(almCfg.snooze_minutes)) ? Number(almCfg.snooze_minutes) : 10;
+    const tgNotify = almCfg.notify_telegram !== false;
+    const spActive = Boolean(config?.spotify?.enabled);
+    const ymActive = Boolean(config?.yandex_music?.enabled && (config?.yandex_music?.oauth_token || "").trim());
+    const musicSoundLabel = ymActive ? "Яндекс Музыка" : spActive ? "Музыка из Spotify" : "Музыка";
+
+    const engineSegHtml = `
+      <div class="cp-seg" role="tablist" aria-label="Кто будит">
+        <button type="button" role="tab" aria-selected="${almEngine === "zhora"}" data-alm-engine="zhora">Будильник Жоры</button>
+        <button type="button" role="tab" aria-selected="${almEngine === "alice"}" data-alm-engine="alice">Встроенный Алисы</button>
+      </div>`;
+
+    const ringingBanner = alarmRinging ? `
+      <div class="alarm-ringing-banner">
+        <div>
+          <div class="alarm-ringing-title">🔔 Сейчас звонит будильник${alarmRinging.alarm?.time ? ` — ${esc(alarmRinging.alarm.time)}` : ""}</div>
+          <div class="muted small">${esc(alarmRinging.track_title || alarmRinging.alarm?.label || "Нажми «Выключить» или «Отложить»")}</div>
+        </div>
+        <div class="action-row compact">
+          <button type="button" class="btn primary sm" id="cpAlarmStopNow">Выключить</button>
+          <button type="button" class="btn secondary sm" id="cpAlarmSnoozeNow">Отложить (${esc(String(defSnooze))} мин)</button>
+        </div>
+      </div>` : "";
+
+    const bindEngineHandlers = () => {
+      $$("[data-alm-engine]", body).forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const next = btn.dataset.almEngine === "alice" ? "alice" : "zhora";
+          if (next === almEngine) return;
+          setPath(config, "alarms.engine", next);
+          await saveConfig(true, true, true);
+          updateAllCardHeaders();
+          if (next === "zhora" && !Array.isArray(alarmsCache)) {
+            loadAlarmsFromApi(body);
+          } else {
+            renderAlarmsBody(body, true);
+          }
+          toast(
+            next === "alice"
+              ? "Переключил на Алису — нажми «Загрузить в колонку»"
+              : "Переключил на Жору — нажми «Загрузить в колонку»",
+            "ok"
+          );
+        });
+      });
+    };
+
+    const bindRingingHandlers = () => {
+      $("#cpAlarmStopNow", body)?.addEventListener("click", async () => {
+        const res = await api("POST", "/api/alarms/control", { action: "stop" });
+        if (res?.ok) {
+          alarmRinging = null;
+          toast("Будильник выключен", "ok");
+          updateAllCardHeaders();
+          renderAlarmsBody(body, true);
+        } else {
+          toast(res?.summary || res?.error || "Не удалось выключить", "warn");
+        }
+      });
+      $("#cpAlarmSnoozeNow", body)?.addEventListener("click", async () => {
+        const res = await api("POST", "/api/alarms/control", { action: "snooze", minutes: defSnooze });
+        if (res?.ok) {
+          alarmRinging = null;
+          toast(res.summary || `Отложил на ${defSnooze} мин`, "ok");
+          loadAlarmsFromApi(body);
+        } else {
+          toast(res?.summary || res?.error || "Не удалось отложить", "warn");
+        }
+      });
+    };
+
+    if (almEngine === "alice") {
+      body.innerHTML = `
+        ${ringingBanner}
+        <div class="alarm-top-bar">
+          ${engineSegHtml}
+        </div>
+        <div class="notice info">
+          Фразы со словами <em>«будильник»</em>, <em>«разбуди»</em> и <em>«побудка»</em> уходят напрямую во встроенный будильник Алисы. Он выключается тапом по кнопке на корпусе колонки, но музыка в нём работает только с подпиской Яндекс Плюс. Твои сохранённые будильники Жоры не удаляются — при возврате они снова включатся. После переключения нажми <strong>«Загрузить в колонку»</strong>.
+        </div>
+      `;
+      bindEngineHandlers();
+      bindRingingHandlers();
+      return;
+    }
+
+    const listHtml = (() => {
+      if (alarmsLoading && !Array.isArray(alarmsCache)) {
+        return `<div class="alarm-empty"><p class="muted small" style="margin:0">Загружаю будильники с колонки…</p></div>`;
+      }
+      if (alarmsOffline && !Array.isArray(alarmsCache)) {
+        return `<div class="notice warn">${esc(alarmsError || "Колонка сейчас не в сети.")}</div>`;
+      }
+      if (!Array.isArray(alarmsCache) || alarmsCache.length === 0) {
+        return `<div class="alarm-empty"><p class="muted small" style="margin:0">Будильников пока нет. Скажи <em>«Жора, разбуди завтра в 8:00 под Ассаи»</em> или нажми <strong>«+ Новый будильник»</strong> выше. Список также доступен в Telegram: <code>/alarms</code>.</p></div>`;
+      }
+      return `
+        <div class="rem-list">
+          ${alarmsCache.map((it) => {
+            if (alarmEditingId === it.id && alarmFormDraft) {
+              return renderAlarmFormHtml(alarmFormDraft);
+            }
+            const repTxt = formatAlarmRepeatRu(it.repeat_days);
+            const metaParts = [repTxt];
+            if (!it.repeat_days?.length && it.date) metaParts.push(it.date);
+            if (it.label) metaParts.push(it.label);
+            if (it.snooze_until_local) metaParts.push(`отложен до ${it.snooze_until_local}`);
+            const soundTag = formatAlarmSoundTag(it, almCfg);
+            return `
+              <div class="rem-row alarm-row ${it.enabled === false ? "is-off" : ""}">
+                <div class="alarm-time">${esc(it.time || "00:00")}</div>
+                <div class="rem-copy">
+                  <div class="rem-meta">${esc(metaParts.join(" · "))}</div>
+                  <div class="alarm-sound-tag">${esc(soundTag)}</div>
+                </div>
+                <div class="rem-actions">
+                  <input type="checkbox" class="toggle" data-alm-toggle="${esc(it.id)}" ${it.enabled !== false ? "checked" : ""} aria-label="Включить будильник" />
+                  <button type="button" class="btn secondary sm" data-alm-edit="${esc(it.id)}">Изменить</button>
+                  <button type="button" class="btn-link" data-alm-del="${esc(it.id)}" aria-label="Удалить">×</button>
+                </div>
+              </div>`;
+          }).join("")}
+        </div>`;
+    })();
+
+    body.innerHTML = `
+      ${ringingBanner}
+      <div class="alarm-top-bar">
+        ${engineSegHtml}
+        <div class="action-row compact">
+          <button type="button" class="btn primary sm" id="cpAlarmToggleAdd">${alarmAddOpen ? "Скрыть форму" : "+ Новый будильник"}</button>
+          <button type="button" class="btn secondary sm" id="cpAlarmRefresh" ${alarmsLoading ? "disabled" : ""}>${ICONS.refresh} Обновить</button>
+        </div>
+      </div>
+
+      ${alarmsOffline && Array.isArray(alarmsCache) ? `<div class="notice warn" style="margin-bottom:10px">${esc(alarmsError || "Колонка сейчас не в сети.")}</div>` : ""}
+
+      ${alarmAddOpen && !alarmEditingId && alarmFormDraft ? renderAlarmFormHtml(alarmFormDraft) : ""}
+
+      ${listHtml}
+
+      <div class="alarm-prefs-card">
+        <div class="alarm-prefs-title">Настройки по умолчанию</div>
+
+        <div class="field" style="margin:0">
+          <label>Звук пробуждения</label>
+          <div class="cp-seg" role="tablist" aria-label="Звук пробуждения">
+            <button type="button" role="tab" aria-selected="${defSound === "music"}" data-alm-def-sound="music">${esc(musicSoundLabel)}</button>
+            <button type="button" role="tab" aria-selected="${defSound === "chime"}" data-alm-def-sound="chime">Мелодия колонки</button>
+          </div>
+          ${defSound === "music" ? `
+            <input type="text" data-cfg="alarms.default_music_query" value="${esc(almCfg.default_music_query || "")}" placeholder="По умолчанию: бодрый микс (или укажи трек / артиста)" style="margin-top:8px" />
+            <p class="muted small" style="margin-top:4px;margin-bottom:0">Без Wi-Fi или VPN автоматически включится встроенная мелодия.</p>
+          ` : ""}
+        </div>
+
+        <div class="alarm-prefs-grid">
+          <div class="field" style="margin:0">
+            <label>Плавное нарастание</label>
+            <div class="cal-leads-wrap">
+              ${[[0, "Выкл"], [15, "15 с"], [25, "25 с"], [45, "45 с"]].map(([s, lbl]) => `<button type="button" class="wiz-chip ${defFade === s ? "active" : ""}" data-alm-def-fade="${s}">${esc(lbl)}</button>`).join("")}
+            </div>
+          </div>
+          <div class="field" style="margin:0">
+            <label>Отложить на</label>
+            <div class="cal-leads-wrap">
+              ${[[5, "5 мин"], [10, "10 мин"], [15, "15 мин"]].map(([m, lbl]) => `<button type="button" class="wiz-chip ${defSnooze === m ? "active" : ""}" data-alm-def-snooze="${m}">${esc(lbl)}</button>`).join("")}
+            </div>
+          </div>
+        </div>
+
+        <div class="alarm-prefs-divider"></div>
+
+        <label class="switch-row" style="padding:0;border:none;background:none">
+          <div>
+            <div class="switch-title">Уведомлять в Telegram с кнопками</div>
+            <div class="switch-desc">При срабатывании пришлю сообщение с кнопками «Выключить» и «Отложить».</div>
+          </div>
+          <input type="checkbox" class="toggle" data-cfg="alarms.notify_telegram" ${tgNotify ? "checked" : ""} />
+        </label>
+      </div>
+    `;
+
+    bindAutoInputs(body);
+    bindEngineHandlers();
+    bindRingingHandlers();
+
+    const syncDraftInputs = () => {
+      if (!alarmFormDraft) return;
+      const tEl = $("#cpAlarmTime", body);
+      const lEl = $("#cpAlarmLabel", body);
+      const dEl = $("#cpAlarmDate", body);
+      const stEl = $("#cpAlarmSoundType", body);
+      const mkEl = $("#cpAlarmMusicKind", body);
+      const mqEl = $("#cpAlarmMusicQuery", body);
+      if (tEl) alarmFormDraft.time = tEl.value || alarmFormDraft.time;
+      if (lEl) alarmFormDraft.label = lEl.value;
+      if (dEl) alarmFormDraft.date = dEl.value;
+      if (stEl) alarmFormDraft.sound_type = stEl.value;
+      if (mkEl) alarmFormDraft.music_kind = mkEl.value;
+      if (mqEl) alarmFormDraft.music_query = mqEl.value;
+    };
+
+    $$("[data-alm-def-sound]", body).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        setPath(config, "alarms.default_sound_type", btn.dataset.almDefSound);
+        await saveConfig(true, true, true);
+        renderAlarmsBody(body, true);
+        toast("Настройка звука сохранена", "ok");
+      });
+    });
+    $$("[data-alm-def-fade]", body).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        setPath(config, "alarms.fade_in_seconds", Number(btn.dataset.almDefFade));
+        await saveConfig(true, true, true);
+        renderAlarmsBody(body, true);
+      });
+    });
+    $$("[data-alm-def-snooze]", body).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        setPath(config, "alarms.snooze_minutes", Number(btn.dataset.almDefSnooze));
+        await saveConfig(true, true, true);
+        renderAlarmsBody(body, true);
+      });
+    });
+
+    $("#cpAlarmRefresh", body)?.addEventListener("click", () => loadAlarmsFromApi(body));
+    $("#cpAlarmToggleAdd", body)?.addEventListener("click", () => {
+      alarmAddOpen = !alarmAddOpen;
+      alarmEditingId = null;
+      alarmFormDraft = alarmAddOpen ? newAlarmDraft() : null;
+      renderAlarmsBody(body, true);
+    });
+    $("#cpAlarmCancel", body)?.addEventListener("click", () => {
+      alarmAddOpen = false;
+      alarmEditingId = null;
+      alarmFormDraft = null;
+      renderAlarmsBody(body, true);
+    });
+
+    $$("[data-alm-preset]", body).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        syncDraftInputs();
+        const p = btn.dataset.almPreset;
+        if (p === "once") alarmFormDraft.repeat_days = [];
+        else if (p === "weekdays") alarmFormDraft.repeat_days = [1, 2, 3, 4, 5];
+        else if (p === "weekends") alarmFormDraft.repeat_days = [6, 7];
+        else if (p === "daily") alarmFormDraft.repeat_days = [1, 2, 3, 4, 5, 6, 7];
+        renderAlarmsBody(body, true);
+      });
+    });
+    $$("[data-alm-day]", body).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        syncDraftInputs();
+        const d = Number(btn.dataset.almDay);
+        const cur = new Set(alarmFormDraft.repeat_days || []);
+        if (cur.has(d)) cur.delete(d);
+        else cur.add(d);
+        alarmFormDraft.repeat_days = Array.from(cur).sort((a, b) => a - b);
+        renderAlarmsBody(body, true);
+      });
+    });
+    $("#cpAlarmSoundType", body)?.addEventListener("change", () => {
+      syncDraftInputs();
+      renderAlarmsBody(body, true);
+    });
+
+    $("#cpAlarmSave", body)?.addEventListener("click", async () => {
+      syncDraftInputs();
+      if (!alarmFormDraft?.time) {
+        toast("Укажи время будильника", "warn");
+        return;
+      }
+      const payload = { ...alarmFormDraft };
+      const isEdit = Boolean(payload.id);
+      const res = await api(isEdit ? "PUT" : "POST", "/api/alarms", payload);
+      if (!res?.ok) {
+        toast(res?.error || "Не удалось сохранить будильник", "warn");
+        return;
+      }
+      alarmsCache = Array.isArray(res.alarms) ? res.alarms : [];
+      alarmsOffline = false;
+      alarmAddOpen = false;
+      alarmEditingId = null;
+      alarmFormDraft = null;
+      updateAllCardHeaders();
+      renderAlarmsBody(body, true);
+      toast(isEdit ? "Будильник обновлён" : "Будильник добавлен", "ok");
+    });
+
+    $$("[data-alm-toggle]", body).forEach((chk) => {
+      chk.addEventListener("change", async () => {
+        const id = chk.dataset.almToggle;
+        const res = await api("PUT", "/api/alarms", { id, enabled: chk.checked });
+        if (!res?.ok) {
+          chk.checked = !chk.checked;
+          toast(res?.error || "Не удалось переключить будильник", "warn");
+          return;
+        }
+        alarmsCache = Array.isArray(res.alarms) ? res.alarms : [];
+        updateAllCardHeaders();
+        renderAlarmsBody(body, true);
+      });
+    });
+    $$("[data-alm-edit]", body).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const it = (alarmsCache || []).find((x) => x.id === btn.dataset.almEdit);
+        if (!it) return;
+        alarmEditingId = it.id;
+        alarmAddOpen = false;
+        alarmFormDraft = newAlarmDraft(it);
+        renderAlarmsBody(body, true);
+      });
+    });
+    $$("[data-alm-del]", body).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.almDel;
+        const res = await api("DELETE", "/api/alarms", { id });
+        if (!res?.ok) {
+          toast(res?.error || "Не удалось удалить будильник", "warn");
+          return;
+        }
+        alarmsCache = Array.isArray(res.alarms) ? res.alarms : [];
+        updateAllCardHeaders();
+        renderAlarmsBody(body, true);
+        toast("Будильник удалён", "info");
+      });
+    });
+
+    if (!skipAutoFetch && !alarmsLoading) {
+      loadAlarmsFromApi(body);
     }
   }
 

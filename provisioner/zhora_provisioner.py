@@ -4912,7 +4912,14 @@ def sync_standalone_config_to_station(
 
         qb_cfg = ZC.generate_quasar_bridge_config({**data, "station": {**st, "mode": "standalone"}})
         qb_bytes = (json.dumps(qb_cfg, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        local_qb_sha = _sha256_bytes(qb_bytes).lower()
         t.run("mkdir -p /data/opt/quasar-bridge && chmod 0700 /data/opt/quasar-bridge", timeout=10.0)
+        _rc_qb_h, rem_qb_sha_out = t.run(
+            "[ -f /data/opt/quasar-bridge/config.json ] && sha256sum /data/opt/quasar-bridge/config.json 2>/dev/null | awk '{print $1}' || true",
+            timeout=10.0,
+        )
+        rem_qb_sha = (rem_qb_sha_out or "").strip().lower().splitlines()[-1] if (rem_qb_sha_out or "").strip() else ""
+        qb_config_changed = not rem_qb_sha or rem_qb_sha != local_qb_sha
         t.push_bytes(qb_bytes, "/data/opt/quasar-bridge/config.json", mode=0o600)
 
         if sa_bin_path is not None and sa_dir:
@@ -5147,6 +5154,14 @@ def sync_standalone_config_to_station(
         except Exception:
             wakeword_updated = False
 
+        qb_restarted = False
+        if qb_config_changed:
+            rc_qb, _ = t.run(
+                "[ -x /data/opt/quasar-bridge/app/control.sh ] && sh /data/opt/quasar-bridge/app/control.sh restart </dev/null >/dev/null 2>&1",
+                timeout=25.0,
+            )
+            qb_restarted = rc_qb == 0
+
         t.run("/etc/init.d/S98zhora-standalone restart </dev/null >/dev/null 2>&1", timeout=20.0)
         time.sleep(1.0)
         rc_run, _ = t.run("pidof zhora-standalone >/dev/null 2>&1", timeout=8.0)
@@ -5177,6 +5192,7 @@ def sync_standalone_config_to_station(
             "ip": target_ip,
             "modules": modules,
             "binary_updated": binary_updated,
+            "qb_restarted": qb_restarted,
             "soloist_installed": soloist_installed,
             "soloist_removed": soloist_removed,
             "wakeword_updated": wakeword_updated,
@@ -5246,6 +5262,10 @@ def pull_standalone_config_from_station(
             "if [ -f /data/opt/zhora-standalone/reminders.json ]; then cat /data/opt/zhora-standalone/reminders.json; else echo '[]'; fi\n"
             "echo\n"
             "echo '===ZHORA_REM_END==='\n"
+            "echo '===ZHORA_ALARMS_BEGIN==='\n"
+            "if [ -f /data/opt/zhora-standalone/alarms.json ]; then cat /data/opt/zhora-standalone/alarms.json; else echo '[]'; fi\n"
+            "echo\n"
+            "echo '===ZHORA_ALARMS_END==='\n"
             "echo '===ZHORA_NOTES_BEGIN==='\n"
             "if [ -f /data/opt/zhora-standalone/notes.json ]; then cat /data/opt/zhora-standalone/notes.json; else echo '[]'; fi\n"
             "echo\n"
@@ -5293,6 +5313,14 @@ def pull_standalone_config_from_station(
         if not isinstance(reminders_list, list):
             reminders_list = []
 
+        alarms_raw = _extract_marked_section(raw_out, "===ZHORA_ALARMS_BEGIN===", "===ZHORA_ALARMS_END===") or "[]"
+        try:
+            alarms_list = json.loads(alarms_raw)
+        except json.JSONDecodeError:
+            alarms_list = []
+        if not isinstance(alarms_list, list):
+            alarms_list = []
+
         notes_raw = _extract_marked_section(raw_out, "===ZHORA_NOTES_BEGIN===", "===ZHORA_NOTES_END===") or "[]"
         try:
             notes_list = json.loads(notes_raw)
@@ -5322,6 +5350,7 @@ def pull_standalone_config_from_station(
             "changed_sections": changed_sections,
             "config": merged,
             "reminders": reminders_list,
+            "alarms": alarms_list,
             "notes": notes_list,
         }
     except Exception:
@@ -5532,6 +5561,151 @@ def write_station_notes(
             "offline": True,
             "error": "Колонка сейчас не отвечает — не получилось сохранить заметку.",
         }
+    finally:
+        if owns and t is not None:
+            t.close()
+
+
+def read_station_alarms(
+    ip: str = "",
+    cfg: dict | None = None,
+    transport: StationTransport | None = None,
+) -> dict[str, Any]:
+    """Read /data/opt/zhora-standalone/alarms.json from an autonomous station."""
+    data = json.loads(json.dumps(cfg if isinstance(cfg, dict) else ZC.load_config()))
+    st = data.setdefault("station", {})
+    target_ip = str(ip or st.get("ip") or "").strip()
+    if not target_ip:
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка пока не подключена. Укажи её в мастере настройки.",
+        }
+    ssh_port = int(st.get("ssh_port") or 2222)
+    owns = transport is None
+    if owns and not (_tcp_open(target_ip, ssh_port, timeout=1.2) or _tcp_open(target_ip, 5555, timeout=1.2)):
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка сейчас не в сети — включи её в Wi-Fi, чтобы увидеть будильники.",
+        }
+    t = transport
+    try:
+        if owns:
+            t, _ssh_paired = _open_station_transport_with_ssh_pairing(target_ip, data)
+        assert t is not None
+        rc, out = t.run(
+            "if [ -f /data/opt/zhora-standalone/alarms.json ]; then cat /data/opt/zhora-standalone/alarms.json; else echo '[]'; fi",
+            timeout=8.0,
+        )
+        if rc != 0:
+            return {
+                "ok": False,
+                "offline": True,
+                "error": "Не получилось прочитать будильники с колонки. Проверь, что она включена.",
+            }
+        raw = (out or "").strip() or "[]"
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = []
+        if not isinstance(parsed, list):
+            parsed = []
+        return {"ok": True, "source": "station", "alarms": parsed}
+    except Exception:
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка сейчас не отвечает — попробуй обновить чуть позже.",
+        }
+    finally:
+        if owns and t is not None:
+            t.close()
+
+
+def write_station_alarms(
+    items: list[dict[str, Any]],
+    ip: str = "",
+    cfg: dict | None = None,
+    transport: StationTransport | None = None,
+) -> dict[str, Any]:
+    """Atomically write /data/opt/zhora-standalone/alarms.json to an autonomous station."""
+    data = json.loads(json.dumps(cfg if isinstance(cfg, dict) else ZC.load_config()))
+    st = data.setdefault("station", {})
+    target_ip = str(ip or st.get("ip") or "").strip()
+    if not target_ip:
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка пока не подключена. Укажи её в мастере настройки.",
+        }
+    ssh_port = int(st.get("ssh_port") or 2222)
+    owns = transport is None
+    if owns and not (_tcp_open(target_ip, ssh_port, timeout=1.2) or _tcp_open(target_ip, 5555, timeout=1.2)):
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка сейчас не в сети — не получилось сохранить будильник.",
+        }
+    t = transport
+    try:
+        if owns:
+            t, _ssh_paired = _open_station_transport_with_ssh_pairing(target_ip, data)
+        assert t is not None
+        payload = json.dumps(items, ensure_ascii=False, indent=2).encode("utf-8")
+        t.run("mkdir -p /data/opt/zhora-standalone && chmod 700 /data/opt/zhora-standalone", timeout=6.0)
+        t.push_bytes(payload, "/data/opt/zhora-standalone/alarms.json", mode=0o600)
+        return {"ok": True, "source": "station"}
+    except Exception:
+        return {
+            "ok": False,
+            "offline": True,
+            "error": "Колонка сейчас не отвечает — не получилось сохранить будильник.",
+        }
+    finally:
+        if owns and t is not None:
+            t.close()
+
+
+def control_station_alarm(
+    action: str,
+    minutes: int = 0,
+    ip: str = "",
+    cfg: dict | None = None,
+    transport: StationTransport | None = None,
+) -> dict[str, Any]:
+    """Query, stop, or snooze a currently ringing alarm on the autonomous station."""
+    act = str(action or "").strip().lower()
+    if act not in ("status", "stop", "snooze"):
+        return {"ok": False, "error": "Неизвестное действие с будильником."}
+    data = json.loads(json.dumps(cfg if isinstance(cfg, dict) else ZC.load_config()))
+    st = data.setdefault("station", {})
+    target_ip = str(ip or st.get("ip") or "").strip()
+    if not target_ip:
+        return {"ok": False, "offline": True, "error": "Колонка пока не подключена."}
+    ssh_port = int(st.get("ssh_port") or 2222)
+    owns = transport is None
+    if owns and not (_tcp_open(target_ip, ssh_port, timeout=1.2) or _tcp_open(target_ip, 5555, timeout=1.2)):
+        return {"ok": False, "offline": True, "error": "Колонка сейчас не в сети."}
+    t = transport
+    try:
+        if owns:
+            t, _ssh_paired = _open_station_transport_with_ssh_pairing(target_ip, data)
+        assert t is not None
+        url = f"http://127.0.0.1:8787/alarms/{act}"
+        if act == "snooze" and int(minutes or 0) > 0:
+            url += f"?minutes={int(minutes)}"
+        rc, out = t.run(f'wget -qO- -T 5 "{url}" 2>/dev/null || echo ""', timeout=8.0)
+        raw = (out or "").strip()
+        if not raw:
+            return {"ok": False, "error": "Сервис будильников на колонке не ответил."}
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return {"ok": False, "error": "Некорректный ответ от колонки."}
+        return parsed if isinstance(parsed, dict) else {"ok": False, "error": "Неожиданный ответ."}
+    except Exception:
+        return {"ok": False, "offline": True, "error": "Колонка сейчас не отвечает."}
     finally:
         if owns and t is not None:
             t.close()

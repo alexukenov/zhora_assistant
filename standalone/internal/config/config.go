@@ -47,6 +47,7 @@ type Config struct {
 	GitLab    GitLabConfig    `json:"gitlab"`
 	Calendar    CalendarConfig    `json:"calendar"`
 	Reminders   RemindersConfig   `json:"reminders"`
+	Alarms      AlarmsConfig      `json:"alarms"`
 	PCControl   PCControlConfig   `json:"pc_control"`
 	VPN         VPNConfig         `json:"vpn"`
 }
@@ -179,6 +180,92 @@ func (r RemindersConfig) EffectiveSpeak() bool {
 		return true
 	}
 	return *r.SpeakReminders
+}
+
+type AlarmsConfig struct {
+	Engine            string `json:"engine,omitempty"` // "zhora" | "alice"
+	DefaultSoundType  string `json:"default_sound_type,omitempty"`
+	DefaultMusicQuery string `json:"default_music_query,omitempty"`
+	DefaultMusicKind  string `json:"default_music_kind,omitempty"`
+	SnoozeMinutes     *int   `json:"snooze_minutes,omitempty"`
+	FadeInSeconds     *int   `json:"fade_in_seconds,omitempty"`
+	MaxRingMinutes    *int   `json:"max_ring_minutes,omitempty"`
+	NotifyTelegram    *bool  `json:"notify_telegram,omitempty"`
+}
+
+func (a AlarmsConfig) EffectiveEngine() string {
+	if strings.ToLower(strings.TrimSpace(a.Engine)) == "alice" {
+		return "alice"
+	}
+	return "zhora"
+}
+
+func (a AlarmsConfig) UseAlice() bool {
+	return a.EffectiveEngine() == "alice"
+}
+
+func (a AlarmsConfig) EffectiveSoundType() string {
+	switch strings.ToLower(strings.TrimSpace(a.DefaultSoundType)) {
+	case "chime":
+		return "chime"
+	default:
+		return "music"
+	}
+}
+
+func (a AlarmsConfig) EffectiveMusicKind() string {
+	switch strings.ToLower(strings.TrimSpace(a.DefaultMusicKind)) {
+	case "track", "artist", "playlist", "mix", "auto":
+		return strings.ToLower(strings.TrimSpace(a.DefaultMusicKind))
+	default:
+		return "mix"
+	}
+}
+
+func (a AlarmsConfig) EffectiveSnoozeMinutes() int {
+	if a.SnoozeMinutes == nil {
+		return 10
+	}
+	if *a.SnoozeMinutes < 1 {
+		return 1
+	}
+	if *a.SnoozeMinutes > 60 {
+		return 60
+	}
+	return *a.SnoozeMinutes
+}
+
+func (a AlarmsConfig) EffectiveFadeInSeconds() int {
+	if a.FadeInSeconds == nil {
+		return 25
+	}
+	if *a.FadeInSeconds < 0 {
+		return 0
+	}
+	if *a.FadeInSeconds > 120 {
+		return 120
+	}
+	return *a.FadeInSeconds
+}
+
+func (a AlarmsConfig) EffectiveMaxRingMinutes() int {
+	if a.MaxRingMinutes == nil {
+		return 15
+	}
+	if *a.MaxRingMinutes < 1 {
+		return 1
+	}
+	if *a.MaxRingMinutes > 60 {
+		return 60
+	}
+	return *a.MaxRingMinutes
+}
+
+func (a AlarmsConfig) EffectiveNotifyTelegram() bool {
+	if a.NotifyTelegram == nil {
+		return true
+	}
+	return *a.NotifyTelegram
 }
 
 type PCControlConfig struct {

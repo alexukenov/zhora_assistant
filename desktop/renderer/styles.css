@@ -5538,6 +5538,128 @@ body.platform-darwin .cp-topbar {
   .rem-form-row { grid-template-columns: 1fr; }
 }
 
+/* Alarms card */
+.alarm-top-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.alarm-top-bar .cp-seg {
+  margin-bottom: 0;
+}
+.alarm-empty {
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px dashed rgba(255, 240, 222, 0.14);
+}
+.alarm-prefs-card {
+  margin-top: 14px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.028);
+  border: 1px solid rgba(255, 240, 222, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.alarm-prefs-card .cp-seg {
+  margin-bottom: 0;
+}
+.alarm-prefs-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: rgba(243, 237, 228, 0.52);
+}
+.alarm-prefs-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+.alarm-prefs-divider {
+  height: 1px;
+  background: rgba(255, 240, 222, 0.07);
+}
+.alarm-row.is-off { opacity: 0.58; }
+.alarm-time {
+  font-size: 20px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #f3ede4;
+  letter-spacing: 0.02em;
+  min-width: 64px;
+}
+.alarm-sound-tag {
+  display: inline-block;
+  margin-top: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  color: rgba(245, 194, 107, 0.92);
+  background: rgba(245, 166, 35, 0.12);
+  border: 1px solid rgba(245, 166, 35, 0.24);
+}
+.alarm-form-top {
+  display: grid;
+  grid-template-columns: 120px 1fr;
+  gap: 8px;
+}
+.alarm-time-input {
+  font-size: 16px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.alarm-presets,
+.alarm-days {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.alarm-day-chip {
+  min-width: 36px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 240, 222, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  color: rgba(243, 237, 228, 0.78);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.alarm-day-chip.active {
+  background: rgba(245, 166, 35, 0.22);
+  border-color: rgba(245, 166, 35, 0.65);
+  color: #fff3df;
+}
+.alarm-ringing-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  border-radius: 12px;
+  background: rgba(245, 166, 35, 0.16);
+  border: 1px solid rgba(245, 166, 35, 0.52);
+}
+.alarm-ringing-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: #ffe8c2;
+}
+@media (max-width: 640px) {
+  .alarm-form-top { grid-template-columns: 1fr; }
+  .alarm-prefs-grid { grid-template-columns: 1fr; }
+}
+
 .cp-range-card {
   display: flex;
   flex-direction: column;

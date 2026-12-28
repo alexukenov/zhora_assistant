@@ -113,6 +113,16 @@ type tgUpdate struct {
 			MimeType string `json:"mime_type"`
 		} `json:"audio"`
 	} `json:"message"`
+	CallbackQuery *struct {
+		ID      string `json:"id"`
+		Data    string `json:"data"`
+		Message *struct {
+			MessageID int64 `json:"message_id"`
+			Chat      struct {
+				ID int64 `json:"id"`
+			} `json:"chat"`
+		} `json:"message"`
+	} `json:"callback_query"`
 }
 
 func (b *Bot) apiCall(ctx context.Context, method string, payload any, timeout time.Duration) ([]byte, int, error) {
@@ -211,7 +221,7 @@ func (b *Bot) Run(ctx context.Context) {
 		payload := map[string]any{
 			"offset":          offset,
 			"timeout":         25,
-			"allowed_updates": []string{"message"},
+			"allowed_updates": []string{"message", "callback_query"},
 		}
 		data, code, err := b.apiCall(ctx, "getUpdates", payload, 35*time.Second)
 		if err != nil {
@@ -250,6 +260,10 @@ func (b *Bot) Run(ctx context.Context) {
 			if upd.UpdateID >= offset {
 				offset = upd.UpdateID + 1
 				b.saveOffset(offset)
+			}
+			if upd.CallbackQuery != nil {
+				b.handleCallback(ctx, upd.CallbackQuery)
+				continue
 			}
 			if upd.Message == nil || upd.Message.Chat.ID != b.chatID {
 				continue
@@ -306,9 +320,89 @@ func isRemindersCommand(text string) bool {
 	}
 }
 
+func isAlarmsCommand(text string) bool {
+	cmd := strings.Fields(strings.ToLower(strings.TrimSpace(text)))
+	if len(cmd) == 0 {
+		return false
+	}
+	word := cmd[0]
+	if i := strings.IndexByte(word, '@'); i > 0 {
+		word = word[:i]
+	}
+	switch word {
+	case "/alarms", "/alarm", "/будильники", "/будильник":
+		return true
+	default:
+		return false
+	}
+}
+
+func (b *Bot) handleCallback(ctx context.Context, cb *struct {
+	ID      string `json:"id"`
+	Data    string `json:"data"`
+	Message *struct {
+		MessageID int64 `json:"message_id"`
+		Chat      struct {
+			ID int64 `json:"id"`
+		} `json:"chat"`
+	} `json:"message"`
+}) {
+	if cb == nil || cb.Message == nil || cb.Message.Chat.ID != b.chatID {
+		return
+	}
+	data := strings.TrimSpace(cb.Data)
+	var answerText, replyText string
+
+	if strings.HasPrefix(data, "alarm:stop:") && b.tools != nil {
+		ok, msg := b.tools.StopRingingAlarm(ctx)
+		if ok {
+			answerText = "Будильник выключен"
+			replyText = "✅ Будильник выключен."
+		} else {
+			answerText = msg
+			replyText = msg
+		}
+	} else if strings.HasPrefix(data, "alarm:snooze:") && b.tools != nil {
+		parts := strings.Split(data, ":")
+		mins := 0
+		if len(parts) >= 4 {
+			mins, _ = strconv.Atoi(parts[3])
+		}
+		ok, hhmm, msg := b.tools.SnoozeRingingAlarm(ctx, mins)
+		if ok {
+			answerText = "Отложено до " + hhmm
+			replyText = "💤 Отложил будильник до " + hhmm + "."
+		} else {
+			answerText = msg
+			replyText = msg
+		}
+	} else {
+		return
+	}
+
+	_, _, _ = b.apiCall(ctx, "answerCallbackQuery", map[string]any{
+		"callback_query_id": cb.ID,
+		"text":              answerText,
+	}, 6*time.Second)
+
+	_, _, _ = b.apiCall(ctx, "editMessageReplyMarkup", map[string]any{
+		"chat_id":      b.chatID,
+		"message_id":   cb.Message.MessageID,
+		"reply_markup": map[string]any{"inline_keyboard": [][]any{}},
+	}, 6*time.Second)
+
+	if replyText != "" {
+		b.sendText(ctx, replyText)
+	}
+}
+
 func (b *Bot) handleText(ctx context.Context, text string) {
 	if b.tools != nil && isRemindersCommand(text) {
 		b.sendHTML(ctx, b.tools.FormatRemindersForTelegram())
+		return
+	}
+	if b.tools != nil && isAlarmsCommand(text) {
+		b.sendHTML(ctx, b.tools.FormatAlarmsForTelegram())
 		return
 	}
 	b.sendTyping(ctx)

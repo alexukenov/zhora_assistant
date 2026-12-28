@@ -229,6 +229,7 @@ func main() {
 
 	<-ctx.Done()
 	log.Printf("[zhora] shutting down...")
+	_, _ = reg.StopRingingAlarm(context.Background())
 	reg.RestoreVoiceDuckNow()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()

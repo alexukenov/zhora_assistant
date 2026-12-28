@@ -83,6 +83,9 @@ type Registry struct {
 	glagolPlat        string
 	pendingSpoken     []pendingSpokenReminder
 	firedCalReminders map[string]time.Time
+	alarmMu           sync.Mutex
+	activeAlarm       *activeAlarmState
+	alarmChimePlayer  func(ctx context.Context)
 	fileMu            sync.Mutex
 }
 
@@ -231,6 +234,9 @@ func (r *Registry) SelectForQuery(query string) []ToolDef {
 	if hasScheduleAsk || r.HasActiveReminders() || containsAny(q, "напомн", "напоминан", "сохран", "запомн", "не забыт", "не забуд", "перенес", "перестав", "поменяй время", "удали", "отмени", "убери", "запиши", "заметк") {
 		out = append(out, remindersTool())
 	}
+	if r.IsAlarmRinging() || (!r.cfg.Alarms.UseAlice() && ((hasScheduleAsk && r.HasEnabledAlarms()) || containsAny(q, "будильник", "разбуд", "побудк", "просыпа", "проснут", "подъём", "подъем", "отлож"))) {
+		out = append(out, alarmsTool())
+	}
 	if r.MusicEnabled() {
 		fullMusic := containsAny(q,
 			"spotify", "спотиф", "яндекс музык", "музык", "трек", "песн", "песен", "треки", "альбом", "плейлист",
@@ -332,6 +338,8 @@ func (r *Registry) Execute(ctx context.Context, name string, rawArgs string) str
 			strArg(args, "id"),
 			strArg(args, "match"),
 		)
+	case "alarms_manage":
+		res = r.alarmsManage(ctx, args)
 	case "spotify_control":
 		res = r.spotifyControl(ctx, strArg(args, "action"))
 	case "spotify_now_playing":
@@ -1131,16 +1139,24 @@ func (r *Registry) telegramEnabled() bool {
 }
 
 func (r *Registry) telegramSendHTML(ctx context.Context, htmlText string) error {
+	return r.telegramSendHTMLWithMarkup(ctx, htmlText, nil)
+}
+
+func (r *Registry) telegramSendHTMLWithMarkup(ctx context.Context, htmlText string, replyMarkup any) error {
 	t := strings.TrimSpace(htmlText)
 	if t == "" {
 		return fmt.Errorf("пустой текст сообщения")
 	}
-	payload, _ := json.Marshal(map[string]any{
+	bodyMap := map[string]any{
 		"chat_id":                  r.cfg.Telegram.ChatID,
 		"text":                     t,
 		"parse_mode":               "HTML",
 		"disable_web_page_preview": true,
-	})
+	}
+	if replyMarkup != nil {
+		bodyMap["reply_markup"] = replyMarkup
+	}
+	payload, _ := json.Marshal(bodyMap)
 	endpoint := "https://api.telegram.org/bot" + r.cfg.Telegram.BotToken + "/sendMessage"
 	resp, err := r.doVPNRequest(ctx, 10*time.Second, func() (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))

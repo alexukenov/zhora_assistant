@@ -1358,6 +1358,101 @@ class StandaloneConfigTest(unittest.TestCase):
             sums = (manifest_dir / "SHA256SUMS.txt").read_text(encoding="utf-8")
             self.assertEqual(len([ln for ln in sums.splitlines() if ln.strip()]), 4)
 
+    def test_alarms_routing_config_and_daemon_helpers(self):
+        cfg = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+        qb = ZC.generate_quasar_bridge_config(cfg)
+        rule_list = qb["routing"]["rules"]
+        names = [r["name"] for r in rule_list]
+        rules = {r["name"]: r for r in rule_list}
+        # Explicit zhora_alarms rule MUST precede speaker_hardware and route to llm.
+        self.assertIn("zhora_alarms", names)
+        self.assertLess(names.index("zhora_alarms"), names.index("speaker_hardware"))
+        self.assertEqual(rules["zhora_alarms"]["route"], "llm")
+        self.assertIn("будильник", rules["zhora_alarms"]["match"]["contains_any"])
+        self.assertIn("разбуд", rules["zhora_alarms"]["match"]["contains_any"])
+        hw_terms = rules["speaker_hardware"]["match"]["contains_any"]
+        # Alarms MUST route to Zhora (llm), NOT native Yandex hardware rule.
+        self.assertNotIn("будильник", hw_terms)
+        self.assertNotIn("разбуди", hw_terms)
+        # Timers & volume remain native Yandex.
+        for term in ("таймер", "засеки", "отсчитай", "громче", "тише"):
+            self.assertIn(term, hw_terms)
+
+        sa = ZC.generate_standalone_config(cfg)
+        self.assertIn("alarms", sa)
+        self.assertEqual(sa["alarms"]["engine"], "zhora")
+        self.assertEqual(sa["alarms"]["default_sound_type"], "music")
+        self.assertEqual(sa["alarms"]["snooze_minutes"], 10)
+        self.assertEqual(sa["alarms"]["fade_in_seconds"], 25)
+        self.assertTrue(sa["alarms"]["notify_telegram"])
+
+        # Switching to Alice routes alarm phrases straight to yandex and drops zhora_alarms
+        cfg_alice = json.loads(json.dumps(cfg))
+        cfg_alice["alarms"]["engine"] = "alice"
+        qb_alice = ZC.generate_quasar_bridge_config(cfg_alice)
+        a_names = [r["name"] for r in qb_alice["routing"]["rules"]]
+        a_rules = {r["name"]: r for r in qb_alice["routing"]["rules"]}
+        self.assertNotIn("zhora_alarms", a_names)
+        a_hw = a_rules["speaker_hardware"]["match"]["contains_any"]
+        for term in ("будильник", "разбуд", "побудк", "таймер", "засеки", "громче"):
+            self.assertIn(term, a_hw)
+        sa_alice = ZC.generate_standalone_config(cfg_alice)
+        self.assertEqual(sa_alice["alarms"]["engine"], "alice")
+
+        merged, changed = ZC.merge_standalone_config_into_local(
+            cfg,
+            {
+                "alarms": {
+                    "engine": "alice",
+                    "default_sound_type": "chime",
+                    "default_music_query": "Ассаи",
+                    "snooze_minutes": 15,
+                    "fade_in_seconds": 30,
+                    "notify_telegram": False,
+                }
+            },
+        )
+        self.assertIn("alarms", changed)
+        self.assertEqual(merged["alarms"]["engine"], "alice")
+        self.assertEqual(merged["alarms"]["default_sound_type"], "chime")
+        self.assertEqual(merged["alarms"]["default_music_query"], "Ассаи")
+        self.assertEqual(merged["alarms"]["snooze_minutes"], 15)
+        self.assertFalse(merged["alarms"]["notify_telegram"])
+
+        # Verify local alarms helpers (save / load / format)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(ZC, "get_data_dir", return_value=Path(tmp)):
+                local_cfg = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
+                local_cfg["station"]["mode"] = "copilot"
+                saved = ZD._alarms_save(
+                    local_cfg,
+                    [
+                        {
+                            "id": "1",
+                            "time": "08:00",
+                            "repeat_days": [5, 1, 3, 1],
+                            "label": "Утро",
+                            "sound_type": "music",
+                            "music_query": "Ассаи",
+                            "enabled": True,
+                        },
+                        {
+                            "id": "2",
+                            "time": "07:00",
+                            "repeat_days": [],
+                            "label": "Выключенный",
+                            "enabled": False,
+                        },
+                    ],
+                )
+                self.assertTrue(saved["ok"])
+                loaded = ZD._alarms_load(local_cfg)
+                self.assertTrue(loaded["ok"])
+                formatted = ZD._format_alarms(loaded["alarms"], "Europe/Moscow")
+                self.assertEqual(formatted[0]["id"], "1")
+                self.assertEqual(formatted[0]["repeat_days"], [1, 3, 5])
+                self.assertEqual(formatted[1]["id"], "2")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -679,7 +679,7 @@ func (r *Registry) checkDueCalendarReminders(ctx context.Context, now time.Time)
 
 func (r *Registry) StartReminderScheduler(ctx context.Context) {
 	go func() {
-		ticker := time.NewTicker(20 * time.Second)
+		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
 		var lastCalCheck time.Time
 		for {
@@ -690,6 +690,7 @@ func (r *Registry) StartReminderScheduler(ctx context.Context) {
 				if now.Year() < 2026 {
 					continue
 				}
+				r.checkDueAlarms(ctx, now)
 				r.checkDueReminders(ctx, now)
 				if r.calendarEnabled() && len(r.cfg.Calendar.RemindLeads) > 0 && now.Sub(lastCalCheck) >= 60*time.Second {
 					lastCalCheck = now
