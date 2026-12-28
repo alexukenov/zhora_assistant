@@ -2998,6 +2998,547 @@ class TestMultiStationFullE2E(unittest.TestCase):
             names = [t["name"] for t in parsed["nodes"][0]["tasks"]]
             self.assertEqual(names, ["mediad", "platformd"])
 
+    def test_yandexmicro_0_5_1_20_factory_full_windows_e2e(self):
+        """Full Windows pc_bridge E2E for yandexmicro on 0.5.1.20...factory-4.factory."""
+        import ssl
+        from provisioner.equasar import targeted_l2_dns as tl2
+        from provisioner.equasar import windivert_dns as wd
+
+        cert_candidates = [
+            Path(os.environ.get("APPDATA", "")) / "StationZhora" / "equasar" / "certs",
+            ROOT.parent / "zhora_mirror_backup" / "equasar-certs",
+        ]
+        cert_dir = next(
+            (d for d in cert_candidates if (d / "fullchain.pem").is_file() and (d / "quasar-all.key").is_file()),
+            None,
+        )
+        if cert_dir is None:
+            self.skipTest("eQuasar certs not cached locally")
+
+        factory_ver = "0.5.1.20.1624028365.20230208.factory-4.factory"
+        target_ver = EQ.OFFICIAL_OTA_OFFERS["yandexmicro"]["version"]
+        self.assertEqual(target_ver, "0.369.1.48.4790768027.20261019.297")
+
+        # ── Stage 1: Windows gateway detection ignores VPN/virtual adapters ──
+        ipconfig_ru = (
+            "Настройка протокола IP для Windows\n\n"
+            "Адаптер Ethernet Outline:\n"
+            "   IPv4-адрес. . . . . . . . . . . . : 10.255.0.2\n"
+            "   Маска подсети . . . . . . . . . . : 255.255.255.252\n"
+            "   Основной шлюз. . . . . . . . . : 10.255.0.1\n\n"
+            "Адаптер Ethernet VirtualBox:\n"
+            "   IPv4-адрес. . . . . . . . . . . . : 192.168.56.1\n"
+            "   Маска подсети . . . . . . . . . . : 255.255.255.0\n"
+            "   Основной шлюз. . . . . . . . . : 203.0.113.1\n\n"
+            "Адаптер беспроводной локальной сети Беспроводная сеть:\n"
+            "   IPv4-адрес. . . . . . . . . . . . : 192.168.0.8\n"
+            "   Маска подсети . . . . . . . . . . : 255.255.255.0\n"
+            "   Основной шлюз. . . . . . . . . : 192.168.0.1\n"
+        )
+        gw = ZP.ZC._parse_windows_ipconfig_gateway(ipconfig_ru, target_ip="192.168.0.3", local_ip="192.168.0.8")
+        self.assertEqual(gw, "192.168.0.1")
+
+        # ── Stage 2: Mini-NAT MSS clamp + RSC segmentation + local NTP + DNS fallback ──
+        syn_opts = struct.pack("!BBH", 2, 4, 1460) + b"\x01\x01\x04\x02"
+        tcp_syn = (
+            struct.pack("!HHIIBBHHH", 51234, 443, 100, 0, ((20 + len(syn_opts)) // 4) << 4, 0x02, 65535, 0, 0)
+            + syn_opts
+        )
+        ip_syn = (
+            struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp_syn), 1, 0, 64, 6, 0,
+                        socket.inet_aton("192.168.0.8"), socket.inet_aton("93.158.134.1"))
+            + tcp_syn
+        )
+        clamped = tl2.clamp_ipv4_tcp_syn_mss(ip_syn, max_mss=1400)
+        self.assertEqual(struct.unpack_from("!H", clamped, 42)[0], 1400)
+
+        tls_blob = bytes((i * 17) % 251 for i in range(3200))
+        tcp_big = struct.pack("!HHIIBBHHH", 443, 51234, 7000, 101, 0x50, 0x18, 65535, 0, 0) + tls_blob
+        ip_big = (
+            struct.pack("!BBHHHBBH4s4s", 0x45, 0, 40 + len(tls_blob), 9, 0, 64, 6, 0,
+                        socket.inet_aton("93.158.134.1"), socket.inet_aton("192.168.0.8"))
+            + tcp_big
+        )
+        segs = tl2.segment_ipv4_tcp_for_mtu(ip_big, max_ip_len=1500)
+        self.assertGreaterEqual(len(segs), 3)
+        self.assertTrue(all(len(s) <= 1500 for s in segs))
+        self.assertEqual(b"".join(s[40:] for s in segs), tls_blob)
+
+        # NTPv4 local reply syncs 2023 factory clock -> > Oct 20 2026 (leaf notBefore)
+        orig_ts = b"\xaa\xbb\xcc\xdd\x01\x02\x03\x04"
+        ntp_req = bytes([0x23, 0, 6, 0xEC]) + b"\x00" * 36 + orig_ts
+        pc_mac = bytes.fromhex("9c6b00112233")
+        sp_mac = bytes.fromhex("3c0b4f908704")
+        l2 = tl2.TargetedL2DnsInterceptor(
+            target_ip="192.168.0.3",
+            local_ip="192.168.0.8",
+            gateway_ip=gw,
+            dns_handler=lambda q, cip, dip: b"",
+            target_mac="3c:0b:4f:90:87:04",
+            log_fn=lambda _m: None,
+        )
+        l2._pc_mac = pc_mac
+        l2._pc_ip_bytes = socket.inet_aton("192.168.0.8")
+        l2._gateway_ip_bytes = socket.inet_aton(gw)
+        l2._gateway_mac = bytes.fromhex("b8dd71000001")
+        eth_ntp = (
+            pc_mac + sp_mac + struct.pack("!H", tl2.ETHERTYPE_IPV4)
+            + wd.build_ipv4_udp_packet("192.168.0.3", "93.158.134.123", 41234, 123, ntp_req, ip_id=3)
+        )
+        sent_l2: list[bytes] = []
+        with mock.patch.object(l2, "_write_frame", side_effect=lambda f: (sent_l2.append(f), True)[1]):
+            l2._handle_frame(eth_ntp)
+        self.assertEqual(len(sent_l2), 1)
+        ntp_resp_l2 = sent_l2[0][42:]
+        self.assertEqual(len(ntp_resp_l2), 48)
+        self.assertEqual(ntp_resp_l2[0] & 0x07, 4)
+        self.assertEqual(ntp_resp_l2[24:32], orig_ts)
+        tx_sec = struct.unpack_from("!I", ntp_resp_l2, 40)[0] - 2208988800
+        # Leaf cert notBefore is Oct 20 18:19:09 2026 GMT (1792520349)
+        self.assertGreater(tx_sec, 1792520349)
+
+        # WinDivert NTP responder check
+        self.assertIn("udp.DstPort == 123", wd.build_hotspot_fwd_filter(["213.180.193.230"]))
+        pkt_wd_ntp = wd.build_ipv4_udp_packet("192.168.137.42", "93.158.134.123", 41235, 123, ntp_req)
+        wd_queues = {3001: [], 3002: [pkt_wd_ntp]}
+        wd_sent: list[bytes] = []
+        wd_done = threading.Event()
+
+        class FakeWdDll:
+            def WinDivertOpen(self, _filt, layer, _prio, _flags):
+                return 3001 if layer == wd.WINDIVERT_LAYER_NETWORK else 3002
+
+            def WinDivertRecv(self, handle, buf, _blen, rlen_ptr, addr_ptr):
+                q = wd_queues.get(handle)
+                if q:
+                    raw = q.pop(0)
+                    import ctypes
+                    ctypes.memmove(buf, raw, len(raw))
+                    rlen_ptr._obj.value = len(raw)
+                    addr_ptr._obj.Data.Network.IfIdx = 10
+                    return 1
+                time.sleep(0.05)
+                return 0
+
+            def WinDivertHelperCalcChecksums(self, _buf, _ln, _addr, _fl):
+                return 1
+
+            def WinDivertSend(self, _h, buf, ln, slen_ptr, _addr):
+                import ctypes
+                wd_sent.append(ctypes.string_at(buf, ln))
+                slen_ptr._obj.value = ln
+                wd_done.set()
+                return 1
+
+            def WinDivertShutdown(self, _h, _how):
+                return 1
+
+            def WinDivertClose(self, _h):
+                return 1
+
+        wdi = wd.WinDivertHotspotDnsInterceptor(dns_handler=lambda q, c, d: b"", log_fn=lambda _m: None)
+        with (
+            mock.patch.object(wd, "_is_windows", return_value=True),
+            mock.patch.object(wd, "load_windivert", return_value=FakeWdDll()),
+            mock.patch.object(wd, "find_ipv4_interface_index", return_value=20),
+            mock.patch.object(wd, "_resolve_real_quasar_ipv4s", return_value=["213.180.193.230"]),
+            mock.patch.object(wd, "_ensure_hotspot_firewall_rule", return_value=True),
+            mock.patch.object(wd, "_remove_hotspot_firewall_rule"),
+        ):
+            self.assertTrue(wdi.start())
+            self.assertTrue(wd_done.wait(timeout=3.0))
+            wdi.stop()
+        self.assertEqual(len(wd_sent), 1)
+        self.assertEqual(wd_sent[0][28 + 24 : 28 + 32], orig_ts)
+
+        # DNS forward prefers gateway and falls back to getaddrinfo
+        def make_dns_q(txid: bytes, host: str) -> bytes:
+            labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in host.split("."))
+            return txid + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + labels + b"\x00\x00\x01\x00\x01"
+
+        q_oauth = make_dns_q(b"\x12\x34", "oauth.yandex.ru")
+        fake_dns_resp = (
+            q_oauth[:2] + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00"
+            + q_oauth[12:] + b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x5d\x9e\x86\x01"
+        )
+        gw_hits: list[tuple[str, int]] = []
+
+        class FakeUdpOk:
+            def settimeout(self, _t):
+                pass
+
+            def sendto(self, _d, addr):
+                gw_hits.append(addr)
+
+            def recvfrom(self, _n):
+                return fake_dns_resp, gw_hits[-1]
+
+            def close(self):
+                pass
+
+        with (
+            mock.patch.object(EQ.sys, "platform", "win32"),
+            mock.patch.object(EQ, "_ACTIVE_GATEWAY_IP", gw),
+            mock.patch.object(EQ, "local_ips", return_value=["192.168.0.8"]),
+            mock.patch.object(EQ, "_DNS_FWD_CACHE", {}),
+            mock.patch.object(EQ.socket, "socket", return_value=FakeUdpOk()),
+        ):
+            self.assertEqual(EQ._dns_forward(q_oauth), fake_dns_resp)
+        self.assertEqual(gw_hits, [(gw, 53)])
+
+        class FakeUdpDead:
+            def settimeout(self, _t):
+                pass
+
+            def sendto(self, _d, _a):
+                raise OSError("blocked")
+
+            def recvfrom(self, _n):
+                raise OSError("timeout")
+
+            def close(self):
+                pass
+
+        q_fb = make_dns_q(b"\x56\x78", "startup.mobile.yandex.net")
+        with (
+            mock.patch.object(EQ.sys, "platform", "win32"),
+            mock.patch.object(EQ, "_ACTIVE_GATEWAY_IP", gw),
+            mock.patch.object(EQ, "local_ips", return_value=["192.168.0.8"]),
+            mock.patch.object(EQ, "_DNS_FWD_CACHE", {}),
+            mock.patch.object(EQ.socket, "socket", return_value=FakeUdpDead()),
+            mock.patch.object(
+                EQ.socket,
+                "getaddrinfo",
+                return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("87.250.250.10", 0))],
+            ),
+        ):
+            r_fb = EQ._dns_forward(q_fb)
+        self.assertIsNotNone(r_fb)
+        self.assertIn(socket.inet_aton("87.250.250.10"), r_fb)
+
+        # ── Stage 3: Real ReusableServer HTTP + TLS with real fullchain.pem ──
+        fullchain_txt = (cert_dir / "fullchain.pem").read_text(encoding="utf-8")
+        pem_certs = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", fullchain_txt, re.S)
+        self.assertEqual(len(pem_certs), 3, "Expected leaf + intermediate + Comodo AAA root")
+
+        # Verify leaf notBefore (Oct 20 2026) is > 2023-02-08 (pre-NTP) and < NTP-synced tx_sec
+        import email.utils
+        with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as tf_leaf:
+            tf_leaf.write(pem_certs[0])
+            leaf_path = tf_leaf.name
+        try:
+            leaf_info = ssl._ssl._test_decode_cert(leaf_path)
+        finally:
+            os.unlink(leaf_path)
+        leaf_not_before = email.utils.parsedate_to_datetime(leaf_info["notBefore"]).timestamp()
+        factory_build_ts = 1675814400.0  # 2023-02-08 UTC
+        self.assertGreater(leaf_not_before, factory_build_ts)
+        self.assertLess(leaf_not_before, tx_sec)
+
+        http_srv = EQ.ReusableServer(("127.0.0.1", 0), EQ.EquasarHandler)
+        https_srv = EQ.ReusableServer(("127.0.0.1", 0), EQ.EquasarHandler)
+        srv_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        try:
+            srv_ctx.minimum_version = ssl.TLSVersion.TLSv1
+            srv_ctx.set_ciphers("DEFAULT@SECLEVEL=0")
+        except (AttributeError, ValueError, ssl.SSLError):
+            pass
+        srv_ctx.load_cert_chain(str(cert_dir / "fullchain.pem"), str(cert_dir / "quasar-all.key"))
+
+        def _sni_cb(ssl_sock, server_name, _ctx):
+            ssl_sock._zhora_sni = str(server_name or "")
+            return None
+
+        srv_ctx.sni_callback = _sni_cb
+        https_srv.ssl_context = srv_ctx
+        http_port = http_srv.server_address[1]
+        https_port = https_srv.server_address[1]
+        t_http = threading.Thread(target=http_srv.serve_forever, daemon=True)
+        t_https = threading.Thread(target=https_srv.serve_forever, daemon=True)
+        t_http.start()
+        t_https.start()
+
+        log_buf = io.StringIO()
+
+        def fake_upstream(self_h, _host, _ip, _body, _hdrs):
+            if "get_sync_info" in self_h.path:
+                return _FakeUpstreamResp(200), json.dumps({"status": "ok", "config": {"system_config": {}}}).encode()
+            return _FakeUpstreamResp(200), b'{"status":"ok","message":"allvalid"}'
+
+        try:
+            with (
+                tempfile.TemporaryDirectory() as td,
+                mock.patch.object(EQ, "BASE_DIR", td),
+                mock.patch.object(EQ, "LOCAL_IP", "127.0.0.1"),
+                mock.patch.object(EQ, "local_ips", return_value=["127.0.0.1"]),
+                mock.patch.object(EQ, "COLUMN_IPS", {"192.168.0.3"}),
+                mock.patch.object(EQ, "TARGET_SPEAKER_IPS", {"192.168.0.3", "127.0.0.1"}),
+                mock.patch.object(EQ, "MODE_PASSTHROUGH", False),
+                mock.patch.object(EQ, "MODE_OTA_ONLY", False),
+                mock.patch.object(EQ, "SYNC_LOCAL", False),
+                mock.patch.object(EQ, "OTA_FILE", None),
+                mock.patch.object(EQ.EquasarHandler, "_upstream", fake_upstream),
+                mock.patch.object(EQ, "log_local", lambda _msg: None),
+                mock.patch.object(EQ, "log_yandex", lambda _msg: None),
+                mock.patch("sys.stdout", log_buf),
+            ):
+                # Write Comodo AAA root only (simulating 2023 factory trust store)
+                root_ca_file = Path(td) / "comodo_aaa_root.pem"
+                root_ca_file.write_text(pem_certs[2], encoding="utf-8")
+
+                # 3a. Pre-reset modern firmware (no Comodo AAA trust) fails TLS and logs SNI!
+                modern_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                modern_ctx.check_hostname = True
+                modern_ctx.verify_mode = ssl.CERT_REQUIRED
+                with self.assertRaises(ssl.SSLCertVerificationError):
+                    raw_s = socket.create_connection(("127.0.0.1", https_port), timeout=5)
+                    try:
+                        modern_ctx.wrap_socket(raw_s, server_hostname="quasar.yandex.net")
+                    finally:
+                        raw_s.close()
+                time.sleep(0.05)
+                self.assertIn("(sni=quasar.yandex.net)", log_buf.getvalue())
+
+                # 3b. Post-reset factory 0.5.1.20...factory-4: HTTP /generate_204 sets clock
+                hc = http.client.HTTPConnection("127.0.0.1", http_port, timeout=5)
+                try:
+                    hc.request(
+                        "HEAD",
+                        "/generate_204",
+                        headers={"User-Agent": f"yandexmicro/{factory_ver}", "Host": "scbh.yandex.net"},
+                    )
+                    r204 = hc.getresponse()
+                    r204.read()
+                    self.assertEqual(r204.status, 204)
+                    self.assertTrue(r204.getheader("X-Start-Time"))
+                    self.assertTrue(r204.getheader("Date"))
+                finally:
+                    hc.close()
+                self.assertIn(f"platform=yandexmicro version={factory_ver} is_factory=1", log_buf.getvalue())
+
+                # 3c. Post-reset factory TLS with strict CERT_REQUIRED against Comodo AAA root only
+                factory_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                factory_ctx.check_hostname = True
+                factory_ctx.verify_mode = ssl.CERT_REQUIRED
+                factory_ctx.load_verify_locations(cafile=str(root_ca_file))
+
+                for sni_host in ("quasar.yandex.net", "quasar.yandex.ru"):
+                    raw_s = socket.create_connection(("127.0.0.1", https_port), timeout=5)
+                    tls_s = factory_ctx.wrap_socket(raw_s, server_hostname=sni_host)
+                    try:
+                        if sni_host == "quasar.yandex.net":
+                            req1 = (
+                                f"POST /register?device_id=MICROEMU01&platform=yandexmicro&firmware_version={factory_ver} HTTP/1.1\r\n"
+                                f"Host: {sni_host}\r\nUser-Agent: yandexmicro/{factory_ver}\r\n"
+                                "Content-Length: 0\r\nConnection: close\r\n\r\n"
+                            ).encode("ascii")
+                            tls_s.sendall(req1)
+                            resp1 = b""
+                            while True:
+                                ch = tls_s.recv(4096)
+                                if not ch:
+                                    break
+                                resp1 += ch
+                            self.assertIn(b"200 OK", resp1.split(b"\r\n", 1)[0])
+                            self.assertIn(b"allvalid", resp1)
+                    finally:
+                        tls_s.close()
+
+                # /check_updates on factory -> offers 0.369.1.48...297
+                def _https_get_json(path: str, ua: str, host: str = "quasar.yandex.net") -> dict:
+                    raw_s = socket.create_connection(("127.0.0.1", https_port), timeout=5)
+                    tls_s = factory_ctx.wrap_socket(raw_s, server_hostname=host)
+                    try:
+                        req = (
+                            f"GET {path} HTTP/1.1\r\nHost: {host}\r\n"
+                            f"User-Agent: {ua}\r\nConnection: close\r\n\r\n"
+                        ).encode("ascii")
+                        tls_s.sendall(req)
+                        data = b""
+                        while True:
+                            ch = tls_s.recv(4096)
+                            if not ch:
+                                break
+                            data += ch
+                    finally:
+                        tls_s.close()
+                    head, _, body = data.partition(b"\r\n\r\n")
+                    self.assertIn(b"200 OK", head.split(b"\r\n", 1)[0])
+                    return json.loads(body.decode("utf-8"))
+
+                ota_fac = _https_get_json(
+                    f"/check_updates?device_id=MICROEMU01&platform=yandexmicro&version={factory_ver}",
+                    f"yandexmicro/{factory_ver}",
+                )
+                self.assertTrue(ota_fac.get("hasUpdate"))
+                self.assertEqual(ota_fac.get("version"), target_ver)
+
+                # ── Stage 4: Post-OTA target firmware blocks newer OTA + enables ADB ──
+                ota_tgt = _https_get_json(
+                    f"/check_updates?device_id=MICROEMU01&platform=yandexmicro&version={target_ver}",
+                    f"yandexmicro/{target_ver}",
+                )
+                self.assertFalse(ota_tgt.get("hasUpdate"))
+
+                sync_tgt = _https_get_json(
+                    f"/get_sync_info?device_id=MICROEMU01&platform=yandexmicro&version={target_ver}",
+                    f"yandexmicro/{target_ver}",
+                )
+                adbd = sync_tgt["config"]["system_config"]["adbd"]
+                self.assertTrue(adbd["remoteActivation"])
+                self.assertTrue(adbd["network"])
+        finally:
+            http_srv.shutdown()
+            http_srv.server_close()
+            https_srv.shutdown()
+            https_srv.server_close()
+
+        # Verify _verify_adb_open rejects TCP tarpit and accepts real ADB CNXN handshake
+        tarpit = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tarpit.bind(("127.0.0.1", 0))
+        tarpit.listen(1)
+        tarpit_port = tarpit.getsockname()[1]
+        tarpit_stop = threading.Event()
+
+        def _tarpit_loop():
+            tarpit.settimeout(0.2)
+            while not tarpit_stop.is_set():
+                try:
+                    conn, _ = tarpit.accept()
+                    time.sleep(0.8)
+                    conn.close()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+        t_tp = threading.Thread(target=_tarpit_loop, daemon=True)
+        t_tp.start()
+        try:
+            self.assertFalse(ZP.RootStandController._verify_adb_open("127.0.0.1", tarpit_port, timeout=0.4))
+        finally:
+            tarpit_stop.set()
+            t_tp.join(timeout=2.0)
+            tarpit.close()
+
+        adb_srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        adb_srv_sock.bind(("127.0.0.1", 0))
+        adb_srv_sock.listen(1)
+        adb_port = adb_srv_sock.getsockname()[1]
+
+        def _adb_cnxn_once():
+            adb_srv_sock.settimeout(3.0)
+            conn, _ = adb_srv_sock.accept()
+            try:
+                hdr = conn.recv(24)
+                if len(hdr) == 24:
+                    _c, _a0, _a1, plen, _crc, _m = struct.unpack("<6I", hdr)
+                    if plen:
+                        conn.recv(plen)
+                payload = b"device::ro.product.name=yandexmicro\x00"
+                cmd = 0x4E584E43  # A_CNXN
+                pkt = struct.pack("<6I", cmd, 0x01000000, 262144, len(payload), sum(payload) & 0xFFFFFFFF, cmd ^ 0xFFFFFFFF) + payload
+                conn.sendall(pkt)
+                try:
+                    conn.shutdown(socket.SHUT_WR)
+                    conn.recv(64)
+                except OSError:
+                    pass
+            finally:
+                conn.close()
+
+        t_adb = threading.Thread(target=_adb_cnxn_once, daemon=True)
+        t_adb.start()
+        try:
+            self.assertTrue(ZP.RootStandController._verify_adb_open("127.0.0.1", adb_port, timeout=2.0))
+        finally:
+            t_adb.join(timeout=2.0)
+            adb_srv_sock.close()
+
+        # ── Stage 5: Full ProvisionJobManager in pc_bridge mode for yandexmicro ──
+        base_profile = next(p for p in SPEAKER_PROFILES if p.platform == "yandexmicro")
+        micro_profile = SpeakerProfile(
+            **{**base_profile.__dict__, "version": target_ver}
+        )
+        fake_tar, fake_sha = _make_fake_qb_tarball("1.2.3-emu")
+
+        def fake_dl(url: str, timeout: float = 30.0) -> bytes:
+            if url.endswith(".sha256"):
+                return (fake_sha + "  archive.tar.gz\n").encode("utf-8")
+            if url.endswith(".tar.gz"):
+                return fake_tar
+            if url.endswith("/dropbear") or url.endswith("/dropbearkey"):
+                return b"\x7fELF" + b"\x00" * 120_000
+            raise AssertionError(f"Unexpected download URL: {url}")
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            base = Path(td)
+            kit_dir = _make_soloist_kit_dir(base)
+            vt = _VirtualStationTransport(micro_profile, base)
+            cfg = {
+                "assistant": {"name": "Жора"},
+                "llm": {"provider": "gemini", "api_key": "test-key", "model": "gemini-3.1-flash-lite"},
+                "station": {"ip": "192.168.0.3", "ssh_port": 2222, "mode": "pc_bridge", "proxy_port": 8787},
+                "vpn_proxy": {"enabled": True, "http_port": 8788, "socks_port": 8789},
+                "spotify": {"enabled": True, "soloist_key": "fake-key"},
+            }
+
+            with (
+                mock.patch.object(ZP.ZC, "get_data_dir", return_value=base / "appdata"),
+                mock.patch.object(ZP.ZC, "load_config", return_value=cfg),
+                mock.patch.object(ZP.ZC, "update_config", return_value=cfg),
+                mock.patch.object(ZP.ZC, "detect_lan_ip", return_value="192.168.0.8"),
+                mock.patch.object(ZP.ZC, "detect_gateway_ip", return_value="192.168.0.1"),
+                mock.patch.object(ZP, "_download_bytes", side_effect=fake_dl),
+                mock.patch.object(ZP, "_build_or_reuse_soloist_kit", return_value=kit_dir),
+                mock.patch.object(ZP, "_ensure_ssh_keypair", return_value=(base / "id_ed25519", "ssh-ed25519 AAAA emu")),
+                mock.patch.object(ZP, "SshTransport", side_effect=lambda *a, **kw: vt),
+                mock.patch.object(ZP, "_tcp_open", return_value=True),
+                mock.patch.object(ZP, "relocate_station_ip", return_value={"found": True, "ip": "192.168.0.3"}),
+                mock.patch.object(ZP.time, "sleep", return_value=None),
+            ):
+                mgr = ZP.ProvisionJobManager(transport_factory=lambda _ip, _cfg: vt, persist_config=False)
+                started = mgr.start(
+                    {
+                        "ip": "192.168.0.3",
+                        "dry_run": False,
+                        "install_ssh_ota": True,
+                        "install_quasar_bridge": True,
+                        "install_standalone": False,
+                        "install_soloist": True,
+                        "soloist_key": "fake-key",
+                        "install_wakeword": True,
+                        "wakeword_mode": "zhora_only",
+                        "reboot_after": True,
+                    }
+                )
+                self.assertTrue(started.get("ok"), started)
+                deadline = time.monotonic() + 15.0
+                while time.monotonic() < deadline:
+                    st = mgr.status()
+                    if st["state"] in ("done", "error", "cancelled"):
+                        break
+                    time.sleep(0.05)
+                st = mgr.status()
+
+            self.assertEqual(st["state"], "done", f"{st.get('error')} | {st.get('log_tail')}")
+            self.assertEqual(st["percent"], 100)
+            self.assertIn("/data/quasar/activate_adb_quasmodrom", vt.files)
+            self.assertIn(b"disabled by yandex-noupdate", vt.files["/system/vendor/quasar/device_ota_update.sh"])
+            self.assertNotIn(b"--updatesd", vt.files["/system/vendor/quasar/launch.json"])
+            self.assertIn("/etc/init.d/S99zdropbear", vt.files)
+            # pc_bridge quasar-bridge points to PC LAN proxy (:8787)
+            qb_cfg_bytes = next(
+                (v for k, v in vt.files.items() if k.endswith("quasar-bridge/config.json") or k.endswith("/tmp/zhora-qb/config.json")),
+                b"",
+            )
+            self.assertIn(b"192.168.0.8:8787", qb_cfg_bytes)
+            # pc_bridge Soloist config proxies through PC lan-vpn-proxy (:8788 / :8789)
+            sol_conf_bytes = next((v for k, v in vt.files.items() if k.endswith("etc/soloist.conf")), b"")
+            self.assertIn(b"http://192.168.0.8:8788", sol_conf_bytes)
+            self.assertIn(b"socks5h://192.168.0.8:8789", sol_conf_bytes)
+            self.assertGreaterEqual(vt.reboots, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
