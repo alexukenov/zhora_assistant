@@ -140,7 +140,7 @@ jobs:
   build-desktop:
     name: Build (${{ matrix.platform_id }})
     needs: build-go-standalone
-    runs-on: ${{ matrix.platform_id == 'mac_arm64' && inputs.mac_runner != 'macos-latest' && fromJSON('["self-hosted", "macOS", "ARM64", "zhora-mac"]') || matrix.os }}
+    runs-on: ${{ matrix.platform_id == 'mac_arm64' && inputs.mac_runner != 'macos-latest' && 'zhora-mac' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -170,14 +170,14 @@ jobs:
         run: chmod +x provisioner/standalone/zhora-standalone-linux-*
 
       - name: Setup Go
-        if: !(matrix.platform_id == 'mac_arm64' && inputs.mac_runner != 'macos-latest')
+        if: matrix.platform_id != 'mac_arm64' || inputs.mac_runner == 'macos-latest'
         uses: actions/setup-go@v5
         with:
           go-version-file: standalone/go.mod
           cache-dependency-path: standalone/go.sum
 
       - name: Setup Python 3.12
-        if: !(matrix.platform_id == 'mac_arm64' && inputs.mac_runner != 'macos-latest')
+        if: matrix.platform_id != 'mac_arm64' || inputs.mac_runner == 'macos-latest'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -200,7 +200,7 @@ jobs:
         run: python packaging/bump_version.py --version "${{ needs.build-go-standalone.outputs.version }}" --code "${{ needs.build-go-standalone.outputs.version_code }}" --channel "${{ needs.build-go-standalone.outputs.channel }}"
 
       - name: Install Python dependencies (cloud runners)
-        if: !(matrix.platform_id == 'mac_arm64' && inputs.mac_runner != 'macos-latest')
+        if: matrix.platform_id != 'mac_arm64' || inputs.mac_runner == 'macos-latest'
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
@@ -218,7 +218,7 @@ jobs:
         run: python packaging/build_engine.py
 
       - name: Setup Node 22
-        if: !(matrix.platform_id == 'mac_arm64' && inputs.mac_runner != 'macos-latest')
+        if: matrix.platform_id != 'mac_arm64' || inputs.mac_runner == 'macos-latest'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
