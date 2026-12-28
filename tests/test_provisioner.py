@@ -5423,6 +5423,373 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
         self.assertEqual(len(nat_forwarded), 1)
         self.assertEqual(socket.inet_ntoa(nat_forwarded[0][16:20]), cdn_ip)
 
+    def test_windows_ipconfig_gateway_ignores_vpn_and_matches_lan_subnet(self):
+        import zhora_config as ZC
+
+        ipconfig_ru = (
+            "Настройка протокола IP для Windows\n"
+            "\n"
+            "Адаптер Ethernet Outline:\n"
+            "   IPv4-адрес. . . . . . . . . . . . : 10.255.0.2\n"
+            "   Маска подсети . . . . . . . . . . : 255.255.255.252\n"
+            "   Основной шлюз. . . . . . . . . : 10.255.0.1\n"
+            "\n"
+            "Адаптер Ethernet VirtualBox:\n"
+            "   IPv4-адрес. . . . . . . . . . . . : 192.168.56.1\n"
+            "   Маска подсети . . . . . . . . . . : 255.255.255.0\n"
+            "   Основной шлюз. . . . . . . . . : 203.0.113.1\n"
+            "\n"
+            "Адаптер беспроводной локальной сети Беспроводная сеть:\n"
+            "   IPv4-адрес. . . . . . . . . . . . : 192.168.0.8\n"
+            "   Маска подсети . . . . . . . . . . : 255.255.255.0\n"
+            "   Основной шлюз. . . . . . . . . : 192.168.0.1\n"
+        )
+        gw = ZC._parse_windows_ipconfig_gateway(ipconfig_ru, target_ip="192.168.0.3", local_ip="192.168.0.8")
+        self.assertEqual(gw, "192.168.0.1")
+
+        # Also reject public gateway on a physical-looking adapter
+        ipconfig_bad = (
+            "Windows IP Configuration\n"
+            "\n"
+            "Ethernet adapter Ethernet 2:\n"
+            "   IPv4 Address. . . . . . . . . . . : 192.168.99.2\n"
+            "   Subnet Mask . . . . . . . . . . . : 255.255.255.0\n"
+            "   Default Gateway . . . . . . . . . : 203.0.113.254\n"
+            "\n"
+            "Ethernet adapter Ethernet:\n"
+            "   IPv4 Address. . . . . . . . . . . : 192.168.0.2\n"
+            "   Subnet Mask . . . . . . . . . . . : 255.255.255.0\n"
+            "   Default Gateway . . . . . . . . . : 192.168.0.1\n"
+        )
+        self.assertEqual(
+            ZC._parse_windows_ipconfig_gateway(ipconfig_bad, target_ip="192.168.0.3", local_ip="192.168.0.2"),
+            "192.168.0.1",
+        )
+
+    def test_l2_dns_windows_nat_segments_rsc_tcp_and_clamps_syn_mss(self):
+        import socket
+        import struct
+        from provisioner.equasar import targeted_l2_dns as tl2
+
+        # 1. MSS clamp: 1460 -> 1400 with valid TCP checksum
+        syn_opts = struct.pack("!BBH", 2, 4, 1460) + b"\x01\x01\x04\x02"  # MSS=1460, NOP, NOP, SACK_OK
+        tcp_syn = struct.pack("!HHIIBBHHH", 50000, 443, 1000, 0, ((20 + len(syn_opts)) // 4) << 4, 0x02, 65535, 0, 0) + syn_opts
+        src_b = socket.inet_aton("192.168.0.2")
+        dst_b = socket.inet_aton("93.184.216.34")
+        ip_syn = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp_syn), 1, 0, 64, 6, 0, src_b, dst_b) + tcp_syn
+        clamped = tl2.clamp_ipv4_tcp_syn_mss(ip_syn, max_mss=1400)
+        self.assertEqual(struct.unpack_from("!H", clamped, 42)[0], 1400)
+        pseudo_syn = clamped[12:16] + clamped[16:20] + struct.pack("!BBH", 0, 6, len(clamped) - 20)
+        self.assertEqual(tl2._inet_checksum(pseudo_syn + clamped[20:]), 0)
+
+        # 2. RSC segmentation: 3000-byte payload -> <=1500-byte segments with advancing seq & FIN/PSH only on last
+        payload = bytes(i % 251 for i in range(3000))
+        tcp_big = struct.pack("!HHIIBBHHH", 443, 50000, 5000, 1001, 0x50, 0x19, 65535, 0, 0) + payload  # ACK|PSH|FIN
+        ip_big = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 40 + len(payload), 77, 0, 64, 6, 0, dst_b, src_b) + tcp_big
+        segs = tl2.segment_ipv4_tcp_for_mtu(ip_big, max_ip_len=1500)
+        self.assertGreaterEqual(len(segs), 3)
+        reassembled = b""
+        expected_seq = 5000
+        for idx, seg in enumerate(segs):
+            self.assertLessEqual(len(seg), 1500)
+            self.assertEqual(struct.unpack_from("!H", seg, 2)[0], len(seg))
+            self.assertEqual(tl2._inet_checksum(seg[:20]), 0)
+            pseudo = seg[12:16] + seg[16:20] + struct.pack("!BBH", 0, 6, len(seg) - 20)
+            self.assertEqual(tl2._inet_checksum(pseudo + seg[20:]), 0)
+            seg_seq = struct.unpack_from("!I", seg, 24)[0]
+            seg_flags = seg[33]
+            self.assertEqual(seg_seq, expected_seq)
+            if idx < len(segs) - 1:
+                self.assertEqual(seg_flags & (0x01 | 0x08), 0)  # no FIN/PSH before last
+                self.assertTrue(seg_flags & 0x10)  # ACK preserved
+            else:
+                self.assertEqual(seg_flags & 0x19, 0x19)  # FIN|PSH|ACK on last
+            chunk = seg[40:]
+            reassembled += chunk
+            expected_seq += len(chunk)
+        self.assertEqual(reassembled, payload)
+
+    def test_l2_dns_and_windivert_local_ntp_reply(self):
+        import ctypes
+        import socket
+        import struct
+        import threading
+        import time
+        from unittest import mock
+        from provisioner.equasar import targeted_l2_dns as tl2
+        from provisioner.equasar import windivert_dns as wd
+
+        orig_ts = b"\xee\x01\x02\x03\x04\x05\x06\x07"
+        ntp_req = bytes([0x23, 0, 6, 0xEC]) + b"\x00" * 36 + orig_ts  # LI=0, VN=4, Mode=3
+        fixed_now = 1798477000.5
+        reply = tl2.build_ntp_reply(ntp_req, now_unix=fixed_now)
+        self.assertIsNotNone(reply)
+        self.assertEqual(len(reply), 48)
+        self.assertEqual(reply[0] & 0x07, 4)  # server mode
+        self.assertEqual(reply[1], 2)  # stratum 2
+        self.assertEqual(reply[12:16], b"LOCL")
+        self.assertEqual(reply[24:32], orig_ts)
+        tx_sec = struct.unpack_from("!I", reply, 40)[0] - 2208988800
+        self.assertEqual(tx_sec, int(fixed_now))
+        self.assertIsNone(tl2.build_ntp_reply(ntp_req, now_unix=100.0))  # refuse bogus 1970 clock
+        self.assertIsNone(tl2.build_ntp_reply(b"\x24" + b"\x00" * 47, now_unix=fixed_now))  # ignore non-client
+
+        # Verify WinDivert reply matches byte-for-byte
+        self.assertEqual(wd.build_ntp_reply(ntp_req, now_unix=fixed_now), reply)
+
+        # 1. TargetedL2DnsInterceptor answers UDP:123 locally
+        pc_mac = bytes.fromhex("aabbccddeeff")
+        speaker_mac = bytes.fromhex("3c0b4f908704")
+        l2_logs = []
+        l2 = tl2.TargetedL2DnsInterceptor(
+            target_ip="192.168.0.3",
+            local_ip="192.168.0.8",
+            gateway_ip="192.168.0.1",
+            dns_handler=lambda q, cip, dip: b"",
+            target_mac="3c:0b:4f:90:87:04",
+            log_fn=l2_logs.append,
+        )
+        l2._pc_mac = pc_mac
+        l2._pc_ip_bytes = socket.inet_aton("192.168.0.8")
+        l2._gateway_ip_bytes = socket.inet_aton("192.168.0.1")
+        l2._gateway_mac = bytes.fromhex("74fece112233")
+        raw_ntp_ip = wd.build_ipv4_udp_packet("192.168.0.3", "93.158.134.123", 40123, 123, ntp_req, ip_id=5)
+        eth_ntp = pc_mac + speaker_mac + struct.pack("!H", tl2.ETHERTYPE_IPV4) + raw_ntp_ip
+        sent_l2 = []
+        with mock.patch.object(l2, "_write_frame", side_effect=lambda f: (sent_l2.append(f), True)[1]):
+            l2._handle_frame(eth_ntp)
+        self.assertEqual(len(sent_l2), 1)
+        f = sent_l2[0]
+        self.assertEqual(f[0:6], speaker_mac)
+        self.assertEqual(socket.inet_ntoa(f[26:30]), "93.158.134.123")
+        self.assertEqual(socket.inet_ntoa(f[30:34]), "192.168.0.3")
+        sp, dp, ulen = struct.unpack_from("!HHH", f, 34)
+        self.assertEqual((sp, dp, ulen), (123, 40123, 56))
+        self.assertEqual(f[42 + 24 : 42 + 32], orig_ts)
+        self.assertTrue(any("served local NTP time" in ln for ln in l2_logs))
+
+        # 2. WinDivertHotspotDnsInterceptor answers UDP:123 locally on NETWORK_FORWARD
+        flt = wd.build_hotspot_fwd_filter(["213.180.193.230"])
+        self.assertIn("udp.DstPort == 123", flt)
+        pkt_wd_ntp = wd.build_ipv4_udp_packet("192.168.137.11", "93.158.134.123", 41234, 123, ntp_req)
+        queues = {2001: [], 2002: [pkt_wd_ntp]}
+        sent_wd = []
+        done = threading.Event()
+
+        class FakeDll:
+            def WinDivertOpen(self, filt, layer, priority, flags):
+                return 2001 if layer == wd.WINDIVERT_LAYER_NETWORK else 2002
+
+            def WinDivertRecv(self, handle, buf, buf_len, recv_len_ptr, addr_ptr):
+                q = queues.get(handle)
+                if q:
+                    raw = q.pop(0)
+                    ctypes.memmove(buf, raw, len(raw))
+                    recv_len_ptr._obj.value = len(raw)
+                    addr_ptr._obj.Data.Network.IfIdx = 10
+                    return 1
+                time.sleep(0.05)
+                return 0
+
+            def WinDivertHelperCalcChecksums(self, buf, length, addr_ptr, flags):
+                return 1
+
+            def WinDivertSend(self, handle, buf, length, send_len_ptr, addr_ptr):
+                sent_wd.append((handle, int(addr_ptr._obj.Data.Network.IfIdx), ctypes.string_at(buf, length)))
+                send_len_ptr._obj.value = length
+                done.set()
+                return 1
+
+            def WinDivertShutdown(self, handle, how):
+                return 1
+
+            def WinDivertClose(self, handle):
+                return 1
+
+        wd_logs = []
+        wdi = wd.WinDivertHotspotDnsInterceptor(dns_handler=lambda q, cip, dip: b"", log_fn=wd_logs.append)
+        with (
+            mock.patch.object(wd, "_is_windows", return_value=True),
+            mock.patch.object(wd, "load_windivert", return_value=FakeDll()),
+            mock.patch.object(wd, "find_ipv4_interface_index", return_value=20),
+            mock.patch.object(wd, "_resolve_real_quasar_ipv4s", return_value=["213.180.193.230"]),
+            mock.patch.object(wd, "_ensure_hotspot_firewall_rule", return_value=True),
+            mock.patch.object(wd, "_remove_hotspot_firewall_rule"),
+        ):
+            self.assertTrue(wdi.start())
+            self.assertTrue(done.wait(timeout=3.0))
+            wdi.stop()
+        self.assertEqual(len(sent_wd), 1)
+        self.assertEqual(sent_wd[0][1], 20)
+        raw_out = sent_wd[0][2]
+        self.assertEqual(socket.inet_ntoa(raw_out[12:16]), "93.158.134.123")
+        self.assertEqual(socket.inet_ntoa(raw_out[16:20]), "192.168.137.11")
+        self.assertEqual(raw_out[28 + 24 : 28 + 32], orig_ts)
+        self.assertTrue(any("served local NTP time" in ln for ln in wd_logs))
+
+    def test_equasar_dns_forward_uses_gateway_cache_and_getaddrinfo_fallback(self):
+        import socket
+        from unittest import mock
+
+        eq_path = Path(__file__).resolve().parent.parent / "provisioner" / "equasar" / "equasar_server.py"
+        spec = importlib.util.spec_from_file_location("test_eq_dns_fwd_mod", str(eq_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def make_query(txid, name):
+            labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in name.split("."))
+            return txid + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + labels + b"\x00\x00\x01\x00\x01"
+
+        q1 = make_query(b"\x11\x22", "oauth.yandex.ru")
+        q2 = make_query(b"\x33\x44", "oauth.yandex.ru")
+        fake_resp = q1[:2] + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + q1[12:] + b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x5d\x9e\x86\x01"
+        sent_to = []
+
+        class FakeUdpSock:
+            def settimeout(self, _t):
+                pass
+
+            def sendto(self, _data, addr):
+                sent_to.append(addr)
+
+            def recvfrom(self, _n):
+                return fake_resp, sent_to[-1]
+
+            def close(self):
+                pass
+
+        with (
+            mock.patch.object(mod.sys, "platform", "win32"),
+            mock.patch.object(mod, "_ACTIVE_GATEWAY_IP", "192.168.0.1"),
+            mock.patch.object(mod, "local_ips", return_value=["192.168.0.8"]),
+            mock.patch.object(mod, "_DNS_FWD_CACHE", {}),
+            mock.patch.object(mod.socket, "socket", return_value=FakeUdpSock()),
+        ):
+            r1 = mod._dns_forward(q1)
+            r2 = mod._dns_forward(q2)
+        self.assertEqual(sent_to, [("192.168.0.1", 53)])  # gateway tried first and cached!
+        self.assertEqual(r1[:2], b"\x11\x22")
+        self.assertEqual(r2[:2], b"\x33\x44")
+        self.assertEqual(r2[2:], fake_resp[2:])
+
+        # Fallback to socket.getaddrinfo when all UDP upstreams fail
+        class DeadUdpSock:
+            def settimeout(self, _t):
+                pass
+
+            def sendto(self, _data, _addr):
+                raise OSError("network unreachable")
+
+            def recvfrom(self, _n):
+                raise OSError("timeout")
+
+            def close(self):
+                pass
+
+        q3 = make_query(b"\x55\x66", "example.org")
+        with (
+            mock.patch.object(mod.sys, "platform", "win32"),
+            mock.patch.object(mod, "_ACTIVE_GATEWAY_IP", "192.168.0.1"),
+            mock.patch.object(mod, "local_ips", return_value=["192.168.0.8"]),
+            mock.patch.object(mod, "_DNS_FWD_CACHE", {}),
+            mock.patch.object(mod.socket, "socket", return_value=DeadUdpSock()),
+            mock.patch.object(
+                mod.socket,
+                "getaddrinfo",
+                return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+            ),
+        ):
+            r3 = mod._dns_forward(q3)
+        self.assertIsNotNone(r3)
+        self.assertEqual(r3[:2], b"\x55\x66")
+        self.assertIn(socket.inet_aton("93.184.216.34"), r3)
+
+    def test_equasar_superseded_stop_preserves_shared_resources(self):
+        from unittest import mock
+        from provisioner.equasar import targeted_l2_dns as tl2
+        from provisioner.equasar import targeted_rdnss as tr
+        from provisioner.equasar import windivert_dns as wd
+
+        # 1. RDNSS keep_shared=True skips wipe RA and ULA removal
+        rd_logs = []
+        rd = tr.TargetedRdnssAdvertiser(target_ip="192.168.0.3", local_ip="192.168.0.8", log_fn=rd_logs.append)
+        rd._started = True
+        rd._sock = mock.Mock()
+        rd._ula_added = True
+        with (
+            mock.patch.object(rd, "_broadcast_targets") as m_bcast,
+            mock.patch.object(tr, "remove_ula_aliases") as m_rm_ula,
+        ):
+            rd.stop(keep_shared=True)
+        m_bcast.assert_not_called()
+        m_rm_ula.assert_not_called()
+        self.assertTrue(any("superseded" in ln for ln in rd_logs))
+
+        # 2. WinDivert keep_firewall_rule=True skips deleting firewall rule
+        wdi = wd.WinDivertHotspotDnsInterceptor(dns_handler=lambda q, c, d: b"", log_fn=lambda _m: None)
+        wdi._started = True
+        wdi._fw_added = True
+        with mock.patch.object(wd, "_remove_hotspot_firewall_rule") as m_rm_fw:
+            wdi.stop(keep_firewall_rule=True)
+        m_rm_fw.assert_not_called()
+
+        # 3. L2-DNS restore_arp=False skips sending restore ARP frames
+        l2_logs = []
+        l2 = tl2.TargetedL2DnsInterceptor(
+            target_ip="192.168.0.3",
+            local_ip="192.168.0.8",
+            gateway_ip="192.168.0.1",
+            dns_handler=lambda q, c, d: b"",
+            log_fn=l2_logs.append,
+        )
+        l2._started = True
+        with mock.patch.object(l2, "_send_restore_arp") as m_restore:
+            l2.stop(restore_arp=False)
+        m_restore.assert_not_called()
+        self.assertTrue(any("superseded" in ln for ln in l2_logs))
+
+    def test_poll_adb_requires_real_adb_handshake(self):
+        from unittest import mock
+
+        ctrl = ZPROV.RootStandController()
+        ctrl._running = True
+        ctrl._adb_detected = False
+        ctrl._stop_event.clear()
+
+        class FakeAdbClient:
+            attempts = 0
+
+            def __init__(self, _ip, port=5555, timeout=3.0):
+                self.port = port
+
+            def connect(self):
+                FakeAdbClient.attempts += 1
+                if FakeAdbClient.attempts == 1:
+                    raise RuntimeError("not adb")
+
+            def close(self):
+                pass
+
+        wait_calls = []
+
+        def fake_wait(secs):
+            wait_calls.append(secs)
+            if len(wait_calls) >= 2:
+                ctrl._stop_event.set()
+            return ctrl._stop_event.is_set()
+
+        with (
+            mock.patch.object(ctrl, "_is_factory_ota_in_progress", return_value=False),
+            mock.patch.object(ctrl, "_extract_client_ips", return_value=[]),
+            mock.patch.object(ZPROV, "_tcp_open", return_value=True),
+            mock.patch.object(ZPROV, "AdbTcpClient", FakeAdbClient),
+            mock.patch.object(ctrl._stop_event, "wait", side_effect=fake_wait),
+        ):
+            ctrl._poll_adb("192.168.0.3")
+        self.assertEqual(FakeAdbClient.attempts, 2)
+        self.assertTrue(ctrl._adb_detected)
+        self.assertEqual(ctrl._detected_ip, "192.168.0.3")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -116,6 +116,142 @@ def _inet_checksum(data: bytes) -> int:
     return (~total) & 0xFFFF
 
 
+def _unix_to_ntp_bytes(t: float) -> bytes:
+    sec = int(t) + 2208988800
+    frac = int((t - int(t)) * (1 << 32)) & 0xFFFFFFFF
+    return struct.pack("!II", sec & 0xFFFFFFFF, frac)
+
+
+def build_ntp_reply(req_payload: bytes, now_unix: float | None = None) -> bytes | None:
+    """Build a 48-byte RFC 5905 NTPv4 server reply (mode=4) for a client request (mode=3)."""
+    if not req_payload or len(req_payload) < 48:
+        return None
+    if (req_payload[0] & 0x07) != 3:
+        return None
+    ts = time.time() if now_unix is None else float(now_unix)
+    if ts < 1700000000.0:
+        return None
+    vn = (req_payload[0] >> 3) & 0x07
+    if vn not in (3, 4):
+        vn = 4
+    flags = (0 << 6) | (vn << 3) | 4
+    poll = req_payload[2] or 6
+    hdr = struct.pack("!BBBbII4s", flags, 2, poll, -20, 0, 0x00000100, b"LOCL")
+    ref_ts = _unix_to_ntp_bytes(ts - 1.0)
+    orig_ts = req_payload[40:48]
+    rx_ts = _unix_to_ntp_bytes(ts)
+    tx_ts = _unix_to_ntp_bytes(ts)
+    return hdr + ref_ts + orig_ts + rx_ts + tx_ts
+
+
+def clamp_ipv4_tcp_syn_mss(ip_pkt: bytes, max_mss: int = 1400) -> bytes:
+    """Clamp TCP SYN MSS option to <= max_mss and recompute TCP checksum."""
+    if not ip_pkt or len(ip_pkt) < 40:
+        return ip_pkt
+    if (ip_pkt[0] >> 4) != 4 or ip_pkt[9] != 6:
+        return ip_pkt
+    ihl = (ip_pkt[0] & 0x0F) * 4
+    if ihl < 20 or len(ip_pkt) < ihl + 20:
+        return ip_pkt
+    total_len = struct.unpack("!H", ip_pkt[2:4])[0]
+    if total_len < ihl + 20 or total_len > len(ip_pkt):
+        return ip_pkt
+    if (struct.unpack("!H", ip_pkt[6:8])[0] & 0x1FFF) != 0:
+        return ip_pkt
+    tcp_hdr_len = ((ip_pkt[ihl + 12] >> 4) & 0x0F) * 4
+    tcp_flags = ip_pkt[ihl + 13]
+    if tcp_hdr_len <= 20 or (tcp_flags & 0x02) == 0 or ihl + tcp_hdr_len > total_len:
+        return ip_pkt
+
+    buf = bytearray(ip_pkt[:total_len])
+    opt_pos = ihl + 20
+    opt_end = ihl + tcp_hdr_len
+    changed = False
+    while opt_pos < opt_end:
+        kind = buf[opt_pos]
+        if kind == 0:
+            break
+        if kind == 1:
+            opt_pos += 1
+            continue
+        if opt_pos + 1 >= opt_end:
+            break
+        opt_len = buf[opt_pos + 1]
+        if opt_len < 2 or opt_pos + opt_len > opt_end:
+            break
+        if kind == 2 and opt_len == 4:
+            cur_mss = struct.unpack_from("!H", buf, opt_pos + 2)[0]
+            if cur_mss > max_mss:
+                struct.pack_into("!H", buf, opt_pos + 2, int(max_mss) & 0xFFFF)
+                changed = True
+            break
+        opt_pos += opt_len
+
+    if not changed:
+        return ip_pkt
+    struct.pack_into("!H", buf, ihl + 16, 0)
+    l4_len = total_len - ihl
+    pseudo = bytes(buf[12:16]) + bytes(buf[16:20]) + struct.pack("!BBH", 0, 6, l4_len)
+    tcp_csum = _inet_checksum(pseudo + bytes(buf[ihl:total_len]))
+    struct.pack_into("!H", buf, ihl + 16, tcp_csum)
+    return bytes(buf)
+
+
+def segment_ipv4_tcp_for_mtu(ip_pkt: bytes, max_ip_len: int = 1500) -> list[bytes]:
+    """Segment RSC/LRO-coalesced IPv4 TCP packets larger than max_ip_len into MTU-safe frames."""
+    if not ip_pkt or len(ip_pkt) <= max_ip_len:
+        return [ip_pkt]
+    if len(ip_pkt) < 40 or (ip_pkt[0] >> 4) != 4 or ip_pkt[9] != 6:
+        return [ip_pkt]
+    ihl = (ip_pkt[0] & 0x0F) * 4
+    if ihl < 20 or len(ip_pkt) < ihl + 20:
+        return [ip_pkt]
+    total_len = struct.unpack("!H", ip_pkt[2:4])[0]
+    if total_len < ihl + 20 or total_len > len(ip_pkt):
+        return [ip_pkt]
+    if (struct.unpack("!H", ip_pkt[6:8])[0] & 0x1FFF) != 0:
+        return [ip_pkt]
+    if total_len <= max_ip_len:
+        return [ip_pkt[:total_len]]
+    tcp_hdr_len = ((ip_pkt[ihl + 12] >> 4) & 0x0F) * 4
+    if tcp_hdr_len < 20 or ihl + tcp_hdr_len >= total_len:
+        return [ip_pkt]
+
+    hdr_len = ihl + tcp_hdr_len
+    payload = ip_pkt[hdr_len:total_len]
+    if not payload:
+        return [ip_pkt]
+    max_chunk = max(64, (max_ip_len - hdr_len) & ~7)
+    orig_ip_id = struct.unpack_from("!H", ip_pkt, 4)[0]
+    orig_seq = struct.unpack_from("!I", ip_pkt, ihl + 4)[0]
+    orig_flags = ip_pkt[ihl + 13]
+
+    segments: list[bytes] = []
+    off = 0
+    idx = 0
+    total_payload = len(payload)
+    while off < total_payload:
+        chunk = payload[off : off + max_chunk]
+        is_last = (off + len(chunk)) >= total_payload
+        seg = bytearray(ip_pkt[:hdr_len]) + bytearray(chunk)
+        seg_total = len(seg)
+        struct.pack_into("!H", seg, 2, seg_total)
+        struct.pack_into("!H", seg, 4, (orig_ip_id + idx) & 0xFFFF)
+        struct.pack_into("!I", seg, ihl + 4, (orig_seq + off) & 0xFFFFFFFF)
+        if not is_last:
+            seg[ihl + 13] = orig_flags & ~(0x01 | 0x08)  # clear FIN & PSH until final segment
+        struct.pack_into("!H", seg, 10, 0)
+        struct.pack_into("!H", seg, 10, _inet_checksum(bytes(seg[:ihl])))
+        struct.pack_into("!H", seg, ihl + 16, 0)
+        l4_len = seg_total - ihl
+        pseudo = bytes(seg[12:16]) + bytes(seg[16:20]) + struct.pack("!BBH", 0, 6, l4_len)
+        struct.pack_into("!H", seg, ihl + 16, _inet_checksum(pseudo + bytes(seg[ihl:seg_total])))
+        segments.append(bytes(seg))
+        off += len(chunk)
+        idx += 1
+    return segments
+
+
 def build_arp_request(
     dst_mac: bytes,
     src_mac: bytes,
@@ -795,6 +931,7 @@ class _WindowsSpeakerNat:
         self._next_icmp_id = _WIN_NAT_ICMP_ID_MIN
         self._logged_outbound = False
         self._logged_inbound = False
+        self._logged_rsc_segment = False
         self._started = False
         self._stopped = False
 
@@ -874,11 +1011,14 @@ class _WindowsSpeakerNat:
                     orig_src_port,
                     ts,
                 )
-            return rewrite_ipv4_l4_nat(
+            rewritten = rewrite_ipv4_l4_nat(
                 ip_pkt,
                 new_src_ip=self._pc_ip_bytes,
                 new_src_port=mapped_port,
             )
+            if rewritten is not None and proto == 6:
+                rewritten = clamp_ipv4_tcp_syn_mss(rewritten, max_mss=1400)
+            return rewritten
 
         if proto == 1:
             if total_len < ihl + 8 or ip_pkt[ihl] != 8:
@@ -1033,8 +1173,19 @@ class _WindowsSpeakerNat:
             tmac = self._get_target_mac()
             if not tmac or len(tmac) != 6:
                 continue
-            eth_frame = tmac + self._pc_mac + struct.pack("!H", ETHERTYPE_IPV4) + rewritten
-            if self._write_frame(eth_frame) and not self._logged_inbound:
+            segments = segment_ipv4_tcp_for_mtu(rewritten, max_ip_len=1500)
+            if len(segments) > 1 and not self._logged_rsc_segment:
+                self._logged_rsc_segment = True
+                self._log(
+                    f"[l2-dns] {self._ts()} NAT RSC-segmented inbound TCP "
+                    f"({len(rewritten)}B -> {len(segments)} frames)"
+                )
+            tx_ok = True
+            for seg in segments:
+                eth_frame = tmac + self._pc_mac + struct.pack("!H", ETHERTYPE_IPV4) + seg
+                if not self._write_frame(eth_frame):
+                    tx_ok = False
+            if tx_ok and not self._logged_inbound:
                 self._logged_inbound = True
                 try:
                     proto = raw_pkt[9]
@@ -1175,6 +1326,7 @@ class TargetedL2DnsInterceptor:
         self._last_ip_log_ts: dict[str, float] = {}
         self._last_tx_err_ts = 0.0
         self._last_quasar_rst_log_ts = 0.0
+        self._logged_ntp_reply = False
         self._blocked_quasar_ip_bytes: set[bytes] = set()
         self._win_nat: _WindowsSpeakerNat | None = None
         self._started = False
@@ -1465,6 +1617,29 @@ class TargetedL2DnsInterceptor:
                     else:
                         self._reply_dns_worker(dns_query, tmac, src_ip, dst_ip, src_port)
                     return
+            if dst_port == 123 and udp_len >= 56:
+                ntp_end = min(len(frame), udp_off + udp_len)
+                ntp_req = frame[udp_off + 8 : ntp_end]
+                ntp_resp = build_ntp_reply(ntp_req)
+                if ntp_resp:
+                    src_ip = socket.inet_ntoa(src_ip_b)
+                    dst_ip = socket.inet_ntoa(dst_ip_b)
+                    ntp_frame = build_l2_udp_reply(
+                        dst_mac=tmac,
+                        src_mac=self._pc_mac,
+                        src_ip=dst_ip,
+                        dst_ip=src_ip,
+                        src_port=123,
+                        dst_port=src_port,
+                        payload=ntp_resp,
+                        ip_id=self._next_ip_id(),
+                    )
+                    if self._write_frame(ntp_frame) and not self._logged_ntp_reply:
+                        self._logged_ntp_reply = True
+                        self._log(
+                            f"[l2-dns] {self._ts()} served local NTP time to {src_ip} (for {dst_ip}:123)"
+                        )
+                    return
 
         # Block direct speaker TCP:80/443 to real quasar/scbh IPs so cached DNS cannot bypass eQuasar
         if (
@@ -1729,6 +1904,12 @@ class TargetedL2DnsInterceptor:
         if not _TD._is_ipv4(self.local_ip) or not _TD._is_ipv4(self.gateway_ip):
             self._log("[!] [l2-dns] некорректный local_ip/gateway_ip")
             return False
+        if not _TD._same_slash24(self.local_ip, self.gateway_ip) or self.gateway_ip == self.local_ip:
+            fallback_gw = self.local_ip.rsplit(".", 1)[0] + ".1"
+            self._log(
+                f"[!] [l2-dns] шлюз {self.gateway_ip} не в подсети local_ip {self.local_ip} -> использую {fallback_gw}"
+            )
+            self.gateway_ip = fallback_gw
 
         wpcap = None
         if backend == "windows":
@@ -1859,7 +2040,7 @@ class TargetedL2DnsInterceptor:
         )
         return True
 
-    def stop(self) -> None:
+    def stop(self, restore_arp: bool = True) -> None:
         with self._state_lock:
             if self._stopped or not self._started:
                 return
@@ -1884,7 +2065,8 @@ class TargetedL2DnsInterceptor:
         if a_thr is not None:
             a_thr.join(timeout=1.5)
 
-        self._send_restore_arp()
+        if restore_arp:
+            self._send_restore_arp()
 
         with self._write_lock:
             fd = self._bpf_fd
@@ -1915,4 +2097,7 @@ class TargetedL2DnsInterceptor:
                 pool.shutdown(wait=False, cancel_futures=True)
             except Exception:
                 pass
-        self._log("[l2-dns] остановлен (ARP колонки восстановлен)")
+        if restore_arp:
+            self._log("[l2-dns] остановлен (ARP колонки восстановлен)")
+        else:
+            self._log("[l2-dns] остановлен (superseded — ARP/ресурсы сохранены)")

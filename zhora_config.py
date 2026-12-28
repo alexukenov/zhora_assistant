@@ -808,6 +808,79 @@ def _parse_windows_ipconfig_lan_ip(decoded_text: str, target_ip: str = "") -> st
     return candidates[0][1]
 
 
+def _parse_windows_ipconfig_gateway(decoded_text: str, target_ip: str = "", local_ip: str = "") -> str:
+    """Pick the best physical LAN RFC1918 default gateway from decoded Windows `ipconfig` output."""
+    sections: list[tuple[str, list[str]]] = []
+    cur_header = ""
+    cur_lines: list[str] = []
+    for raw_line in (decoded_text or "").splitlines():
+        line = raw_line.rstrip()
+        if not line.strip():
+            continue
+        if not line[0].isspace() and line.strip().endswith(":"):
+            header = line.strip()
+            low_h = header.lower()
+            if cur_header:
+                sections.append((cur_header, cur_lines))
+            if "windows ip configuration" in low_h or "настройка протокола ip" in low_h:
+                cur_header = ""
+                cur_lines = []
+            else:
+                cur_header = header
+                cur_lines = []
+        elif cur_header:
+            cur_lines.append(line)
+    if cur_header:
+        sections.append((cur_header, cur_lines))
+
+    local_prefix = ""
+    loc = (local_ip or "").strip()
+    if _is_rfc1918_ipv4(loc):
+        local_prefix = ".".join(loc.split(".")[:3]) + "."
+    target_prefix = ""
+    t = (target_ip or "").strip()
+    if _is_rfc1918_ipv4(t):
+        target_prefix = ".".join(t.split(".")[:3]) + "."
+
+    candidates: list[tuple[int, str]] = []
+    for header, lines in sections:
+        if _WIN_VIRTUAL_ADAPTER_RE.search(header):
+            continue
+        body = "\n".join(lines)
+        m_ip = re.search(r"(?:IPv4 Address|IPv4-адрес|IP Address)[^:]*:\s*(\d{1,3}(?:\.\d{1,3}){3})", body, re.I)
+        if not m_ip:
+            continue
+        ipv4 = m_ip.group(1)
+        if not _is_rfc1918_ipv4(ipv4):
+            continue
+        m_mask = re.search(r"(?:Subnet Mask|Маска подсети)[^:]*:\s*(\d{1,3}(?:\.\d{1,3}){3})", body, re.I)
+        mask = m_mask.group(1) if m_mask else ""
+        if mask in ("255.255.255.252", "255.255.255.255"):
+            continue
+        m_gw = re.search(r"(?:Default Gateway|Основной шлюз)[^:]*:\s*(\d{1,3}(?:\.\d{1,3}){3})", body, re.I)
+        if not m_gw:
+            continue
+        gw = m_gw.group(1)
+        if not _is_rfc1918_ipv4(gw) or _is_vpn_or_bogus_ipv4(gw):
+            continue
+        own_prefix = ".".join(ipv4.split(".")[:3]) + "."
+        score = 0
+        if local_prefix and gw.startswith(local_prefix):
+            score += 8
+        if target_prefix and gw.startswith(target_prefix):
+            score += 4
+        if gw.startswith(own_prefix):
+            score += 4
+        if _WIN_LAN_ADAPTER_RE.search(header):
+            score += 1
+        candidates.append((score, gw))
+
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
 def detect_lan_ip(target_ip: str = "") -> str:
     """Detect this computer's primary LAN IPv4 address, preferring RFC1918 over VPN TUN."""
     t = (target_ip or "").strip()
@@ -946,9 +1019,10 @@ def detect_gateway_ip(target_ip: str = "") -> str:
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             decoded_out = _decode_windows_oem(res.stdout or b"")
-            for m in re.finditer(r"(?:Default Gateway|Основной шлюз)[^:]*:\s*(\d{1,3}(?:\.\d{1,3}){3})", decoded_out):
-                if _is_ipv4(m.group(1)):
-                    return m.group(1)
+            lan_hint = detect_lan_ip(target_ip)
+            win_gw = _parse_windows_ipconfig_gateway(decoded_out, target_ip=target_ip, local_ip=lan_hint)
+            if win_gw:
+                return win_gw
     except Exception:
         pass
 

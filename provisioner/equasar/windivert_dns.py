@@ -22,6 +22,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -260,6 +261,58 @@ def parse_ipv4_udp_dns(packet: bytes) -> tuple[str, str, int, int, bytes] | None
     return (src_ip, dst_ip, src_port, dst_port, payload)
 
 
+def _unix_to_ntp_bytes(t: float) -> bytes:
+    sec = int(t) + 2208988800
+    frac = int((t - int(t)) * (1 << 32)) & 0xFFFFFFFF
+    return struct.pack("!II", sec & 0xFFFFFFFF, frac)
+
+
+def build_ntp_reply(req_payload: bytes, now_unix: float | None = None) -> bytes | None:
+    """Build a 48-byte RFC 5905 NTPv4 server reply (mode=4) for a client request (mode=3)."""
+    if not req_payload or len(req_payload) < 48:
+        return None
+    if (req_payload[0] & 0x07) != 3:
+        return None
+    ts = time.time() if now_unix is None else float(now_unix)
+    if ts < 1700000000.0:
+        return None
+    vn = (req_payload[0] >> 3) & 0x07
+    if vn not in (3, 4):
+        vn = 4
+    flags = (0 << 6) | (vn << 3) | 4
+    poll = req_payload[2] or 6
+    hdr = struct.pack("!BBBbII4s", flags, 2, poll, -20, 0, 0x00000100, b"LOCL")
+    ref_ts = _unix_to_ntp_bytes(ts - 1.0)
+    orig_ts = req_payload[40:48]
+    rx_ts = _unix_to_ntp_bytes(ts)
+    tx_ts = _unix_to_ntp_bytes(ts)
+    return hdr + ref_ts + orig_ts + rx_ts + tx_ts
+
+
+def parse_ipv4_udp_ntp(packet: bytes) -> tuple[str, str, int, int, bytes] | None:
+    """Parse a raw IPv4+UDP packet targeting NTP port 123; return (src_ip, dst_ip, src_port, dst_port, payload)."""
+    if not packet or len(packet) < 28 + 48:
+        return None
+    ver_ihl = packet[0]
+    if (ver_ihl >> 4) != 4:
+        return None
+    ihl = (ver_ihl & 0x0F) * 4
+    if ihl < 20 or len(packet) < ihl + 8:
+        return None
+    if packet[9] != 17:
+        return None
+    src_ip = socket.inet_ntoa(packet[12:16])
+    dst_ip = socket.inet_ntoa(packet[16:20])
+    src_port, dst_port, udp_len = struct.unpack("!HHH", packet[ihl : ihl + 6])
+    if dst_port != 123 or udp_len < 56:
+        return None
+    ntp_end = min(len(packet), ihl + udp_len)
+    payload = packet[ihl + 8 : ntp_end]
+    if len(payload) < 48:
+        return None
+    return (src_ip, dst_ip, src_port, dst_port, payload)
+
+
 def parse_ipv4_tcp(packet: bytes) -> tuple[str, str, int, int, int, int, int, int] | None:
     """Parse a raw IPv4+TCP packet; return (src_ip, dst_ip, src_port, dst_port, seq, ack, flags, payload_len)."""
     if not packet or len(packet) < 40:
@@ -429,6 +482,7 @@ def build_hotspot_fwd_filter(quasar_ips: Iterable[str] = ()) -> str:
     doh_clause = " or ".join(f"ip.DstAddr == {ip}" for ip in _DOH_DNS_IPS)
     clauses = [
         "udp.DstPort == 53",
+        "udp.DstPort == 123",
         "tcp.DstPort == 53",
         "tcp.DstPort == 853",
         f"((tcp.DstPort == 443 or udp.DstPort == 443) and ({doh_clause}))",
@@ -536,6 +590,7 @@ class WinDivertHotspotDnsInterceptor:
         self._hotspot_if_idx = 0
         self._hotspot_sub_if_idx = 0
         self._logged_fwd_reply = False
+        self._logged_ntp_reply = False
         self._guard_block_count = 0
         self._guard_doq_count = 0
 
@@ -639,6 +694,89 @@ class WinDivertHotspotDnsInterceptor:
                 f"[windivert-dns] {self._ts()} blocked direct hotspot TCP "
                 f"{src_ip}:{src_port} -> {dst_ip}:{dst_port} (sent RST)"
             )
+
+    def _send_ntp_reply(
+        self,
+        if_idx: int,
+        src_ip: str,
+        dst_ip: str,
+        src_port: int,
+        ntp_payload: bytes,
+    ) -> None:
+        try:
+            resp = build_ntp_reply(ntp_payload)
+            if not resp:
+                return
+            tx_if_idx, tx_sub_if_idx = self._resolve_hotspot_if_idx(fallback_if_idx=if_idx)
+            if tx_if_idx == if_idx:
+                refreshed = find_ipv4_interface_index(_HOTSPOT_GW_IP)
+                if refreshed > 0:
+                    with self._state_lock:
+                        self._hotspot_if_idx = refreshed
+                        self._hotspot_sub_if_idx = 0
+                    tx_if_idx, tx_sub_if_idx = refreshed, 0
+            pkt = build_ipv4_udp_packet(
+                src_ip=dst_ip,
+                dst_ip=src_ip,
+                src_port=123,
+                dst_port=src_port,
+                payload=resp,
+                ip_id=self._next_ip_id(),
+            )
+            pkt_buf = ctypes.create_string_buffer(pkt, len(pkt))
+            reply_addr = WinDivertAddress()
+            reply_addr.Layer = WINDIVERT_LAYER_NETWORK_FORWARD
+            reply_addr.Outbound = 1
+            reply_addr.Impostor = 1
+            reply_addr.Data.Network.IfIdx = tx_if_idx
+            reply_addr.Data.Network.SubIfIdx = tx_sub_if_idx
+
+            dll = self._dll
+            if dll is None:
+                return
+            dll.WinDivertHelperCalcChecksums(pkt_buf, len(pkt), ctypes.byref(reply_addr), 0)
+            sent_len = ctypes.c_uint(0)
+            ok = False
+            with self._send_lock:
+                if _is_valid_handle(self._h_fwd):
+                    ok = bool(
+                        dll.WinDivertSend(
+                            self._h_fwd,
+                            pkt_buf,
+                            len(pkt),
+                            ctypes.byref(sent_len),
+                            ctypes.byref(reply_addr),
+                        )
+                    )
+                if not ok and _is_valid_handle(self._h_net):
+                    fb_addr = WinDivertAddress()
+                    fb_addr.Layer = WINDIVERT_LAYER_NETWORK
+                    fb_addr.Outbound = 1
+                    fb_addr.Impostor = 1
+                    fb_addr.Data.Network.IfIdx = tx_if_idx
+                    fb_addr.Data.Network.SubIfIdx = tx_sub_if_idx
+                    dll.WinDivertHelperCalcChecksums(pkt_buf, len(pkt), ctypes.byref(fb_addr), 0)
+                    ok = bool(
+                        dll.WinDivertSend(
+                            self._h_net,
+                            pkt_buf,
+                            len(pkt),
+                            ctypes.byref(sent_len),
+                            ctypes.byref(fb_addr),
+                        )
+                    )
+            if ok:
+                should_log = False
+                with self._state_lock:
+                    if not self._logged_ntp_reply:
+                        self._logged_ntp_reply = True
+                        should_log = True
+                if should_log:
+                    self._log(
+                        f"[windivert-dns] {self._ts()} served local NTP time to {src_ip} (for {dst_ip}:123)"
+                    )
+        except Exception as exc:
+            self._log(f"[!] [windivert-dns] NTP reply error ({src_ip} -> {dst_ip}:123): {exc}")
 
     def _reply_worker(
         self,
@@ -784,6 +922,28 @@ class WinDivertHotspotDnsInterceptor:
             parsed = parse_ipv4_udp_dns(raw_pkt)
             if not parsed:
                 if layer == WINDIVERT_LAYER_NETWORK_FORWARD:
+                    parsed_ntp = parse_ipv4_udp_ntp(raw_pkt)
+                    if parsed_ntp is not None:
+                        ntp_src_ip, ntp_dst_ip, ntp_src_port, _ntp_dst_port, ntp_payload = parsed_ntp
+                        pool = self._pool
+                        if pool is not None:
+                            pool.submit(
+                                self._send_ntp_reply,
+                                if_idx,
+                                ntp_src_ip,
+                                ntp_dst_ip,
+                                ntp_src_port,
+                                ntp_payload,
+                            )
+                        else:
+                            self._send_ntp_reply(
+                                if_idx,
+                                ntp_src_ip,
+                                ntp_dst_ip,
+                                ntp_src_port,
+                                ntp_payload,
+                            )
+                        continue
                     parsed_tcp = parse_ipv4_tcp(raw_pkt)
                     if parsed_tcp is not None:
                         pool = self._pool
@@ -888,6 +1048,7 @@ class WinDivertHotspotDnsInterceptor:
             self._hotspot_if_idx = hotspot_if_idx
             self._hotspot_sub_if_idx = 0
             self._logged_fwd_reply = False
+            self._logged_ntp_reply = False
             self._guard_block_count = 0
             self._guard_doq_count = 0
             self._fw_added = fw_ok
@@ -917,7 +1078,7 @@ class WinDivertHotspotDnsInterceptor:
         )
         return True
 
-    def stop(self) -> None:
+    def stop(self, keep_firewall_rule: bool = False) -> None:
         with self._state_lock:
             if self._stopped or not self._started:
                 return
@@ -957,7 +1118,7 @@ class WinDivertHotspotDnsInterceptor:
                     except Exception:
                         pass
 
-        if fw_added:
+        if fw_added and not keep_firewall_rule:
             _remove_hotspot_firewall_rule(self._log)
 
         if pool is not None:

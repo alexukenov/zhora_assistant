@@ -2429,6 +2429,23 @@ class RootStandController:
                 active = False
         return active
 
+    @staticmethod
+    def _verify_adb_open(ip: str, port: int = 5555, timeout: float = 3.0) -> bool:
+        """Verify an actual ADB CNXN handshake (not just a bare TCP SYN-ACK)."""
+        client = None
+        try:
+            client = AdbTcpClient(ip, port=port, timeout=timeout)
+            client.connect()
+            return True
+        except Exception:
+            return False
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
     def _poll_adb(self, ip: str) -> None:
         while not self._stop_event.is_set():
             if self._is_factory_ota_in_progress():
@@ -2441,7 +2458,7 @@ class RootStandController:
                 if cip not in candidates:
                     candidates.append(cip)
             for cand_ip in candidates:
-                if _tcp_open(cand_ip, 5555, timeout=1.0):
+                if _tcp_open(cand_ip, 5555, timeout=1.0) and self._verify_adb_open(cand_ip, port=5555, timeout=3.0):
                     with self._lock:
                         if not self._adb_detected:
                             self._adb_detected = True
@@ -2681,12 +2698,22 @@ class RootStandController:
             (self._work_dir / "stop.flag").write_text(str(time.time()), encoding="utf-8")
         except OSError:
             pass
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-        if os.name != "nt":
+        if os.name == "nt":
+            # Wait for the elevated child (via PowerShell -Wait wrapper) to process stop.flag
+            # and release ports 80/443/53/67 before returning. Do NOT terminate PowerShell first
+            # or the elevated child will keep running orphaned.
+            if proc is not None and proc.poll() is None:
+                wait_deadline = time.monotonic() + 4.0
+                while time.monotonic() < wait_deadline:
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.15)
+        else:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
             # Give the elevated process time to exit cleanly via stop.flag (including RDNSS cleanup)
             # before falling back to silent pkill.
             wait_deadline = time.monotonic() + 3.0
@@ -2885,7 +2912,13 @@ class RootStandController:
         l2_dns_backend = m_l2_backend.group(1).lower() if m_l2_backend else ""
         windivert_active = "[windivert-dns] активен для" in stand_delta
         dns_delta_text = "\n".join(dns_lines)
-        hotspot_active = ("192.168.137." in dns_delta_text) or ("192.168.137." in stand_delta)
+        hotspot_active = bool(
+            re.search(
+                r"\b192\.168\.137\.(?:[2-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-4])\b",
+                dns_delta_text + "\n" + stand_delta,
+            )
+            or re.search(r"hotspot_if=[1-9]\d*", stand_delta)
+        )
         firmware_timeline = parse_stand_firmware_timeline(stand_delta, dns_delta_text)
         dhcp_router_faster = bool(re.search(r"\[dhcp\][^\n]*роутер\s+\S+\s+ответил быстрее", stand_delta))
         has_dns = ("DNS сервер слушает" in stand_delta) or (
@@ -2936,7 +2969,6 @@ class RootStandController:
             "windivert_active": windivert_active,
             "hotspot_active": hotspot_active,
             "firmware_timeline": firmware_timeline,
-            "windivert_active": windivert_active,
             "windivert_bundled": bool(win_caps.get("windivert_bundled", False)),
             "npcap_installed": bool(win_caps.get("npcap_installed", False)),
             "wifi_available": bool(win_caps.get("wifi_available", False)),

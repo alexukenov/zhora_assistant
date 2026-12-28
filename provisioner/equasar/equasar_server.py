@@ -1685,6 +1685,11 @@ DARWIN_DNS_UPSTREAMS = [("1.1.1.1", 53), ("8.8.8.8", 53), ("77.88.8.8", 53)]
 _DARWIN_DNS_CACHE = {}
 _DARWIN_DNS_CACHE_LOCK = threading.Lock()
 _DARWIN_DNS_CACHE_TTL = 30.0
+_ACTIVE_GATEWAY_IP = ""
+_DNS_FWD_CACHE = {}
+_DNS_FWD_CACHE_LOCK = threading.Lock()
+_DNS_FWD_CACHE_TTL = 30.0
+_DNS_FWD_FAIL_LOG_TS = {}
 ACTIVE_ULA_IPV6 = ""
 _DNS_FWD_POOL = None
 _DNS_FWD_LOCK = threading.Lock()
@@ -1803,19 +1808,88 @@ def _dns_forward(query):
                         pass
         print(f"[dns-fwd] failed {_dns_name(qname)}", flush=True)
         return None
-    for host, port in DNS_UPSTREAMS:
+    qname, qtype = _dns_qname(query)
+    cache_key = (qname, qtype) if qname is not None else None
+    if cache_key is not None and len(query) >= 2:
+        now = time.monotonic()
+        with _DNS_FWD_CACHE_LOCK:
+            entry = _DNS_FWD_CACHE.get(cache_key)
+            if entry is not None:
+                ts, cached = entry
+                if (now - ts) < _DNS_FWD_CACHE_TTL and len(cached) >= 12:
+                    return query[:2] + cached[2:]
+                _DNS_FWD_CACHE.pop(cache_key, None)
+
+    upstreams = []
+    gw = str(_ACTIVE_GATEWAY_IP or "").strip()
+    if gw and _is_private_lan_ip(gw):
+        try:
+            mine = set(local_ips())
+        except Exception:
+            mine = set()
+        if gw not in mine:
+            upstreams.append((gw, 53))
+    for hp in DNS_UPSTREAMS:
+        if hp not in upstreams:
+            upstreams.append(hp)
+
+    for host, port in upstreams:
+        s = None
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.settimeout(1.2)
+            s.settimeout(0.7)
             s.sendto(query, (host, port))
             data, _ = s.recvfrom(4096)
-            s.close()
-            return data
+            if data and len(data) >= 12:
+                if cache_key is not None:
+                    now = time.monotonic()
+                    with _DNS_FWD_CACHE_LOCK:
+                        if len(_DNS_FWD_CACHE) > 256:
+                            oldest_key = min(_DNS_FWD_CACHE, key=lambda k: _DNS_FWD_CACHE[k][0])
+                            _DNS_FWD_CACHE.pop(oldest_key, None)
+                        _DNS_FWD_CACHE[cache_key] = (now, data)
+                return data
         except Exception:
-            try:
-                s.close()
-            except Exception:
-                pass
+            pass
+        finally:
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+    if qtype == 1 and qname:
+        try:
+            name_str = _dns_name(qname)
+            mine = set(local_ips())
+            if "LOCAL_IP" in globals():
+                mine.add(LOCAL_IP)
+            infos = socket.getaddrinfo(name_str, None, socket.AF_INET)
+            ips = []
+            for info in infos:
+                cand = info[4][0]
+                if cand and cand not in mine and not _is_vpn_or_virtual_ip(cand) and cand not in ips:
+                    ips.append(cand)
+            if ips:
+                resp = _dns_reply(query, ips)
+                if cache_key is not None and len(resp) >= 12:
+                    now = time.monotonic()
+                    with _DNS_FWD_CACHE_LOCK:
+                        _DNS_FWD_CACHE[cache_key] = (now, resp)
+                return resp
+        except Exception:
+            pass
+
+    if qname:
+        name_str = _dns_name(qname)
+        now = time.monotonic()
+        with _DNS_FWD_CACHE_LOCK:
+            last_ts = _DNS_FWD_FAIL_LOG_TS.get(name_str, 0.0)
+            should_log = (now - last_ts) >= 15.0
+            if should_log:
+                _DNS_FWD_FAIL_LOG_TS[name_str] = now
+        if should_log:
+            print(f"[dns-fwd] failed {name_str}", flush=True)
     return None
 
 
@@ -2168,17 +2242,26 @@ class ReusableServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
     def finish_request(self, request, client_address):
         if self.ssl_context is not None:
+            ssl_sock = None
             try:
                 request.settimeout(10)
-                request = self.ssl_context.wrap_socket(request, server_side=True)
+                ssl_sock = self.ssl_context.wrap_socket(
+                    request,
+                    server_side=True,
+                    do_handshake_on_connect=False,
+                )
+                ssl_sock.do_handshake()
+                request = ssl_sock
             except (ssl.SSLError, OSError) as exc:
-                sni = getattr(request, "_zhora_sni", "")
+                sni = getattr(ssl_sock, "_zhora_sni", "") or getattr(request, "_zhora_sni", "")
                 sni_tag = f" (sni={sni})" if sni else ""
                 print(f"[TLS!] {client_address[0]}: {exc!r}{sni_tag}", flush=True)
-                try:
-                    request.close()
-                except OSError:
-                    pass
+                for sock_to_close in (ssl_sock, request):
+                    if sock_to_close is not None:
+                        try:
+                            sock_to_close.close()
+                        except OSError:
+                            pass
                 return
         return super().finish_request(request, client_address)
 
@@ -2222,8 +2305,8 @@ def run_https(cert_file, key_file, port=443):
                 ts_204 = _LAST_FACTORY_204_TS
                 if ts_204 > 0.0:
                     elapsed = time.monotonic() - ts_204
-                    if 0.0 <= elapsed < 1.8:
-                        wait = min(1.8, 1.8 - elapsed)
+                    if 0.0 <= elapsed < 2.5:
+                        wait = min(2.5, 2.5 - elapsed)
                         print(
                             f"[TLS] factory clock-sync wait {wait:.2f}s "
                             f"(sni={server_name or '-'})",
@@ -2312,22 +2395,21 @@ def _start_stop_watcher(on_stop=None):
     max_life = max(60.0, max_life)
     started = time.monotonic()
 
-    def _finish():
+    def _finish(superseded=False):
         if on_stop is not None:
-            if os.name == "nt":
-                def _run_stop():
-                    try:
-                        on_stop()
-                    except Exception:
-                        pass
-                t = threading.Thread(target=_run_stop, daemon=True, name="equasar-on-stop")
-                t.start()
-                t.join(timeout=8.0)
-            else:
+            def _invoke():
                 try:
+                    on_stop(superseded=superseded)
+                except TypeError:
                     on_stop()
                 except Exception:
                     pass
+            if os.name == "nt":
+                t = threading.Thread(target=_invoke, daemon=True, name="equasar-on-stop")
+                t.start()
+                t.join(timeout=8.0)
+            else:
+                _invoke()
         sys.stdout.flush()
         os._exit(0)
 
@@ -2336,19 +2418,19 @@ def _start_stop_watcher(on_stop=None):
             try:
                 if os.path.exists(stop_flag):
                     print("[stop] stop.flag detected, exiting")
-                    _finish()
+                    _finish(superseded=False)
                 if my_run_id and os.path.exists(active_run_file):
                     with open(active_run_file, "r", encoding="utf-8", errors="ignore") as f:
                         current = f.read().strip()
                     if current and current != my_run_id:
                         print(f"[stop] superseded by run {current}, exiting")
-                        _finish()
+                        _finish(superseded=True)
                 if parent_pid > 1 and not _is_parent_alive(parent_pid):
                     print(f"[stop] parent pid {parent_pid} exited, stopping stand")
-                    _finish()
+                    _finish(superseded=False)
                 if (time.monotonic() - started) >= max_life:
                     print(f"[stop] max lifetime ({int(max_life)}s) reached, exiting")
-                    _finish()
+                    _finish(superseded=False)
             except Exception:
                 pass
             time.sleep(0.5)
@@ -2501,10 +2583,25 @@ def main():
         sys.path.insert(0, here)
     dhcp_ip = (args.dhcp_target_ip or os.environ.get("EQUASAR_DHCP_TARGET_IP") or "").strip()
     dhcp_mac = (args.dhcp_target_mac or os.environ.get("EQUASAR_DHCP_TARGET_MAC") or "").strip()
+    global _ACTIVE_DHCP_SRV, _ACTIVE_GATEWAY_IP
     gateway_ip = (args.gateway_ip or os.environ.get("EQUASAR_GATEWAY_IP") or "").strip()
     local_for_dhcp = (local_ips() or [LOCAL_IP])[0]
-    gw_for_dhcp = gateway_ip or (local_for_dhcp.rsplit(".", 1)[0] + ".1")
-    global _ACTIVE_DHCP_SRV
+    fallback_gw = local_for_dhcp.rsplit(".", 1)[0] + ".1"
+    if (
+        gateway_ip
+        and _is_private_lan_ip(gateway_ip)
+        and gateway_ip != local_for_dhcp
+        and gateway_ip.rsplit(".", 1)[0] == local_for_dhcp.rsplit(".", 1)[0]
+    ):
+        gw_for_dhcp = gateway_ip
+    else:
+        gw_for_dhcp = fallback_gw
+        if gateway_ip:
+            print(
+                f"[!] Игнорирую шлюз {gateway_ip} (не из подсети {local_for_dhcp}) -> использую {gw_for_dhcp}",
+                flush=True,
+            )
+    _ACTIVE_GATEWAY_IP = gw_for_dhcp
 
     def _on_mac_learned(mac_b):
         if rdnss_srv is not None:
@@ -2594,17 +2691,17 @@ def main():
             print(f"[!] [windivert-dns] init: {exc}", flush=True)
             wd_dns_srv = None
 
-    def _stop_helpers():
+    def _stop_helpers(superseded=False):
         global ACTIVE_ULA_IPV6, _ACTIVE_DHCP_SRV, _ACTIVE_RDNSS_SRV
         nonlocal wire_diag_proc, wire_diag_file
         if wd_dns_srv is not None:
             try:
-                wd_dns_srv.stop()
+                wd_dns_srv.stop(keep_firewall_rule=superseded)
             except Exception:
                 pass
         if l2_dns_srv is not None:
             try:
-                l2_dns_srv.stop()
+                l2_dns_srv.stop(restore_arp=(not superseded))
             except Exception:
                 pass
         ACTIVE_ULA_IPV6 = ""
@@ -2634,7 +2731,7 @@ def main():
         ula_dns_socks.clear()
         if rdnss_srv is not None:
             try:
-                rdnss_srv.stop()
+                rdnss_srv.stop(keep_shared=superseded)
             except Exception:
                 pass
         if dhcp_srv is not None:

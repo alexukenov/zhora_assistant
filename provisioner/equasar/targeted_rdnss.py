@@ -1085,7 +1085,7 @@ class TargetedRdnssAdvertiser:
             self._schedule_darwin_neighbor_probe("start")
         return True
 
-    def stop(self) -> None:
+    def stop(self, keep_shared: bool = False) -> None:
         with self._lock:
             if self._stopped or not self._started:
                 return
@@ -1104,12 +1104,16 @@ class TargetedRdnssAdvertiser:
                 pass
             self._recv_sock = None
         if self._sock is not None:
-            self._broadcast_targets(0, 0, valid_lifetime=0, preferred_lifetime=0, log_ok=False)
+            if not keep_shared:
+                self._broadcast_targets(0, 0, valid_lifetime=0, preferred_lifetime=0, log_ok=False)
             try:
                 self._sock.close()
             except OSError:
                 pass
             self._sock = None
+        if keep_shared:
+            self._log("[*] Локальный IPv6 RDNSS остановлен (superseded — ULA сохранён)")
+            return
         if sys.platform == "darwin" and self._iface and self._darwin_pinned_ndp:
             for addr in list(self._darwin_pinned_ndp):
                 unpin_darwin_ndp_neighbor(addr, self._iface)
