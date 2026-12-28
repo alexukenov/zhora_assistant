@@ -2722,6 +2722,7 @@ def make_handler(manager: ServiceManager, control_token: str):
                         firmware_zip=str(body.get("firmware_zip") or ""),
                         dhcp_auto=bool(body.get("dhcp_auto", False)),
                         target_mac=str(body.get("mac") or saved_mac),
+                        force_l2_arp=bool(body.get("force_l2_arp", False)),
                     )
                     self._send(200 if res.get("ok") else 400, res)
                     return

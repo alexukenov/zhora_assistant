@@ -75,7 +75,7 @@
   let inRussia = null; // true | false | null
   let musicChoice = "spotify"; // spotify | yandex | apple
   let tgChoice = null; // true | false | null
-  let aiPick = "gemini"; // gemini | openai_compatible
+  let aiPick = "gemini"; // gemini | deepseek | openai | openrouter | groq | custom
   let discoveredSpeakers = [];
   let scanBusy = false;
   let scanError = "";
@@ -95,6 +95,8 @@
   let flashHotspotError = "";
   let flashHotspotAutoTried = false;
   let flashHotspotStopped = false;
+  let flashHotspotFallbackNpcap = false;
+  let flashLastRenderedHtml = "";
   let flashEthNpcapState = "";
   let flashEthNpcapError = "";
   let flashEthNpcapOpenUrl = "";
@@ -310,6 +312,8 @@
     flashHotspotError = "";
     flashHotspotAutoTried = false;
     flashHotspotStopped = false;
+    flashHotspotFallbackNpcap = false;
+    flashLastRenderedHtml = "";
     flashEthNpcapState = "";
     flashEthNpcapError = "";
     flashEthNpcapOpenUrl = "";
@@ -338,7 +342,9 @@
     if (tgChoice === null) {
       tgChoice = cfg?.telegram_bot?.enabled ? true : null;
     }
-    aiPick = cfg?.llm?.provider === "openai_compatible" ? "openai_compatible" : "gemini";
+    aiPick = typeof window.detectZhoraLlmPreset === "function"
+      ? window.detectZhoraLlmPreset(cfg?.llm)
+      : (cfg?.llm?.provider === "openai_compatible" ? "custom" : "gemini");
 
     const idx = STEPS.indexOf(startStepId);
     curIdx = idx >= 0 ? idx : 0;
@@ -970,60 +976,60 @@
     const cfg = br.getConfig();
     const hasKey = Boolean((cfg?.llm?.api_key || "").trim());
     const hasAppVpn = Boolean(cfg?.station?.vpn_enabled && String(cfg?.station?.vpn_config || "").trim());
+    const presets = Array.isArray(window.ZHORA_LLM_PRESETS) ? window.ZHORA_LLM_PRESETS : [];
+    const curId = presets.some((p) => p.id === aiPick)
+      ? aiPick
+      : (typeof window.detectZhoraLlmPreset === "function" ? window.detectZhoraLlmPreset(cfg?.llm) : "gemini");
+    aiPick = curId;
+    const preset = presets.find((p) => p.id === curId) || {
+      id: "gemini",
+      title: "Google Gemini",
+      provider: "gemini",
+      base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+      model: "gemini-3.1-flash-lite",
+      models: [],
+      keyUrl: "https://aistudio.google.com/apikey",
+      keyBtn: "Открыть Google AI Studio ↗",
+      placeholder: "AIza…",
+      note: "В РФ работает через VPN на колонке.",
+    };
+    const isGemini = preset.id === "gemini";
+    const isCustom = preset.id === "custom";
+    const modelChipsHtml = Array.isArray(preset.models) && preset.models.length > 1 ? `
+      <div class="llm-model-chips">
+        ${preset.models.map((m) => `<button type="button" class="wiz-chip ${(cfg?.llm?.model || "") === m ? "active" : ""}" data-wiz-llm-model="${esc(m)}">${esc(m)}</button>`).join("")}
+      </div>` : "";
+
     setMascot(
       "brain",
-      aiPick === "openai_compatible"
-        ? `${greetPrefix()}отличный выбор! Укажи Base URL, имя модели и API-ключ любого OpenAI-совместимого сервиса (OpenAI, DeepSeek, OpenRouter) — и нажми «Проверить ключ».`
-        : `${greetPrefix()}чтобы я думал и отвечал, нужен ключ нейросети. Google Gemini сейчас бесплатный и делается за минуту!`,
+      isGemini
+        ? `${greetPrefix()}чтобы я думал и отвечал, нужен ключ нейросети. Google Gemini сейчас бесплатный и делается за минуту!`
+        : preset.id === "deepseek"
+          ? `${greetPrefix()}классный выбор — DeepSeek работает из России даже без VPN и отлично говорит по-русски! Вставь ключ и жми «Проверить».`
+          : `${greetPrefix()}отличный выбор! Я уже подставил адрес и модель для ${preset.title} — осталось вставить API-ключ и нажать «Проверить ключ».`,
       "cyan"
     );
 
     body.innerHTML = `<div class="wiz-inner">
       <div class="wiz-eyebrow">Мозги Жоры</div>
       <h1 class="wiz-title">Подключи нейросеть</h1>
-      <p class="wiz-lead">Ключ хранится только у тебя на компьютере и в колонке. В будущем сюда добавятся и другие провайдеры.</p>
+      <p class="wiz-lead">Ключ хранится только у тебя на компьютере и в колонке. Поменять провайдера можно в любой момент.</p>
 
-      <div class="wiz-provider-grid">
-        <button type="button" class="wiz-choice-card ${aiPick === "gemini" ? "active" : ""}" data-wiz-ai="gemini">
-          <div class="wiz-choice-head">
-            <span class="wiz-choice-emoji">✨</span>
-            <span class="wiz-pill ok">Бесплатно</span>
-          </div>
-          <div class="wiz-choice-title">Google Gemini</div>
-          <div class="wiz-choice-desc">Рекомендуем. Быстро отвечает и отлично понимает русский.</div>
-        </button>
-
-        <button type="button" class="wiz-choice-card ${aiPick === "openai_compatible" ? "active" : ""}" data-wiz-ai="openai_compatible">
-          <div class="wiz-choice-head">
-            <span class="wiz-choice-emoji">🔌</span>
-            <span class="wiz-pill cyan">Свой API</span>
-          </div>
-          <div class="wiz-choice-title">OpenAI-совместимый</div>
-          <div class="wiz-choice-desc">DeepSeek, OpenRouter, vLLM или другой совместимый endpoint.</div>
-        </button>
-
-        <button type="button" class="wiz-choice-card soon" data-wiz-ai-soon="Claude (Anthropic)">
-          <div class="wiz-choice-head">
-            <span class="wiz-choice-emoji">🧩</span>
-            <span class="wiz-pill">Скоро</span>
-          </div>
-          <div class="wiz-choice-title">Claude</div>
-          <div class="wiz-choice-desc">Прямое подключение Anthropic API в ближайших обновлениях.</div>
-        </button>
-
-        <button type="button" class="wiz-choice-card soon" data-wiz-ai-soon="Алиса AI / локальные модели">
-          <div class="wiz-choice-head">
-            <span class="wiz-choice-emoji">🧪</span>
-            <span class="wiz-pill">В планах</span>
-          </div>
-          <div class="wiz-choice-title">Другие / локальные</div>
-          <div class="wiz-choice-desc">Ollama, локальные модели и корпоративные шлюзы.</div>
-        </button>
+      <div class="llm-preset-grid" role="radiogroup" aria-label="Провайдер нейросети">
+        ${presets.map((p) => `
+          <button type="button" class="wiz-choice-card llm-preset-card ${p.id === preset.id ? "active" : ""}" role="radio" aria-checked="${p.id === preset.id}" data-wiz-ai="${esc(p.id)}">
+            <div class="wiz-choice-head">
+              <span class="wiz-choice-title">${esc(p.title)}</span>
+              ${p.badge ? `<span class="wiz-pill ${esc(p.badgeCls)}">${esc(p.badge)}</span>` : ""}
+            </div>
+            <span class="wiz-choice-desc">${esc(p.desc)}</span>
+          </button>
+        `).join("")}
       </div>
 
-      ${aiPick === "gemini" ? `
-        <div class="wiz-card">
-          <div class="wiz-card-title">Как получить бесплатный ключ Gemini за 1 минуту</div>
+      <div class="wiz-card" style="margin-top:14px">
+        <div class="wiz-card-title">${isGemini ? "Как получить бесплатный ключ Gemini за 1 минуту" : `Настройка ${esc(preset.title)}`}</div>
+        ${isGemini ? `
           <ol class="wiz-steps-list">
             <li>${hasAppVpn
               ? "Жора проверит ключ через твой встроенный VPN (системный VPN нужен только если AI Studio не открывается в твоём браузере)."
@@ -1031,57 +1037,75 @@
             <li>Нажми кнопку ниже, войди в Google и выбери <strong>Create API key</strong>.</li>
             <li>Скопируй ключ (начинается на <code>AIza…</code>) и вставь в поле.</li>
           </ol>
-          <div class="action-row compact" style="margin-bottom:14px">
-            <button type="button" class="btn secondary sm" data-wiz-ext="https://aistudio.google.com/apikey">Открыть Google AI Studio ↗</button>
-          </div>
-          <div class="field">
-            <label for="wizLlmKey">Ключ Gemini API</label>
-            ${secretInputHtml({ id: "wizLlmKey", placeholder: "AIza...", value: cfg?.llm?.api_key || "" })}
-          </div>
-          <div class="action-row compact">
-            <button type="button" class="btn secondary sm" id="wizTestLlm">Проверить ключ</button>
-          </div>
-          <div class="notice hidden" id="wizResLlm" style="margin-top:10px"></div>
+        ` : `<p class="llm-preset-note" style="margin:0 0 12px">${esc(preset.note)}</p>`}
+
+        <div class="field">
+          <label for="wizLlmKey">${isGemini ? "Ключ Gemini API" : `API-ключ (${esc(preset.title)})`}</label>
+          ${secretInputHtml({ id: "wizLlmKey", placeholder: preset.placeholder || "sk-...", value: cfg?.llm?.api_key || "" })}
         </div>
-      ` : `
-        <div class="wiz-card">
-          <div class="wiz-card-title">Параметры OpenAI-совместимого API</div>
+
+        ${isCustom ? `
           <div class="field-grid">
             <div class="field">
               <label for="wizLlmBase">Base URL</label>
-              <input type="text" id="wizLlmBase" placeholder="https://api.deepseek.com/v1" value="${esc(cfg?.llm?.base_url || "")}" />
+              <input type="text" id="wizLlmBase" placeholder="https://api.example.com/v1" value="${esc(cfg?.llm?.base_url || "")}" spellcheck="false" autocomplete="off" />
             </div>
             <div class="field">
               <label for="wizLlmModel">Модель</label>
-              <input type="text" id="wizLlmModel" placeholder="deepseek-chat" value="${esc(cfg?.llm?.model || "")}" />
+              <input type="text" id="wizLlmModel" placeholder="llama-3.3-70b" value="${esc(cfg?.llm?.model || "")}" spellcheck="false" autocomplete="off" />
             </div>
           </div>
+        ` : (!isGemini ? `
           <div class="field">
-            <label for="wizLlmKey">API-ключ</label>
-            ${secretInputHtml({ id: "wizLlmKey", placeholder: "sk-...", value: cfg?.llm?.api_key || "" })}
+            <label for="wizLlmModel">Модель</label>
+            <input type="text" id="wizLlmModel" placeholder="${esc(preset.model)}" value="${esc(cfg?.llm?.model || preset.model)}" spellcheck="false" autocomplete="off" />
+            ${modelChipsHtml}
           </div>
-          <div class="action-row compact">
-            <button type="button" class="btn secondary sm" id="wizTestLlm">Проверить ключ</button>
-          </div>
-          <div class="notice hidden" id="wizResLlm" style="margin-top:10px"></div>
+          <details class="llm-adv" style="margin-bottom:12px">
+            <summary>Адрес сервера: <code>${esc(cfg?.llm?.base_url || preset.base_url)}</code></summary>
+            <div class="field" style="margin:8px 0 0">
+              <label for="wizLlmBase">Base URL</label>
+              <input type="text" id="wizLlmBase" placeholder="${esc(preset.base_url)}" value="${esc(cfg?.llm?.base_url || preset.base_url)}" spellcheck="false" autocomplete="off" />
+            </div>
+          </details>
+        ` : "")}
+
+        <div class="action-row compact">
+          <button type="button" class="btn primary sm" id="wizTestLlm">Проверить ключ</button>
+          ${preset.keyUrl ? `<button type="button" class="btn secondary sm" data-wiz-ext="${esc(preset.keyUrl)}">${esc(preset.keyBtn)}</button>` : ""}
         </div>
-      `}
+        <div class="notice hidden" id="wizResLlm" style="margin-top:10px"></div>
+      </div>
     </div>`;
 
     $$("[data-wiz-ai]", body).forEach((b) => {
       b.addEventListener("click", () => {
-        aiPick = b.dataset.wizAi;
-        br.setConfigPath("llm.provider", aiPick);
-        if (aiPick === "gemini" && !(br.getConfig()?.llm?.base_url || "").includes("googleapis")) {
-          br.setConfigPath("llm.base_url", "https://generativelanguage.googleapis.com/v1beta/openai");
-          br.setConfigPath("llm.model", "gemini-3.1-flash-lite");
+        const nextId = b.dataset.wizAi;
+        const next = presets.find((p) => p.id === nextId);
+        if (!next) return;
+        const prevId = aiPick;
+        aiPick = next.id;
+        br.setConfigPath("llm.provider", next.provider);
+        if (next.id === "custom") {
+          const curBase = String(br.getConfig()?.llm?.base_url || "").trim();
+          const isKnown = presets.some((p) => p.id !== "custom" && p.base_url && curBase.includes(p.base_url.replace(/^https:\/\//, "").split("/")[0]));
+          if (isKnown) {
+            br.setConfigPath("llm.base_url", "");
+            br.setConfigPath("llm.model", "");
+          }
+        } else {
+          br.setConfigPath("llm.base_url", next.base_url);
+          if (next.id !== prevId || !(br.getConfig()?.llm?.model || "").trim()) {
+            br.setConfigPath("llm.model", next.model);
+          }
         }
         renderAiBrain(body);
       });
     });
-    $$("[data-wiz-ai-soon]", body).forEach((b) => {
+    $$("[data-wiz-llm-model]", body).forEach((b) => {
       b.addEventListener("click", () => {
-        br.toast(`${b.dataset.wizAiSoon} — скоро добавим! Пока выбери Gemini или OpenAI-совместимый API.`, "info");
+        br.setConfigPath("llm.model", b.dataset.wizLlmModel);
+        renderAiBrain(body);
       });
     });
     $$("[data-wiz-ext]", body).forEach((b) => {
@@ -1189,7 +1213,7 @@
           <div class="wiz-card-title">Вставь ключ VPN или ссылку подписки</div>
           <ol class="wiz-steps-list">
             <li>Скопируй ссылку подписки (<code>https://…</code> или <code>ssconf://…</code>) либо отдельный ключ (<code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>ss://</code>).</li>
-            <li>Если у тебя WireGuard или AmneziaWG — просто загрузи файл <code>.conf</code>.</li>
+            <li>Если у тебя WireGuard, AmneziaWG или Clash / Mihomo — просто загрузи файл <code>.conf</code> или <code>.yaml</code>.</li>
             <li>Яндекс и локальная сеть всегда идут <strong>напрямую</strong> — умный дом не пострадает.</li>
           </ol>
           <textarea id="wizVpnInput" rows="3" spellcheck="false" autocomplete="off"
@@ -1197,7 +1221,7 @@
             style="width:100%;font-family:var(--font-mono);font-size:12px;padding:10px 12px;border-radius:10px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);margin-bottom:10px">${esc(cfg?.station?.vpn_config || "")}</textarea>
           <div class="vpn-actions-row">
             <div class="action-row compact">
-              <button type="button" class="btn secondary sm" id="wizPickVpn">Загрузить файл .conf…</button>
+              <button type="button" class="btn secondary sm" id="wizPickVpn">Загрузить .conf / .yaml…</button>
               <button type="button" class="btn secondary sm" id="wizTestVpn">Проверить ключ</button>
             </div>
             <span class="vpn-detect-pill hidden" id="wizVpnDetect"></span>
@@ -1258,8 +1282,8 @@
         return;
       }
       const res = await window.zhoraDesktop.pickTextFile({
-        title: "Выбери файл VPN (.conf)",
-        filters: [{ name: "VPN конфиг", extensions: ["conf", "txt"] }],
+        title: "Выбери файл VPN (.conf / .yaml)",
+        filters: [{ name: "VPN конфиг", extensions: ["conf", "yaml", "yml", "txt"] }],
       });
       if (res?.ok && res.content) {
         const txt = res.content.trim();
@@ -3220,6 +3244,8 @@
     flashHotspotError = "";
     flashHotspotAutoTried = false;
     flashHotspotStopped = false;
+    flashHotspotFallbackNpcap = false;
+    flashLastRenderedHtml = "";
     flashEthNpcapState = "";
     flashEthNpcapError = "";
     flashEthNpcapOpenUrl = "";
@@ -3301,7 +3327,7 @@
         }
         const ethOnlyWin =
           br.bootInfo?.platform === "win32" &&
-          !Boolean(standRes.wifi_available || standRes.hotspot_supported);
+          (flashHotspotFallbackNpcap || !Boolean(standRes.wifi_available && standRes.hotspot_supported));
         if (
           ethOnlyWin &&
           flashEthNpcapState === "installing" &&
@@ -3320,6 +3346,7 @@
             dhcp_auto: true,
             mac: restartMac,
             target_mac: restartMac,
+            force_l2_arp: true,
           }).catch(() => null);
           if (restarted?.status) flashLastStand = { ok: true, ...restarted.status };
           flashEthNpcapState = "";
@@ -3432,7 +3459,29 @@
         flashHotspotStopped = false;
         br.toast(`Временная сеть включена: ${flashHotspotInfo.ssid}`, "ok");
       } else {
-        flashHotspotError = res?.error || "Не удалось автоматически включить временную Wi-Fi сеть.";
+        flashHotspotError = res?.error || "Временная Wi-Fi сеть на этом компьютере недоступна.";
+        if (res?.hotspot_unavailable || res?.fallback_settings) {
+          flashHotspotFallbackNpcap = true;
+          if (flashLastStand?.npcap_installed && !flashLastStand?.l2_dns_active) {
+            flashEthNpcapState = "restarting";
+            if (isOpen && STEPS[curIdx] === "flash_speaker") renderFlashUI(body);
+            const restartIp = (selectedSpeaker?.ip || br.getConfig()?.station?.ip || "").trim();
+            const restartMac = selectedSpeaker?.mac || br.getConfig()?.station?.mac || "";
+            await br.api("POST", "/api/provision/stand/stop").catch(() => {});
+            const restarted = await br.api("POST", "/api/provision/stand/start", {
+              mode: "activate",
+              ip: restartIp,
+              dhcp_auto: true,
+              mac: restartMac,
+              target_mac: restartMac,
+              force_l2_arp: true,
+            }).catch(() => null);
+            if (restarted?.status) flashLastStand = { ok: true, ...restarted.status };
+            flashEthNpcapState = "";
+            flashStandReadyAt = Date.now();
+            br.toast("Точка доступа недоступна — включил автоперехват через Npcap!", "ok");
+          }
+        }
       }
     } catch {
       flashHotspotError = "Не удалось автоматически включить временную Wi-Fi сеть.";
@@ -3632,7 +3681,7 @@
       subtitle = "Три простых шага — после подключения к Wi-Fi Жора подхватит колонку сам.";
       stepLabels = ["Жду сброс…", "Ожидание", "Ожидание", "Ожидание"];
 
-      const winHasWifi = Boolean(s.wifi_available || s.hotspot_supported);
+      const winHasWifi = Boolean(s.wifi_available && s.hotspot_supported) && !flashHotspotFallbackNpcap;
       if (isWin && winHasWifi && !flashHotspotInfo && !flashHotspotStarting && !flashHotspotAutoTried) {
         setTimeout(() => startHotspotAuto(body), 0);
       }
@@ -3706,12 +3755,13 @@
           winBannerHtml = `
             <div class="wiz-recovery-box" style="margin-top:12px">
               <div class="wiz-recovery-title">Сначала установи компонент Npcap (1 раз)</div>
-              <p>Установи небольшой сетевой компонент (~1 МБ) — Жора сам откроет установщик и продолжит настройку:</p>
+              ${flashHotspotFallbackNpcap && flashHotspotError ? `<p class="muted small" style="margin:0 0 8px">${esc(flashHotspotError)} Переключился на автоперехват напрямую по локальной сети:</p>` : `<p>Установи небольшой сетевой компонент (~1 МБ) — Жора сам откроет установщик и продолжит настройку:</p>`}
               ${getNpcapInstallStepsHtml()}
               ${flashEthNpcapError ? `<p class="small" style="color:var(--err, #ff7b72);margin-top:2px">${esc(flashEthNpcapError)}</p>` : ""}
               <div class="action-row compact">
                 <button type="button" class="btn primary sm" id="wizEthInstallNpcap">Установить Npcap</button>
                 ${flashEthNpcapState === "error" ? `<button type="button" class="btn ghost sm" id="wizEthOpenNpcap">Скачать вручную</button>` : ""}
+                ${flashHotspotFallbackNpcap ? `<button type="button" class="btn ghost sm" id="wizOpenHotspotSettings">Настройки хот-спота</button>` : ""}
               </div>
               <p class="muted small" style="margin:10px 0 0">💡 Или настрой колонку один раз с ноутбука с Wi-Fi — там это не понадобится.</p>
             </div>`;
@@ -3787,7 +3837,7 @@
                 <div class="details-body">
                   <div class="action-row compact">
                     <button type="button" class="btn secondary sm" id="wizShowResetGuide">Уже перезагружал — показать сброс</button>
-                    ${isWin && Boolean(s.wifi_available || s.hotspot_supported) ? `<button type="button" class="btn primary sm" id="wizStartHotspot">Включить временную сеть</button>` : ""}
+                    ${isWin && Boolean(s.wifi_available && s.hotspot_supported) && !flashHotspotFallbackNpcap ? `<button type="button" class="btn primary sm" id="wizStartHotspot">Включить временную сеть</button>` : ""}
                   </div>
                 </div>
               </details>` : ""}
@@ -3810,7 +3860,7 @@
                 <div class="details-body">
                   <div class="action-row compact">
                     <button type="button" class="btn secondary sm" id="wizShowResetGuide">Показать сброс колонки</button>
-                    ${isWin && Boolean(s.wifi_available || s.hotspot_supported) ? `<button type="button" class="btn primary sm" id="wizStartHotspot">Включить временную сеть</button>` : ""}
+                    ${isWin && Boolean(s.wifi_available && s.hotspot_supported) && !flashHotspotFallbackNpcap ? `<button type="button" class="btn primary sm" id="wizStartHotspot">Включить временную сеть</button>` : ""}
                   </div>
                 </div>
               </details>` : ""}
@@ -3835,20 +3885,40 @@
     }
 
     if (flashRouterFormOpen && jobState !== "done") {
-      extraHtml += `
-        <div class="wiz-card" style="margin-top:12px">
-          <div class="wiz-card-title">Автонастройка роутера (с откатом в 1 клик)</div>
-          <p class="muted small" style="margin-bottom:10px">Введи пароль с наклейки снизу роутера. После установки колонки я сам верну исходный DNS.</p>
-          <div class="field-grid">
-            <div class="field"><label for="wizRtrUser">Логин</label><input type="text" id="wizRtrUser" value="${esc(flashRtrUserDraft || "admin")}" /></div>
-            <div class="field"><label for="wizRtrPass">Пароль</label>${secretInputHtml({ id: "wizRtrPass", placeholder: "С наклейки роутера", value: flashRtrPassDraft || "" })}</div>
-          </div>
-          <div class="action-row compact">
-            <button type="button" class="btn primary sm" id="wizApplyRouter">Настроить роутер</button>
-            <button type="button" class="btn ghost sm" id="wizCloseRouter">Скрыть</button>
-          </div>
-          <div class="notice hidden" id="wizRtrRes" style="margin-top:8px"></div>
-        </div>`;
+      const routerAutoOk = Boolean(s.router_info?.auto_dns);
+      const rtrIp = s.router_ip || "192.168.0.1";
+      const localIp = s.local_ip || s.pc_ip || "";
+      if (routerAutoOk) {
+        extraHtml += `
+          <div class="wiz-card" style="margin-top:12px">
+            <div class="wiz-card-title">Автонастройка роутера (с откатом в 1 клик)</div>
+            <p class="muted small" style="margin-bottom:10px">Введи пароль с наклейки снизу роутера. После установки колонки я сам верну исходный DNS.</p>
+            <div class="field-grid">
+              <div class="field"><label for="wizRtrUser">Логин</label><input type="text" id="wizRtrUser" value="${esc(flashRtrUserDraft || "admin")}" /></div>
+              <div class="field"><label for="wizRtrPass">Пароль</label>${secretInputHtml({ id: "wizRtrPass", placeholder: "С наклейки роутера", value: flashRtrPassDraft || "" })}</div>
+            </div>
+            <div class="action-row compact">
+              <button type="button" class="btn primary sm" id="wizApplyRouter">Настроить роутер</button>
+              <button type="button" class="btn ghost sm" id="wizCloseRouter">Скрыть</button>
+            </div>
+            <div class="notice hidden" id="wizRtrRes" style="margin-top:8px"></div>
+          </div>`;
+      } else {
+        extraHtml += `
+          <div class="wiz-card" style="margin-top:12px">
+            <div class="wiz-card-title">Ручная настройка DNS на роутере</div>
+            <p class="muted small" style="margin-bottom:10px">Эта модель роутера не поддерживает автоматическую смену DNS — обычно проще использовать автоперехват через Npcap выше. Если хочешь вручную:</p>
+            <ol class="wiz-steps-list">
+              <li>Открой настройки роутера <a href="#" id="wizOpenRouterAdmin">${esc("http://" + rtrIp)} ↗</a>.</li>
+              <li>Найди раздел <strong>Локальная сеть (LAN) → DHCP → Основной DNS</strong>.</li>
+              <li>Впиши IP этого компьютера: <code>${esc(localIp || "узнай в параметрах сети")}</code>${localIp ? ` <button type="button" class="btn ghost sm" id="wizCopyPcIp" style="margin-left:4px;padding:2px 8px">Копировать</button>` : ""}</li>
+              <li>Сохрани, затем перезагрузи колонку. После установки верни DNS в «Авто».</li>
+            </ol>
+            <div class="action-row compact">
+              <button type="button" class="btn ghost sm" id="wizCloseRouter">Скрыть</button>
+            </div>
+          </div>`;
+      }
     }
 
     setMascot(pose, speech, mood);
@@ -3861,7 +3931,7 @@
     ];
     const progressActive = jobState === "running" || Boolean(s.factory_ota_active && !s.adb_detected) || Boolean(s.server_ready && jobState !== "done" && jobState !== "error");
     const prevScroll = body.scrollTop;
-    body.innerHTML = `<div class="wiz-inner">
+    const nextHtml = `<div class="wiz-inner">
       <div class="wiz-eyebrow">${jobState === "done" ? "Успех!" : "Настройка колонки"}</div>
       <h1 class="wiz-title">${esc(title)}</h1>
       <p class="wiz-lead">${esc(subtitle)}</p>
@@ -3885,6 +3955,11 @@
 
       ${extraHtml}
     </div>`;
+    if (opts?.fromPoll && nextHtml === flashLastRenderedHtml) {
+      return;
+    }
+    flashLastRenderedHtml = nextHtml;
+    body.innerHTML = nextHtml;
     body.scrollTop = prevScroll;
 
     // Bind dynamic handlers
@@ -3988,8 +4063,21 @@
       flashHotspotAutoTried = false;
       startHotspotAuto(body);
     });
-    $("#wizOpenHotspotSettings", body)?.addEventListener("click", () => {
-      br.openExternal("ms-settings:network-mobilehotspot");
+    $("#wizOpenHotspotSettings", body)?.addEventListener("click", async () => {
+      if (typeof window.zhoraDesktop?.openSharingSettings === "function") {
+        await window.zhoraDesktop.openSharingSettings();
+      } else {
+        br.openExternal("ms-settings:network-mobilehotspot");
+      }
+    });
+    $("#wizOpenRouterAdmin", body)?.addEventListener("click", (e) => {
+      e.preventDefault();
+      br.openExternal(`http://${s.router_ip || "192.168.0.1"}`);
+    });
+    $("#wizCopyPcIp", body)?.addEventListener("click", () => {
+      const val = s.local_ip || s.pc_ip || "";
+      if (!val) return;
+      navigator.clipboard?.writeText(val).then(() => br.toast("IP компьютера скопирован", "ok")).catch(() => {});
     });
     $("#wizOpenDonate", body)?.addEventListener("click", () => {
       if (typeof br.openDonate === "function") br.openDonate("ru");
@@ -4014,6 +4102,7 @@
             dhcp_auto: true,
             mac: restartMac,
             target_mac: restartMac,
+            force_l2_arp: Boolean(flashHotspotFallbackNpcap || !Boolean(s.wifi_available && s.hotspot_supported)),
           }).catch(() => null);
           if (restarted?.status) flashLastStand = { ok: true, ...restarted.status };
           flashEthNpcapState = "";

@@ -1,4 +1,8 @@
 const { app, BrowserWindow, Tray, Menu, ipcMain, dialog, shell, nativeImage, session } = require("electron");
+if (process.platform === "win32") {
+  // Prevent DX11/DirectComposition MPO dual-monitor flickering on NVIDIA/AMD systems.
+  app.disableHardwareAcceleration();
+}
 const { spawn } = require("child_process");
 const crypto = require("crypto");
 const fs = require("fs");

@@ -397,7 +397,7 @@ def _resolve_real_quasar_ipv4s(timeout: float = 2.0) -> list[str]:
         try:
             for host in _QUASAR_HOSTS:
                 try:
-                    infos = socket.getaddrinfo(host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
+                    infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
                 except OSError:
                     continue
                 for info in infos:

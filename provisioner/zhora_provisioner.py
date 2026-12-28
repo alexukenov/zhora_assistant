@@ -141,6 +141,382 @@ def _vpn_node_priority(uri: str, parsed: dict[str, Any]) -> tuple[int, int]:
     return (rank, is_ru)
 
 
+def _looks_like_clash_yaml(raw: str) -> bool:
+    s = str(raw or "").strip()
+    if not s or s.lower().startswith(("vless://", "vmess://", "trojan://", "ss://", "ssconf://", "http://", "https://", "socks5://", "socks5h://")):
+        return False
+    if "[interface]" in s.lower() and "[peer]" in s.lower():
+        return False
+    return bool(re.search(r"(?m)^proxies\s*:", s))
+
+
+def _strip_yaml_inline_comment(val: str) -> str:
+    in_s = False
+    in_d = False
+    esc_next = False
+    for i, ch in enumerate(val):
+        if esc_next:
+            esc_next = False
+            continue
+        if in_d and ch == "\\":
+            esc_next = True
+            continue
+        if ch == "'" and not in_d:
+            in_s = not in_s
+        elif ch == '"' and not in_s:
+            in_d = not in_d
+        elif ch == "#" and not in_s and not in_d and (i == 0 or val[i - 1].isspace()):
+            return val[:i].rstrip()
+    return val.strip()
+
+
+def _parse_yaml_scalar(raw: str) -> Any:
+    s = _strip_yaml_inline_comment(str(raw or "").strip())
+    if not s or s in ("null", "~", "Null", "NULL"):
+        return ""
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        inner = s[1:-1]
+        if s[0] == '"':
+            inner = inner.replace('\\"', '"').replace("\\\\", "\\")
+        else:
+            inner = inner.replace("''", "'")
+        return inner
+    low = s.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if re.fullmatch(r"-?\d+", s):
+        try:
+            return int(s)
+        except ValueError:
+            pass
+    return s
+
+
+def _split_yaml_flow(s: str, sep: str = ",") -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    in_s = False
+    in_d = False
+    esc_next = False
+    for ch in s:
+        if esc_next:
+            cur.append(ch)
+            esc_next = False
+            continue
+        if in_d and ch == "\\":
+            cur.append(ch)
+            esc_next = True
+            continue
+        if ch == "'" and not in_d:
+            in_s = not in_s
+            cur.append(ch)
+            continue
+        if ch == '"' and not in_s:
+            in_d = not in_d
+            cur.append(ch)
+            continue
+        if not in_s and not in_d:
+            if ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth = max(0, depth - 1)
+            elif ch == sep and depth == 0:
+                parts.append("".join(cur).strip())
+                cur = []
+                continue
+        cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_yaml_flow_dict(raw: str) -> dict[str, Any]:
+    s = raw.strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return {}
+    out: dict[str, Any] = {}
+    for item in _split_yaml_flow(s[1:-1], ","):
+        if ":" not in item:
+            continue
+        k_raw, v_raw = item.split(":", 1)
+        k = str(_parse_yaml_scalar(k_raw)).strip()
+        v_s = _strip_yaml_inline_comment(v_raw.strip())
+        if not k:
+            continue
+        if v_s.startswith("{") and v_s.endswith("}"):
+            out[k] = _parse_yaml_flow_dict(v_s)
+        elif v_s.startswith("[") and v_s.endswith("]"):
+            out[k] = [_parse_yaml_scalar(x) for x in _split_yaml_flow(v_s[1:-1], ",")]
+        else:
+            out[k] = _parse_yaml_scalar(v_s)
+    return out
+
+
+def _parse_clash_proxy_blocks(text: str) -> list[dict[str, Any]]:
+    lines = text.splitlines()
+    in_proxies = False
+    base_indent = 0
+    proxies: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    cur_indent = 0
+    # stack of (indent, dict_ref) for nested blocks like reality-opts / ws-opts / headers
+    stack: list[tuple[int, dict[str, Any]]] = []
+
+    def _flush() -> None:
+        nonlocal cur, stack
+        if cur:
+            proxies.append(cur)
+        cur = None
+        stack = []
+
+    for raw_ln in lines:
+        stripped = raw_ln.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_ln) - len(raw_ln.lstrip(" "))
+        if not in_proxies:
+            if re.match(r"^proxies\s*:\s*$", stripped) or re.match(r"^proxies\s*:\s*\[", stripped):
+                in_proxies = True
+                base_indent = indent
+                if "[" in stripped and "]" in stripped:
+                    inner = stripped[stripped.index("[") + 1 : stripped.rindex("]")]
+                    for item in _split_yaml_flow(inner, ","):
+                        d = _parse_yaml_flow_dict(item)
+                        if d:
+                            proxies.append(d)
+                    break
+            continue
+
+        # End of proxies section on another top-level key
+        if indent <= base_indent and not stripped.startswith("-"):
+            break
+
+        if stripped.startswith("- "):
+            after = stripped[2:].strip()
+            # Item of the proxies list (allow same indent or slightly indented)
+            if cur is None or indent <= cur_indent:
+                _flush()
+                cur_indent = indent
+                if after.startswith("{") and after.endswith("}"):
+                    cur = _parse_yaml_flow_dict(after)
+                    _flush()
+                    continue
+                cur = {}
+                stack = [(indent + 2, cur)]
+                if ":" in after:
+                    k_raw, v_raw = after.split(":", 1)
+                    k = str(_parse_yaml_scalar(k_raw)).strip()
+                    v_s = _strip_yaml_inline_comment(v_raw.strip())
+                    if v_s.startswith("{") and v_s.endswith("}"):
+                        cur[k] = _parse_yaml_flow_dict(v_s)
+                    elif v_s == "":
+                        sub: dict[str, Any] = {}
+                        cur[k] = sub
+                        stack.append((indent + 3, sub))
+                    else:
+                        cur[k] = _parse_yaml_scalar(v_s)
+                continue
+
+        if cur is None or ":" not in stripped:
+            continue
+
+        while len(stack) > 1 and indent < stack[-1][0]:
+            stack.pop()
+        target = stack[-1][1]
+        k_raw, v_raw = stripped.split(":", 1)
+        k = str(_parse_yaml_scalar(k_raw)).strip()
+        v_s = _strip_yaml_inline_comment(v_raw.strip())
+        if not k:
+            continue
+        if v_s.startswith("{") and v_s.endswith("}"):
+            target[k] = _parse_yaml_flow_dict(v_s)
+        elif v_s.startswith("[") and v_s.endswith("]"):
+            target[k] = [_parse_yaml_scalar(x) for x in _split_yaml_flow(v_s[1:-1], ",")]
+        elif v_s == "":
+            sub = {}
+            target[k] = sub
+            stack.append((indent + 2, sub))
+        else:
+            target[k] = _parse_yaml_scalar(v_s)
+
+    _flush()
+    return proxies
+
+
+def _clash_proxy_to_uri(p: dict[str, Any]) -> str:
+    import base64
+    import urllib.parse
+
+    ptype = str(p.get("type") or "").strip().lower()
+    server = str(p.get("server") or "").strip()
+    try:
+        port = int(p.get("port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not server or port <= 0:
+        return ""
+    host_fmt = f"[{server}]" if (":" in server and not server.startswith("[")) else server
+    name = str(p.get("name") or server).strip()
+    frag = urllib.parse.quote(name, safe="")
+
+    if ptype == "vless":
+        uid = str(p.get("uuid") or "").strip()
+        if not uid:
+            return ""
+        q: dict[str, str] = {"encryption": "none"}
+        net = str(p.get("network") or "tcp").strip().lower()
+        q["type"] = net if net in ("tcp", "ws", "grpc", "http", "h2") else "tcp"
+        ro = p.get("reality-opts") if isinstance(p.get("reality-opts"), dict) else {}
+        if ro and str(ro.get("public-key") or "").strip():
+            q["security"] = "reality"
+            q["pbk"] = str(ro.get("public-key")).strip()
+            if str(ro.get("short-id") or "").strip():
+                q["sid"] = str(ro.get("short-id")).strip()
+        elif bool(p.get("tls")):
+            q["security"] = "tls"
+        else:
+            q["security"] = "none"
+        sni = str(p.get("servername") or p.get("sni") or "").strip()
+        if sni:
+            q["sni"] = sni
+        fp = str(p.get("client-fingerprint") or p.get("fp") or "").strip()
+        if fp:
+            q["fp"] = fp
+        flow = str(p.get("flow") or "").strip()
+        if flow:
+            q["flow"] = flow
+        if q["type"] == "ws":
+            wso = p.get("ws-opts") if isinstance(p.get("ws-opts"), dict) else {}
+            if str(wso.get("path") or "").strip():
+                q["path"] = str(wso.get("path")).strip()
+            hdrs = wso.get("headers") if isinstance(wso.get("headers"), dict) else {}
+            ws_host = str(hdrs.get("Host") or hdrs.get("host") or "").strip()
+            if ws_host:
+                q["host"] = ws_host
+        elif q["type"] == "grpc":
+            go = p.get("grpc-opts") if isinstance(p.get("grpc-opts"), dict) else {}
+            if str(go.get("grpc-service-name") or "").strip():
+                q["serviceName"] = str(go.get("grpc-service-name")).strip()
+        return f"vless://{urllib.parse.quote(uid, safe='-')}@{host_fmt}:{port}?{urllib.parse.urlencode(q)}#{frag}"
+
+    if ptype == "vmess":
+        uid = str(p.get("uuid") or "").strip()
+        if not uid:
+            return ""
+        net = str(p.get("network") or "tcp").strip().lower()
+        wso = p.get("ws-opts") if isinstance(p.get("ws-opts"), dict) else {}
+        hdrs = wso.get("headers") if isinstance(wso.get("headers"), dict) else {}
+        go = p.get("grpc-opts") if isinstance(p.get("grpc-opts"), dict) else {}
+        path_val = str(wso.get("path") or go.get("grpc-service-name") or "").strip()
+        host_val = str(hdrs.get("Host") or hdrs.get("host") or p.get("servername") or "").strip()
+        vm = {
+            "v": "2",
+            "ps": name,
+            "add": server,
+            "port": str(port),
+            "id": uid,
+            "aid": str(p.get("alterId") or 0),
+            "scy": str(p.get("cipher") or "auto"),
+            "net": net,
+            "type": "none",
+            "host": host_val,
+            "path": path_val,
+            "tls": "tls" if bool(p.get("tls")) else "",
+            "sni": str(p.get("servername") or p.get("sni") or "").strip(),
+        }
+        b64 = base64.b64encode(json.dumps(vm, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        return f"vmess://{b64}"
+
+    if ptype == "trojan":
+        pw = str(p.get("password") or "").strip()
+        if not pw:
+            return ""
+        q = {}
+        sni = str(p.get("sni") or p.get("servername") or "").strip()
+        if sni:
+            q["sni"] = sni
+        net = str(p.get("network") or "tcp").strip().lower()
+        if net in ("ws", "grpc"):
+            q["type"] = net
+        if net == "ws":
+            wso = p.get("ws-opts") if isinstance(p.get("ws-opts"), dict) else {}
+            if str(wso.get("path") or "").strip():
+                q["path"] = str(wso.get("path")).strip()
+            hdrs = wso.get("headers") if isinstance(wso.get("headers"), dict) else {}
+            ws_host = str(hdrs.get("Host") or hdrs.get("host") or "").strip()
+            if ws_host:
+                q["host"] = ws_host
+        elif net == "grpc":
+            go = p.get("grpc-opts") if isinstance(p.get("grpc-opts"), dict) else {}
+            if str(go.get("grpc-service-name") or "").strip():
+                q["serviceName"] = str(go.get("grpc-service-name")).strip()
+        if bool(p.get("skip-cert-verify")):
+            q["allowInsecure"] = "1"
+        qs = f"?{urllib.parse.urlencode(q)}" if q else ""
+        return f"trojan://{urllib.parse.quote(pw, safe='')}@{host_fmt}:{port}{qs}#{frag}"
+
+    if ptype == "ss":
+        cipher = str(p.get("cipher") or "").strip()
+        pw = str(p.get("password") or "").strip()
+        if not cipher or not pw:
+            return ""
+        creds = base64.urlsafe_b64encode(f"{cipher}:{pw}".encode("utf-8")).decode("ascii").rstrip("=")
+        return f"ss://{creds}@{host_fmt}:{port}#{frag}"
+
+    if ptype in ("socks5", "http"):
+        user = str(p.get("username") or "").strip()
+        pw = str(p.get("password") or "").strip()
+        auth = ""
+        if user:
+            auth = urllib.parse.quote(user, safe="")
+            if pw:
+                auth += ":" + urllib.parse.quote(pw, safe="")
+            auth += "@"
+        return f"{ptype}://{auth}{host_fmt}:{port}#{frag}"
+
+    return ""
+
+
+def parse_clash_yaml_proxies(raw: str) -> list[str]:
+    uris: list[str] = []
+    for block in _parse_clash_proxy_blocks(str(raw or "")):
+        u = _clash_proxy_to_uri(block)
+        if u:
+            uris.append(u)
+    return uris
+
+
+def resolve_vpn_yaml_nodes(raw: str) -> dict[str, Any]:
+    candidates = parse_clash_yaml_proxies(raw)
+    seen: set[str] = set()
+    real_nodes: list[dict[str, Any]] = []
+    info_nodes: list[dict[str, Any]] = []
+    for uri in candidates:
+        if uri in seen:
+            continue
+        seen.add(uri)
+        p = parse_vpn_config_preview(uri)
+        if not p.get("ok"):
+            continue
+        entry = {**p, "uri": uri}
+        if _is_info_vpn_node(p):
+            info_nodes.append(entry)
+        else:
+            real_nodes.append(entry)
+    nodes = real_nodes if real_nodes else info_nodes
+    if not nodes:
+        return {
+            "ok": False,
+            "error": "В файле Clash/Mihomo YAML не найдено поддерживаемых серверов (VLESS, VMess, Trojan, Shadowsocks, SOCKS5/HTTP).",
+        }
+    nodes.sort(key=lambda n: _vpn_node_priority(n["uri"], n))
+    return {"ok": True, "count": len(nodes), "best": nodes[0], "nodes": nodes, "from_clash_yaml": True}
+
+
 def resolve_vpn_subscription(sub_url: str, timeout: float = 12.0) -> dict[str, Any]:
     """Download a v2ray/Outline subscription URL and return prioritized VPN node URIs."""
     import base64
@@ -254,10 +630,15 @@ def resolve_vpn_subscription(sub_url: str, timeout: float = 12.0) -> dict[str, A
         plain_lines = [ln.strip() for ln in text.splitlines() if ln.strip().lower().startswith(supported_prefixes)]
         if plain_lines:
             candidates = plain_lines
+        elif _looks_like_clash_yaml(text):
+            candidates = parse_clash_yaml_proxies(text)
         else:
             try:
                 decoded = _decode_b64_flex("".join(text.split())).decode("utf-8", errors="replace")
-                candidates = [ln.strip() for ln in decoded.splitlines() if ln.strip().lower().startswith(supported_prefixes)]
+                if _looks_like_clash_yaml(decoded):
+                    candidates = parse_clash_yaml_proxies(decoded)
+                else:
+                    candidates = [ln.strip() for ln in decoded.splitlines() if ln.strip().lower().startswith(supported_prefixes)]
             except Exception:
                 candidates = []
 
@@ -434,6 +815,22 @@ def parse_vpn_config_preview(raw: str) -> dict[str, Any]:
             }
         except Exception:
             return {"ok": False, "error": "Не удалось распознать ключ Outline / ss://"}
+
+    if _looks_like_clash_yaml(s):
+        parsed_yaml = resolve_vpn_yaml_nodes(s)
+        if not parsed_yaml.get("ok"):
+            return parsed_yaml
+        best = parsed_yaml["best"]
+        return {
+            "ok": True,
+            "protocol": "clash_yaml",
+            "protocol_label": f"Clash YAML ({parsed_yaml['count']} узл.)",
+            "server": best.get("server", ""),
+            "port": best.get("port", 443),
+            "label": best.get("label", best.get("server", "")),
+            "is_subscription": True,
+            "node_count": parsed_yaml["count"],
+        }
 
     if _looks_like_subscription_url(s):
         norm_url = ("https://" + s[9:]) if low.startswith("ssconf://") else s
@@ -753,8 +1150,8 @@ def test_standalone_vpn(
 ) -> dict[str, Any]:
     """Validate and live-test a VPN key or v2ray subscription (prefers testing directly on speaker)."""
     raw = str(raw_config or "").strip()
-    if _looks_like_subscription_url(raw):
-        sub = resolve_vpn_subscription(raw)
+    if _looks_like_subscription_url(raw) or _looks_like_clash_yaml(raw):
+        sub = resolve_vpn_yaml_nodes(raw) if _looks_like_clash_yaml(raw) else resolve_vpn_subscription(raw)
         if not sub.get("ok"):
             return sub
         nodes = list(sub.get("nodes") or [])
@@ -2060,6 +2457,7 @@ class RootStandController:
         firmware_zip: str = "",
         dhcp_auto: bool = False,
         target_mac: str = "",
+        force_l2_arp: bool = False,
     ) -> dict[str, Any]:
         norm_mode = "downgrade" if str(mode).strip().lower() == "downgrade" else "activate"
         target_ip = (ip or "").strip()
@@ -2147,7 +2545,9 @@ class RootStandController:
         use_win_l2_arp = False
         if _is_windows_platform():
             win_caps = detect_windows_network_capabilities()
-            use_win_l2_arp = not bool(win_caps.get("wifi_available") or win_caps.get("hotspot_supported"))
+            use_win_l2_arp = bool(force_l2_arp) or not bool(
+                win_caps.get("wifi_available") and win_caps.get("hotspot_supported")
+            )
 
         cmd = self._equasar_cmd(
             norm_mode,
@@ -2548,6 +2948,7 @@ class RootStandController:
             "factory_ota_platform": factory_ota_platform,
             "factory_ota_version": factory_ota_version,
             "pc_ip": self._local_ip_override or ZC.detect_lan_ip(self._target_ip),
+            "local_ip": self._local_ip_override or ZC.detect_lan_ip(self._target_ip),
             "router_ip": router_ip,
             "router_info": detect_router_info(router_ip),
             "target_ip": self._target_ip,
@@ -2784,11 +3185,12 @@ def detect_windows_network_capabilities(force_refresh: bool = False) -> dict[str
         }
 
     ps = r"""
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $hasWifi = $false
 try {
   $adapters = Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue
   foreach ($a in $adapters) {
-    if ($a.Status -eq 'Not Present') { continue }
+    if ($a.Status -eq 'Not Present' -or $a.Status -eq 'Disabled') { continue }
     $pm = [string]$a.PhysicalMediaType
     $nm = [string]$a.Name
     $desc = [string]$a.InterfaceDescription
@@ -2800,15 +3202,26 @@ try {
     }
   }
 } catch {}
-$canHotspot = $hasWifi
-try {
-  Add-Type -AssemblyName System.Runtime.WindowsRuntime
-  $profile = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
-  if ($profile) {
-    $cap = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::GetTetheringCapabilityFromConnectionProfile($profile)
-    $canHotspot = ($cap -eq 'Enabled')
+$canHotspot = $false
+if ($hasWifi) {
+  try {
+    $svc = Get-Service icssvc -ErrorAction SilentlyContinue
+    $svcOk = (-not $svc) -or ($svc.StartType -ne 'Disabled')
+    if ($svcOk) {
+      Add-Type -AssemblyName System.Runtime.WindowsRuntime
+      $profile = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
+      if ($profile) {
+        $cap = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::GetTetheringCapabilityFromConnectionProfile($profile)
+        if ($cap -eq 'Enabled') {
+          $mgr = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($profile)
+          if ($mgr) { $canHotspot = $true }
+        }
+      }
+    }
+  } catch {
+    $canHotspot = $false
   }
-} catch {}
+}
 Write-Output ("WIFI=" + ([int]$hasWifi) + "|HOTSPOT=" + ([int]$canHotspot))
 """
     wifi_ok = False
@@ -2817,7 +3230,9 @@ Write-Output ("WIFI=" + ([int]$hasWifi) + "|HOTSPOT=" + ([int]$canHotspot))
         kwargs: dict[str, Any] = {
             "capture_output": True,
             "text": True,
-            "timeout": 5,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 8,
             "check": False,
         }
         if os.name == "nt":
@@ -2830,7 +3245,7 @@ Write-Output ("WIFI=" + ([int]$hasWifi) + "|HOTSPOT=" + ([int]$canHotspot))
         m = re.search(r"WIFI=([01])\|HOTSPOT=([01])", out)
         if m:
             wifi_ok = m.group(1) == "1"
-            hotspot_ok = m.group(2) == "1"
+            hotspot_ok = bool(wifi_ok and (m.group(2) == "1"))
     except Exception:
         wifi_ok = False
         hotspot_ok = False
@@ -2841,7 +3256,7 @@ Write-Output ("WIFI=" + ([int]$hasWifi) + "|HOTSPOT=" + ([int]$canHotspot))
         "windivert_bundled": wd_ok,
         "npcap_installed": npcap_ok,
         "wifi_available": wifi_ok,
-        "hotspot_supported": hotspot_ok,
+        "hotspot_supported": bool(wifi_ok and hotspot_ok),
     }
 
 
@@ -2934,7 +3349,9 @@ def start_windows_hotspot() -> dict[str, Any]:
     if os.name != "nt":
         return {"ok": False, "fallback_settings": True, "platform": sys.platform}
     ps = r"""
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = 'Stop'
+try { Start-Service icssvc -ErrorAction SilentlyContinue } catch {}
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
   $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
@@ -2956,8 +3373,8 @@ try {
     } catch {}
   }
 } catch {}
-if ($profiles.Count -eq 0) { throw 'Нет активного интернет-подключения' }
-$lastErr = 'Не удалось включить точку доступа'
+if ($profiles.Count -eq 0) { throw 'NO_INTERNET_PROFILE' }
+$lastErr = 'HOTSPOT_FAILED'
 foreach ($prof in $profiles) {
   try {
     $mgr = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($prof)
@@ -2965,7 +3382,7 @@ foreach ($prof in $profiles) {
     if (-not $alreadyOn) {
       $res = AwaitOp ($mgr.StartTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
       if ($res.Status -ne 'Success') {
-        $lastErr = "Статус: $($res.Status)"
+        $lastErr = "STATUS:$($res.Status)"
         continue
       }
     }
@@ -2979,10 +3396,22 @@ foreach ($prof in $profiles) {
 }
 throw $lastErr
 """
+    def _friendly_hotspot_err(raw: str) -> str:
+        low = (raw or "").lower()
+        if "0x80070426" in low or "icssvc" in low or "service" in low or "не запущена" in low:
+            return "Служба мобильного хот-спота Windows отключена или не поддерживается этим Wi-Fi адаптером."
+        if "disabled" in low or "policy" in low or "notsupported" in low or "noaccount" in low or "status:" in low:
+            return "Этот Wi-Fi адаптер или настройки Windows не поддерживают временную точку доступа."
+        if "no_internet_profile" in low:
+            return "Windows не нашла активное интернет-подключение для раздачи временной сети."
+        return "Не удалось включить временную Wi-Fi сеть автоматически."
+
     try:
         kwargs: dict[str, Any] = {
             "capture_output": True,
             "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
             "timeout": 25,
             "check": False,
         }
@@ -3002,10 +3431,16 @@ throw $lastErr
         return {
             "ok": False,
             "fallback_settings": True,
-            "error": (r.stderr or out or "Не удалось включить точку доступа автоматически.").strip()[:240],
+            "hotspot_unavailable": True,
+            "error": _friendly_hotspot_err((r.stderr or "") + "\n" + out),
         }
-    except Exception as exc:
-        return {"ok": False, "fallback_settings": True, "error": str(exc)[:240]}
+    except Exception:
+        return {
+            "ok": False,
+            "fallback_settings": True,
+            "hotspot_unavailable": True,
+            "error": "Не удалось включить временную Wi-Fi сеть автоматически.",
+        }
 
 
 def stop_windows_hotspot() -> dict[str, Any]:
@@ -3013,6 +3448,7 @@ def stop_windows_hotspot() -> dict[str, Any]:
     if os.name != "nt":
         return {"ok": False, "platform": sys.platform}
     ps = r"""
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
@@ -3053,6 +3489,8 @@ Write-Output "ALREADY_OFF"
         kwargs: dict[str, Any] = {
             "capture_output": True,
             "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
             "timeout": 20,
             "check": False,
         }
@@ -3065,9 +3503,9 @@ Write-Output "ALREADY_OFF"
         out = (r.stdout or "").strip()
         if r.returncode == 0 and ("STOPPED" in out or "ALREADY_OFF" in out):
             return {"ok": True, "stopped": "STOPPED" in out}
-        return {"ok": False, "error": (r.stderr or out or "Не удалось выключить точку доступа.").strip()[:240]}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)[:240]}
+        return {"ok": False, "error": "Не удалось выключить точку доступа."}
+    except Exception:
+        return {"ok": False, "error": "Не удалось выключить точку доступа."}
 
 
 def _ensure_ssh_keypair(cfg: dict) -> tuple[Path, str]:
@@ -3456,10 +3894,11 @@ class ProvisionJobManager:
         cfg["station"]["vpn_config"] = vpn_config_opt
         extra_secrets = [s for s in (soloist_key, vpn_config_opt) if s]
         sub_resolved_msg = ""
-        if station_mode == "standalone" and vpn_enabled_opt and _looks_like_subscription_url(vpn_config_opt):
-            sub = resolve_vpn_subscription(vpn_config_opt)
+        if station_mode == "standalone" and vpn_enabled_opt and (_looks_like_subscription_url(vpn_config_opt) or _looks_like_clash_yaml(vpn_config_opt)):
+            is_yaml = _looks_like_clash_yaml(vpn_config_opt)
+            sub = resolve_vpn_yaml_nodes(vpn_config_opt) if is_yaml else resolve_vpn_subscription(vpn_config_opt)
             if not sub.get("ok"):
-                raise RuntimeError(sub.get("error") or "Не удалось раскрыть ссылку подписки VPN.")
+                raise RuntimeError(sub.get("error") or "Не удалось раскрыть конфигурацию VPN.")
             best = sub["best"]
             vpn_config_opt = str(best.get("uri") or "").strip()
             cfg["station"]["vpn_config"] = vpn_config_opt
@@ -4871,10 +5310,10 @@ def sync_standalone_config_to_station(
         vpn_raw = str(st.get("vpn_config") or "").strip()
         if vpn_raw:
             extra_secrets.append(vpn_raw)
-        if bool(st.get("vpn_enabled")) and vpn_raw and _looks_like_subscription_url(vpn_raw):
-            sub = resolve_vpn_subscription(vpn_raw)
+        if bool(st.get("vpn_enabled")) and vpn_raw and (_looks_like_subscription_url(vpn_raw) or _looks_like_clash_yaml(vpn_raw)):
+            sub = resolve_vpn_yaml_nodes(vpn_raw) if _looks_like_clash_yaml(vpn_raw) else resolve_vpn_subscription(vpn_raw)
             if not sub.get("ok"):
-                return {"ok": False, "error": sub.get("error") or "Не удалось раскрыть ссылку подписки VPN."}
+                return {"ok": False, "error": sub.get("error") or "Не удалось раскрыть конфигурацию VPN."}
             best_uri = str((sub.get("best") or {}).get("uri") or "").strip()
             if best_uri:
                 st["vpn_config"] = best_uri

@@ -70,10 +70,21 @@ def mac_to_eui64_link_local(mac: bytes) -> str:
 
 def _run_cmd(cmd: list[str], timeout: float = 3.0) -> tuple[int, str]:
     try:
+        run_cmd = list(cmd)
         kwargs: dict = {"capture_output": True, "text": True, "timeout": timeout, "check": False}
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        proc = subprocess.run(cmd, **kwargs)
+            kwargs["encoding"] = "utf-8"
+            kwargs["errors"] = "replace"
+            if run_cmd and str(run_cmd[0]).lower().startswith("powershell"):
+                for idx in range(len(run_cmd) - 1):
+                    if str(run_cmd[idx]).lower() == "-command":
+                        run_cmd[idx + 1] = (
+                            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+                            + str(run_cmd[idx + 1])
+                        )
+                        break
+        proc = subprocess.run(run_cmd, **kwargs)
         return proc.returncode, proc.stdout or ""
     except Exception:
         return 1, ""

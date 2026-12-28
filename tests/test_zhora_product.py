@@ -1453,6 +1453,129 @@ class StandaloneConfigTest(unittest.TestCase):
                 self.assertEqual(formatted[0]["repeat_days"], [1, 3, 5])
                 self.assertEqual(formatted[1]["id"], "2")
 
+    def test_windows_hotspot_windivert_rdnss_and_clash_yaml_fixes(self):
+        import io
+        import socket
+        import subprocess
+        from unittest import mock
+
+        from provisioner import zhora_provisioner as ZP
+        from provisioner.equasar import targeted_rdnss as TR
+        from provisioner.equasar import windivert_dns as WD
+
+        # 1. detect_windows_network_capabilities: WIFI=0 MUST force hotspot_supported=False
+        old_cache = ZP._WIN_CAPS_CACHE
+        try:
+            ZP._WIN_CAPS_CACHE = None
+            fake_proc = subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="WIFI=0|HOTSPOT=1\n", stderr=""
+            )
+            with (
+                mock.patch.object(ZP, "_is_windows_platform", return_value=True),
+                mock.patch.object(ZP, "is_windows_npcap_installed", return_value=False),
+                mock.patch.object(ZP, "is_windows_windivert_available", return_value=True),
+                mock.patch.object(ZP.subprocess, "run", return_value=fake_proc) as m_run,
+            ):
+                caps = ZP.detect_windows_network_capabilities(force_refresh=True)
+                self.assertFalse(caps["wifi_available"])
+                self.assertFalse(caps["hotspot_supported"])
+                cmd_str = " ".join(m_run.call_args.args[0])
+                self.assertIn("UTF8Encoding", cmd_str)
+                self.assertIn("CreateFromConnectionProfile", cmd_str)
+        finally:
+            ZP._WIN_CAPS_CACHE = old_cache
+
+        # 2. windivert_dns._resolve_real_quasar_ipv4s MUST work with positional-only getaddrinfo lambda
+        pos_only_gai = lambda host, port, *args: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.158.134.158", 443))
+        ]
+        with mock.patch.object(WD.socket, "getaddrinfo", pos_only_gai):
+            ips = WD._resolve_real_quasar_ipv4s(timeout=2.0)
+            self.assertIn("93.158.134.158", ips)
+
+        # 3. targeted_rdnss._run_cmd injects UTF-8 encoding for PowerShell on Windows
+        with (
+            mock.patch.object(TR.os, "name", "nt"),
+            mock.patch.object(TR.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "Беспроводная сеть\n", "")) as m_ps,
+        ):
+            rc, out = TR._run_cmd(["powershell", "-NoProfile", "-Command", "Write-Output ok"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.strip(), "Беспроводная сеть")
+            called_cmd = m_ps.call_args.args[0]
+            self.assertIn("UTF8Encoding", called_cmd[-1])
+            self.assertEqual(m_ps.call_args.kwargs.get("encoding"), "utf-8")
+
+        # 4. Clash / Mihomo YAML (block-style + flow-style)
+        block_yaml = """
+proxies:
+  - name: "DE Reality"
+    type: vless
+    server: de.example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    network: tcp
+    tls: true
+    servername: www.microsoft.com
+    client-fingerprint: chrome
+    flow: xtls-rprx-vision
+    reality-opts:
+      public-key: TESTPUBLICKEY123
+      short-id: abcd1234
+  - name: "NL VMess WS"
+    type: vmess
+    server: nl.example.com
+    port: 443
+    uuid: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee
+    alterId: 0
+    cipher: auto
+    tls: true
+    servername: ws.example.com
+    network: ws
+    ws-opts:
+      path: /ws
+      headers:
+        Host: ws.example.com
+  - name: "FI Trojan"
+    type: trojan
+    server: fi.example.com
+    port: 443
+    password: secret-trojan-pass
+    sni: fi.example.com
+  - {name: "PL SS", type: ss, server: pl.example.com, port: 8388, cipher: chacha20-ietf-poly1305, password: secret-ss-pass}
+proxy-groups:
+  - name: Auto
+    type: select
+"""
+        self.assertTrue(ZP._looks_like_clash_yaml(block_yaml))
+        uris = ZP.parse_clash_yaml_proxies(block_yaml)
+        self.assertEqual(len(uris), 4)
+        self.assertTrue(uris[0].startswith("vless://11111111-2222-3333-4444-555555555555@de.example.com:443?"))
+        self.assertIn("security=reality", uris[0])
+        self.assertIn("pbk=TESTPUBLICKEY123", uris[0])
+        self.assertIn("sid=abcd1234", uris[0])
+        self.assertTrue(uris[1].startswith("vmess://"))
+        self.assertTrue(uris[2].startswith("trojan://secret-trojan-pass@fi.example.com:443?"))
+        self.assertTrue(uris[3].startswith("ss://"))
+
+        preview = ZP.parse_vpn_config_preview(block_yaml)
+        self.assertTrue(preview["ok"])
+        self.assertEqual(preview["protocol"], "clash_yaml")
+        self.assertEqual(preview["node_count"], 4)
+        self.assertIn("Clash YAML", preview["protocol_label"])
+
+        # resolve_vpn_subscription decodes Clash YAML response seamlessly
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        with mock.patch.object(ZP.urllib.request, "urlopen", return_value=_FakeResp(block_yaml.encode("utf-8"))):
+            sub = ZP.resolve_vpn_subscription("https://sub.example.com/clash.yaml")
+            self.assertTrue(sub["ok"])
+            self.assertEqual(sub["count"], 4)
+            self.assertEqual(sub["best"]["server"], "de.example.com")
+
 
 if __name__ == "__main__":
     unittest.main()

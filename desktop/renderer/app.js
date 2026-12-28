@@ -144,6 +144,118 @@
     },
   };
 
+  const LLM_PRESETS = [
+    {
+      id: "gemini",
+      title: "Google Gemini",
+      badge: "Бесплатно",
+      badgeCls: "ok",
+      provider: "gemini",
+      base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+      model: "gemini-3.1-flash-lite",
+      models: [],
+      keyUrl: "https://aistudio.google.com/apikey",
+      keyBtn: "Получить бесплатный ключ ↗",
+      placeholder: "AIza…",
+      desc: "Быстрый, бесплатный и с голосовыми в Telegram.",
+      note: "В РФ работает через VPN на колонке.",
+    },
+    {
+      id: "deepseek",
+      title: "DeepSeek",
+      badge: "Без VPN",
+      badgeCls: "cyan",
+      provider: "openai_compatible",
+      base_url: "https://api.deepseek.com/v1",
+      model: "deepseek-chat",
+      models: ["deepseek-chat"],
+      keyUrl: "https://platform.deepseek.com/api_keys",
+      keyBtn: "Получить ключ DeepSeek ↗",
+      placeholder: "sk-…",
+      desc: "Отличный русский, работает в РФ без VPN.",
+      note: "Работает из России без VPN. Выбрана быстрая deepseek-chat (reasoner слишком долгий для голоса). Голосовые в Telegram-боте доступны только на Gemini.",
+    },
+    {
+      id: "openai",
+      title: "ChatGPT (OpenAI)",
+      badge: "GPT",
+      badgeCls: "",
+      provider: "openai_compatible",
+      base_url: "https://api.openai.com/v1",
+      model: "gpt-4o-mini",
+      models: ["gpt-4o-mini", "gpt-4.1-mini", "gpt-4o"],
+      keyUrl: "https://platform.openai.com/api-keys",
+      keyBtn: "Ключи OpenAI ↗",
+      placeholder: "sk-proj-…",
+      desc: "Классический ChatGPT, точный вызов команд.",
+      note: "В РФ нужен VPN на колонке. Для быстрого голоса лучше gpt-4o-mini или gpt-4.1-mini.",
+    },
+    {
+      id: "openrouter",
+      title: "OpenRouter",
+      badge: "100+ моделей",
+      badgeCls: "",
+      provider: "openai_compatible",
+      base_url: "https://openrouter.ai/api/v1",
+      model: "openai/gpt-4o-mini",
+      models: ["openai/gpt-4o-mini", "deepseek/deepseek-chat", "anthropic/claude-3.5-haiku", "google/gemini-2.5-flash"],
+      keyUrl: "https://openrouter.ai/keys",
+      keyBtn: "Ключи OpenRouter ↗",
+      placeholder: "sk-or-v1-…",
+      desc: "Один ключ для Claude, GPT, DeepSeek и Gemini.",
+      note: "Модель задаётся в формате автор/модель (можно выбрать кнопкой ниже или вписать свою).",
+    },
+    {
+      id: "groq",
+      title: "Groq",
+      badge: "Молния",
+      badgeCls: "ok",
+      provider: "openai_compatible",
+      base_url: "https://api.groq.com/openai/v1",
+      model: "llama-3.3-70b-versatile",
+      models: ["llama-3.3-70b-versatile", "meta-llama/llama-4-scout-17b-16e-instruct"],
+      keyUrl: "https://console.groq.com/keys",
+      keyBtn: "Получить ключ Groq ↗",
+      placeholder: "gsk_…",
+      desc: "Сверхбыстрые ответы на Llama, есть бесплатный лимит.",
+      note: "Молниеносный голосовой отклик; в РФ может понадобиться VPN.",
+    },
+    {
+      id: "custom",
+      title: "Свой сервер",
+      badge: "Ollama / API",
+      badgeCls: "",
+      provider: "openai_compatible",
+      base_url: "",
+      model: "",
+      models: [],
+      keyUrl: "",
+      keyBtn: "",
+      placeholder: "sk-… (для локальной Ollama: ollama)",
+      desc: "Ollama, vLLM или корпоративный OpenAI API.",
+      note: "Укажи полный адрес до /v1 (например http://192.168.1.10:11434/v1).",
+    },
+  ];
+
+  function detectLlmPreset(llm) {
+    const prov = String(llm?.provider || "gemini").trim().toLowerCase();
+    const base = String(llm?.base_url || "").trim().toLowerCase();
+    if (prov !== "openai_compatible" || base.includes("googleapis.com")) return "gemini";
+    if (base.includes("api.deepseek.com")) return "deepseek";
+    if (base.includes("api.openai.com")) return "openai";
+    if (base.includes("openrouter.ai")) return "openrouter";
+    if (base.includes("api.groq.com")) return "groq";
+    return "custom";
+  }
+
+  function llmPresetById(id) {
+    return LLM_PRESETS.find((p) => p.id === id) || LLM_PRESETS[0];
+  }
+
+  // Expose catalog for wizard.js (single source of truth)
+  window.ZHORA_LLM_PRESETS = LLM_PRESETS;
+  window.detectZhoraLlmPreset = detectLlmPreset;
+
   // --- App State ---
   let bootInfo = null;
   let config = null;
@@ -157,6 +269,7 @@
   let standaloneNeedsSync = false;
 
   let activeCardId = null; // null | "speaker" | cardId
+  let llmSelectedPreset = null;
   let musicTab = "yandex"; // "yandex" | "spotify"
   let remindersCache = null;
   let remindersOffline = false;
@@ -927,7 +1040,10 @@
     try {
       const res = await api("POST", "/api/station/pull-standalone-config", { ip });
       if (res?.ok && res.has_standalone_config) {
-        if (res.config && typeof res.config === "object") config = res.config;
+        if (res.config && typeof res.config === "object") {
+          config = res.config;
+          if (res.changed) llmSelectedPreset = null;
+        }
         remindersCache = Array.isArray(res.reminders) ? res.reminders : [];
         remindersOffline = false;
         remindersError = "";
@@ -1152,15 +1268,21 @@
           badgeCls: kids ? "cyan" : "ok",
           isOn: true,
         };
-      case "llm":
+      case "llm": {
+        const lp = llmPresetById(detectLlmPreset(config?.llm));
+        const mod = String(config?.llm?.model || "").trim();
+        const sub = lp.id === "gemini"
+          ? "Google Gemini (рекомендуется)"
+          : mod ? `${lp.title} · ${mod}` : lp.title;
         return {
           title: "Интеллект",
-          sub: config?.llm?.provider === "openai_compatible" ? `OpenAI-совместимый · ${config?.llm?.model || ""}` : "Gemini (рекомендуется)",
+          sub,
           icon: ICONS.brain,
           badge: hasKey ? "Подключён" : "Нужен ключ",
           badgeCls: hasKey ? "ok" : "warn",
           isOn: hasKey,
         };
+      }
       case "vpn":
         return {
           title: "VPN на колонке",
@@ -1613,67 +1735,124 @@
 
   function renderLlmBody(body) {
     const llm = config.llm || {};
-    const isGemini = (llm.provider || "gemini") !== "openai_compatible";
+    const curId = llmSelectedPreset || detectLlmPreset(llm);
+    const preset = llmPresetById(curId);
+    const isGemini = preset.id === "gemini";
+    const isCustom = preset.id === "custom";
+    const apiKey = String(llm.api_key || "").trim();
+    const keyMismatchWarn = (() => {
+      if (!apiKey) return "";
+      if (isGemini && apiKey.startsWith("sk-")) {
+        return "Похоже, сейчас вставлен ключ от OpenAI / DeepSeek / OpenRouter (начинается на sk-). Для Google Gemini нужен ключ AIza…";
+      }
+      if (!isGemini && apiKey.startsWith("AIza")) {
+        return `Похоже, сейчас вставлен ключ от Google Gemini (начинается на AIza…). Для ${preset.title} нужен отдельный API-ключ.`;
+      }
+      return "";
+    })();
+
+    const modelChipsHtml = preset.models.length > 1 ? `
+      <div class="llm-model-chips">
+        ${preset.models.map((m) => `<button type="button" class="wiz-chip ${(llm.model || "") === m ? "active" : ""}" data-llm-model="${esc(m)}">${esc(m)}</button>`).join("")}
+      </div>` : "";
 
     body.innerHTML = `
-      <div class="wiz-choice-grid" style="margin:0">
-        <button type="button" class="wiz-choice-card ${isGemini ? "active" : ""}" data-llm-prov="gemini">
-          <div class="wiz-choice-head">
-            <span class="wiz-choice-title">Google Gemini</span>
-            <span class="wiz-pill ok">Бесплатно</span>
-          </div>
-          <span class="wiz-choice-desc">Быстрый, умный и поддерживает голосовые в Telegram.</span>
-        </button>
-        <button type="button" class="wiz-choice-card ${!isGemini ? "active" : ""}" data-llm-prov="openai_compatible">
-          <div class="wiz-choice-head">
-            <span class="wiz-choice-title">OpenAI / Свой сервер</span>
-          </div>
-          <span class="wiz-choice-desc">OpenAI, OpenRouter, DeepSeek или локальная модель.</span>
-        </button>
+      <div class="llm-preset-grid" role="radiogroup" aria-label="Провайдер нейросети">
+        ${LLM_PRESETS.map((p) => `
+          <button type="button" class="wiz-choice-card llm-preset-card ${p.id === preset.id ? "active" : ""}" role="radio" aria-checked="${p.id === preset.id}" data-llm-preset="${esc(p.id)}">
+            <div class="wiz-choice-head">
+              <span class="wiz-choice-title">${esc(p.title)}</span>
+              ${p.badge ? `<span class="wiz-pill ${esc(p.badgeCls)}">${esc(p.badge)}</span>` : ""}
+            </div>
+            <span class="wiz-choice-desc">${esc(p.desc)}</span>
+          </button>
+        `).join("")}
       </div>
 
-      ${!isGemini ? `
-        <div class="field-grid">
-          <div class="field">
-            <label for="cpLlmBase">Base URL</label>
-            <input type="text" id="cpLlmBase" data-cfg="llm.base_url" value="${esc(llm.base_url || "")}" placeholder="https://api.openai.com/v1" />
-          </div>
-          <div class="field">
-            <label for="cpLlmModel">Модель</label>
-            <input type="text" id="cpLlmModel" data-cfg="llm.model" value="${esc(llm.model || "")}" placeholder="gpt-4o-mini" />
-          </div>
+      <div class="llm-config-panel">
+        <div class="llm-preset-note">${esc(preset.note)}</div>
+
+        <div class="field" style="margin:0">
+          <label for="cpLlmKey">API-ключ (${esc(preset.title)})</label>
+          ${secretInputHtml({ id: "cpLlmKey", cfgPath: "llm.api_key", value: llm.api_key || "", placeholder: preset.placeholder })}
         </div>
-      ` : ""}
 
-      <div class="field">
-        <label for="cpLlmKey">API-ключ</label>
-        ${secretInputHtml({ id: "cpLlmKey", cfgPath: "llm.api_key", value: llm.api_key || "", placeholder: isGemini ? "AIza…" : "sk-…" })}
-      </div>
+        ${keyMismatchWarn ? `<div class="notice warn">${esc(keyMismatchWarn)}</div>` : ""}
 
-      <div class="action-row compact">
-        <button type="button" class="btn primary sm" id="cpTestLlm">Проверить ключ</button>
-        ${isGemini ? `<button type="button" class="btn secondary sm" id="cpGetGeminiKey">Получить бесплатный ключ ↗</button>` : ""}
+        ${isCustom ? `
+          <div class="field-grid">
+            <div class="field" style="margin:0">
+              <label for="cpLlmBase">Base URL</label>
+              <input type="text" id="cpLlmBase" data-cfg="llm.base_url" value="${esc(llm.base_url || "")}" placeholder="https://api.example.com/v1" spellcheck="false" autocomplete="off" />
+            </div>
+            <div class="field" style="margin:0">
+              <label for="cpLlmModel">Модель</label>
+              <input type="text" id="cpLlmModel" data-cfg="llm.model" value="${esc(llm.model || "")}" placeholder="llama-3.3-70b" spellcheck="false" autocomplete="off" />
+            </div>
+          </div>
+        ` : (!isGemini ? `
+          <div class="field" style="margin:0">
+            <label for="cpLlmModel">Модель</label>
+            <input type="text" id="cpLlmModel" data-cfg="llm.model" value="${esc(llm.model || "")}" placeholder="${esc(preset.model)}" spellcheck="false" autocomplete="off" />
+            ${modelChipsHtml}
+          </div>
+          <details class="llm-adv">
+            <summary>Адрес сервера: <code>${esc(llm.base_url || preset.base_url)}</code></summary>
+            <div class="field" style="margin:8px 0 0">
+              <label for="cpLlmBase">Base URL (менять не нужно, если не используешь свой прокси)</label>
+              <input type="text" id="cpLlmBase" data-cfg="llm.base_url" value="${esc(llm.base_url || preset.base_url)}" placeholder="${esc(preset.base_url)}" spellcheck="false" autocomplete="off" />
+            </div>
+          </details>
+        ` : "")}
+
+        <div class="action-row compact">
+          <button type="button" class="btn primary sm" id="cpTestLlm">Проверить ключ</button>
+          ${preset.keyUrl ? `<button type="button" class="btn secondary sm" id="cpGetLlmKey">${esc(preset.keyBtn)}</button>` : ""}
+        </div>
+        <div class="notice hidden" id="cpResLlm"></div>
       </div>
-      <div class="notice hidden" id="cpResLlm"></div>
     `;
 
     bindAutoInputs(body);
-    $$("[data-llm-prov]", body).forEach((btn) => {
+
+    $$("[data-llm-preset]", body).forEach((btn) => {
       btn.addEventListener("click", async () => {
-        const prov = btn.dataset.llmProv;
-        setPath(config, "llm.provider", prov);
-        if (prov === "gemini") {
-          setPath(config, "llm.base_url", "https://generativelanguage.googleapis.com/v1beta/openai");
-          setPath(config, "llm.model", "gemini-3.1-flash-lite");
-        } else if (String(config?.llm?.base_url || "").includes("googleapis.com")) {
-          setPath(config, "llm.base_url", "https://api.openai.com/v1");
-          setPath(config, "llm.model", "gpt-4o-mini");
+        const nextId = btn.dataset.llmPreset;
+        const next = llmPresetById(nextId);
+        const prevId = llmSelectedPreset || detectLlmPreset(config?.llm);
+        llmSelectedPreset = next.id;
+        setPath(config, "llm.provider", next.provider);
+        if (next.id === "custom") {
+          const curBase = String(config?.llm?.base_url || "").trim();
+          const isKnown = LLM_PRESETS.some((p) => p.id !== "custom" && p.base_url && curBase.includes(p.base_url.replace(/^https:\/\//, "").split("/")[0]));
+          if (isKnown) {
+            setPath(config, "llm.base_url", "");
+            setPath(config, "llm.model", "");
+          }
+        } else {
+          setPath(config, "llm.base_url", next.base_url);
+          if (next.id !== prevId || !(config?.llm?.model || "").trim()) {
+            setPath(config, "llm.model", next.model);
+          }
         }
         await saveConfig(true, true, true);
+        updateAllCardHeaders();
         renderLlmBody(body);
       });
     });
-    $("#cpGetGeminiKey", body)?.addEventListener("click", () => openExternal("https://aistudio.google.com/apikey"));
+
+    $$("[data-llm-model]", body).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        setPath(config, "llm.model", btn.dataset.llmModel);
+        await saveConfig(true, true, true);
+        updateAllCardHeaders();
+        renderLlmBody(body);
+      });
+    });
+
+    $("#cpGetLlmKey", body)?.addEventListener("click", () => {
+      if (preset.keyUrl) openExternal(preset.keyUrl);
+    });
     $("#cpTestLlm", body)?.addEventListener("click", async (e) => {
       const btn = e.currentTarget;
       const resEl = $("#cpResLlm", body);
@@ -1731,7 +1910,7 @@
       <div class="field">
         <label for="cpVpnCfg">Ссылка подписки или ключ VPN</label>
         <textarea id="cpVpnCfg" rows="3" spellcheck="false" autocomplete="off"
-          placeholder="Вставь ссылку подписки v2ray (https://…), ключ (vless://, vmess://, ss://) или загрузи файл .conf">${esc(st.vpn_config || "")}</textarea>
+          placeholder="Вставь подписку (https://…), ключ (vless://, vmess://, ss://) или загрузи файл .conf / .yaml">${esc(st.vpn_config || "")}</textarea>
       </div>
 
       <div class="vpn-actions-row">
@@ -1807,8 +1986,8 @@
         return;
       }
       const res = await window.zhoraDesktop.pickTextFile({
-        title: "Выбери файл VPN (.conf)",
-        filters: [{ name: "VPN конфиг", extensions: ["conf", "txt"] }],
+        title: "Выбери файл VPN (.conf / .yaml)",
+        filters: [{ name: "VPN конфиг", extensions: ["conf", "yaml", "yml", "txt"] }],
       });
       if (res?.ok && res.content) {
         inp.value = res.content.trim();
