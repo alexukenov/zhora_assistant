@@ -1577,5 +1577,260 @@ proxy-groups:
             self.assertEqual(sub["best"]["server"], "de.example.com")
 
 
+class MacOsProvisioningHardeningTest(unittest.TestCase):
+    def test_darwin_lan_and_gateway_skip_rfc1918_utun_vpn(self):
+        ifconfig_out = (
+            "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n"
+            "\tinet 127.0.0.1 netmask 0xff000000\n"
+            "utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1420\n"
+            "\tinet 10.8.0.5 --> 10.8.0.1 netmask 0xffffffff\n"
+            "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+            "\tstatus: inactive\n"
+            "en7: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+            "\tinet 192.168.1.42 netmask 0xffffff00 broadcast 192.168.1.255\n"
+            "\tstatus: active\n"
+        )
+        netstat_out = (
+            "Routing tables\n"
+            "Internet:\n"
+            "Destination        Gateway            Flags               Netif Expire\n"
+            "default            10.8.0.1           UGScg               utun4\n"
+            "default            192.168.1.254      UGScIg                en7\n"
+        )
+        route_default_vpn = (
+            "   route to: default\n"
+            "destination: default\n"
+            "    gateway: 10.8.0.1\n"
+            "  interface: utun4\n"
+        )
+
+        def _fake_run(cmd, **_kw):
+            if cmd == ["ifconfig"]:
+                return mock.Mock(returncode=0, stdout=ifconfig_out)
+            if cmd == ["netstat", "-rn", "-f", "inet"]:
+                return mock.Mock(returncode=0, stdout=netstat_out)
+            if cmd == ["route", "-n", "get", "default"]:
+                return mock.Mock(returncode=0, stdout=route_default_vpn)
+            return mock.Mock(returncode=1, stdout="")
+
+        with (
+            mock.patch.object(ZC.sys, "platform", "darwin"),
+            mock.patch.object(ZC.subprocess, "run", side_effect=_fake_run),
+        ):
+            self.assertEqual(ZC.detect_lan_ip(), "192.168.1.42")
+            self.assertEqual(ZC.detect_gateway_ip(), "192.168.1.254")
+
+    def test_darwin_interface_ipv4s_skips_utun_keeps_en_and_bridge(self):
+        import importlib.util
+
+        eq_path = Path(__file__).resolve().parent.parent / "provisioner" / "equasar" / "equasar_server.py"
+        spec = importlib.util.spec_from_file_location("test_eq_darwin_ifaces", str(eq_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        ifconfig_out = (
+            "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n"
+            "\tinet 127.0.0.1 netmask 0xff000000\n"
+            "utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1420\n"
+            "\tinet 10.8.0.5 --> 10.8.0.1 netmask 0xffffffff\n"
+            "en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+            "\tinet 192.168.0.160 netmask 0xffffff00 broadcast 192.168.0.255\n"
+            "bridge100: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+            "\tinet 192.168.2.1 netmask 0xffffff00 broadcast 192.168.2.255\n"
+        )
+
+        def _fake_check_output(cmd, **_kw):
+            if cmd[0] == "ip":
+                raise FileNotFoundError("ip not found on macOS")
+            if cmd[0] == "ifconfig":
+                return ifconfig_out.encode("utf-8")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with (
+            mock.patch.object(mod.os, "name", "posix"),
+            mock.patch("subprocess.check_output", side_effect=_fake_check_output),
+        ):
+            ips = mod._interface_ipv4s()
+        self.assertNotIn("10.8.0.5", ips)
+        self.assertIn("192.168.0.160", ips)
+        self.assertIn("192.168.2.1", ips)
+
+    def test_darwin_dns_forward_gateway_and_getaddrinfo_fallback(self):
+        import importlib.util
+        import socket
+        import struct
+
+        eq_path = Path(__file__).resolve().parent.parent / "provisioner" / "equasar" / "equasar_server.py"
+        spec = importlib.util.spec_from_file_location("test_eq_darwin_gw_fb", str(eq_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def _query(txid: bytes, name: str, qtype: int = 1) -> bytes:
+            labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in name.split(".")) + b"\x00"
+            return txid + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + labels + struct.pack("!HH", qtype, 1)
+
+        sent_to: list[tuple[str, int]] = []
+
+        class GatewayOnlySock:
+            def __init__(self, *_a, **_kw):
+                self._last_tx = b"\x00\x00"
+                self._last_host = ""
+
+            def setsockopt(self, *_a):
+                pass
+
+            def settimeout(self, _t):
+                pass
+
+            def sendto(self, data, addr):
+                sent_to.append(addr)
+                self._last_tx = data[:2]
+                self._last_host = addr[0]
+
+            def recvfrom(self, _n):
+                if self._last_host != "192.168.0.1":
+                    raise OSError("timeout")
+                return self._last_tx + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00gw", ("192.168.0.1", 53)
+
+            def close(self):
+                pass
+
+        class AlwaysFailSock:
+            def __init__(self, *_a, **_kw):
+                sent_to.append(("attempted", 53))
+
+            def setsockopt(self, *_a):
+                pass
+
+            def settimeout(self, _t):
+                pass
+
+            def sendto(self, _data, _addr):
+                raise OSError("network unreachable")
+
+            def recvfrom(self, _n):
+                raise OSError("network unreachable")
+
+            def close(self):
+                pass
+
+        old_platform = mod.sys.platform
+        old_gw = mod._ACTIVE_GATEWAY_IP
+        try:
+            mod.sys.platform = "darwin"
+            mod._ACTIVE_GATEWAY_IP = "192.168.0.1"
+            mod._DARWIN_DNS_CACHE.clear()
+            with (
+                mock.patch.object(mod, "_darwin_lan_ifindex", return_value=15),
+                mock.patch.object(mod, "local_ips", return_value=["192.168.0.160"]),
+                mock.patch.object(mod.socket, "socket", GatewayOnlySock),
+            ):
+                r_gw = mod._dns_forward(_query(b"\x12\x34", "gw-check.example", 1))
+                self.assertIsNotNone(r_gw)
+                self.assertEqual(r_gw[:2], b"\x12\x34")
+                self.assertIn(("192.168.0.1", 53), sent_to)
+
+            sent_to.clear()
+            mod._DARWIN_DNS_CACHE.clear()
+            gai_infos = [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.5", 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.0.160", 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0)),
+            ]
+            with (
+                mock.patch.object(mod, "_darwin_lan_ifindex", return_value=0),
+                mock.patch.object(mod, "local_ips", return_value=["192.168.0.160"]),
+                mock.patch.object(mod, "LOCAL_IP", "192.168.0.160"),
+                mock.patch.object(mod.socket, "socket", AlwaysFailSock),
+                mock.patch.object(mod.socket, "getaddrinfo", return_value=gai_infos) as m_gai,
+            ):
+                r1 = mod._dns_forward(_query(b"\xaa\x11", "fallback.example", 1))
+                self.assertIsNotNone(r1)
+                self.assertEqual(r1[:2], b"\xaa\x11")
+                self.assertEqual(r1[-4:], socket.inet_aton("93.184.216.34"))
+                self.assertEqual(m_gai.call_count, 1)
+                attempts_before = len(sent_to)
+
+                r2 = mod._dns_forward(_query(b"\xbb\x22", "fallback.example", 1))
+                self.assertIsNotNone(r2)
+                self.assertEqual(r2[:2], b"\xbb\x22")
+                self.assertEqual(r2[2:], r1[2:])
+                self.assertEqual(len(sent_to), attempts_before)
+        finally:
+            mod._DARWIN_DNS_CACHE.clear()
+            mod._ACTIVE_GATEWAY_IP = old_gw
+            mod.sys.platform = old_platform
+
+    def test_posix_stop_waits_for_stop_flag_before_terminate(self):
+        from provisioner import zhora_provisioner as ZPROV
+
+        # Case 1: process exits cleanly after stop.flag -> terminate() must NOT be called
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = ZPROV.RootStandController()
+            ctrl._work_dir = Path(td)
+            polls = {"n": 0}
+
+            class CleanProc:
+                def poll(self):
+                    polls["n"] += 1
+                    return None if polls["n"] < 2 else 0
+
+                def terminate(self):
+                    raise AssertionError("terminate() must not be called when process exits cleanly")
+
+            ctrl._proc = CleanProc()
+            own_checks = {"n": 0}
+
+            def _own_running():
+                own_checks["n"] += 1
+                return own_checks["n"] < 2
+
+            now_val = [0.0]
+
+            def _fake_mono():
+                now_val[0] += 0.2
+                return now_val[0]
+
+            with (
+                mock.patch.object(ZPROV.os, "name", "posix"),
+                mock.patch.object(ctrl, "_own_equasar_running", side_effect=_own_running),
+                mock.patch.object(ZPROV.time, "monotonic", side_effect=_fake_mono),
+                mock.patch.object(ZPROV.time, "sleep"),
+            ):
+                res = ctrl.stop()
+            self.assertTrue(res["ok"])
+            self.assertTrue((Path(td) / "stop.flag").is_file())
+
+        # Case 2: hung process -> after timeout terminate() IS called
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = ZPROV.RootStandController()
+            ctrl._work_dir = Path(td)
+            terminated = []
+
+            class HungProc:
+                def poll(self):
+                    return None
+
+                def terminate(self):
+                    terminated.append(True)
+
+            ctrl._proc = HungProc()
+            now_val = [0.0]
+
+            def _fake_mono():
+                now_val[0] += 1.0
+                return now_val[0]
+
+            with (
+                mock.patch.object(ZPROV.os, "name", "posix"),
+                mock.patch.object(ctrl, "_own_equasar_running", return_value=False),
+                mock.patch.object(ZPROV.time, "monotonic", side_effect=_fake_mono),
+                mock.patch.object(ZPROV.time, "sleep"),
+            ):
+                res = ctrl.stop()
+            self.assertTrue(res["ok"])
+            self.assertEqual(terminated, [True])
+
+
 if __name__ == "__main__":
     unittest.main()

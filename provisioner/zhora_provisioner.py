@@ -2709,18 +2709,18 @@ class RootStandController:
                         break
                     time.sleep(0.15)
         else:
+            # Give the elevated process time to exit cleanly via stop.flag (ARP restore,
+            # IPv6 ULA cleanup, port release) before terminating osascript or falling back to pkill.
+            wait_deadline = time.monotonic() + 3.5
+            while time.monotonic() < wait_deadline:
+                if not self._own_equasar_running() and (proc is None or proc.poll() is not None):
+                    break
+                time.sleep(0.15)
             if proc is not None and proc.poll() is None:
                 try:
                     proc.terminate()
                 except OSError:
                     pass
-            # Give the elevated process time to exit cleanly via stop.flag (including RDNSS cleanup)
-            # before falling back to silent pkill.
-            wait_deadline = time.monotonic() + 3.0
-            while time.monotonic() < wait_deadline:
-                if not self._own_equasar_running():
-                    break
-                time.sleep(0.15)
             if self._own_equasar_running():
                 try:
                     subprocess.run(

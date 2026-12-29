@@ -881,6 +881,123 @@ def _parse_windows_ipconfig_gateway(decoded_text: str, target_ip: str = "", loca
     return candidates[0][1]
 
 
+def _parse_darwin_default_en_ifaces(netstat_text: str) -> tuple[str, ...]:
+    """Return physical en* interfaces that hold a default IPv4 route with an RFC1918 gateway."""
+    ifaces: list[str] = []
+    for line in (netstat_text or "").splitlines():
+        cols = line.split()
+        if len(cols) < 4 or cols[0] != "default":
+            continue
+        iface = cols[-1]
+        gw = cols[1]
+        if not re.fullmatch(r"en\d+", iface):
+            continue
+        if not _is_rfc1918_ipv4(gw) or _is_vpn_or_bogus_ipv4(gw):
+            continue
+        if iface not in ifaces:
+            ifaces.append(iface)
+    return tuple(ifaces)
+
+
+def _parse_darwin_ifconfig_lan_ip(
+    ifconfig_text: str,
+    target_ip: str = "",
+    default_ifaces: tuple[str, ...] = (),
+) -> str:
+    """Pick the best physical LAN RFC1918 IPv4 address from macOS `ifconfig` output."""
+    sections: list[tuple[str, list[str]]] = []
+    cur_iface = ""
+    cur_lines: list[str] = []
+    for raw_line in (ifconfig_text or "").splitlines():
+        m_hdr = re.match(r"^([a-zA-Z0-9]+):\s+flags=", raw_line)
+        if m_hdr:
+            if cur_iface:
+                sections.append((cur_iface, cur_lines))
+            cur_iface = m_hdr.group(1)
+            cur_lines = []
+        elif cur_iface:
+            cur_lines.append(raw_line)
+    if cur_iface:
+        sections.append((cur_iface, cur_lines))
+
+    target_prefix = ""
+    t = (target_ip or "").strip()
+    if _is_rfc1918_ipv4(t):
+        target_prefix = ".".join(t.split(".")[:3]) + "."
+    def_set = set(default_ifaces or ())
+
+    candidates: list[tuple[int, str]] = []
+    for iface, lines in sections:
+        if not re.fullmatch(r"en\d+", iface):
+            continue
+        body = "\n".join(lines)
+        if re.search(r"^\s*status:\s*inactive\b", body, re.M):
+            continue
+        is_active = bool(re.search(r"^\s*status:\s*active\b", body, re.M))
+        for m_inet in re.finditer(
+            r"\binet\s+(\d{1,3}(?:\.\d{1,3}){3})(?:\s+netmask\s+(0x[0-9a-fA-F]+))?",
+            body,
+        ):
+            ipv4 = m_inet.group(1)
+            mask = (m_inet.group(2) or "").lower()
+            if not _is_rfc1918_ipv4(ipv4) or _is_vpn_or_bogus_ipv4(ipv4):
+                continue
+            if mask in ("0xfffffffc", "0xffffffff"):
+                continue
+            score = 0
+            if target_prefix and ipv4.startswith(target_prefix):
+                score += 8
+            if iface in def_set:
+                score += 4
+            if is_active:
+                score += 1
+            candidates.append((score, ipv4))
+
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def _parse_darwin_netstat_gateway(
+    netstat_text: str,
+    target_ip: str = "",
+    local_ip: str = "",
+) -> str:
+    """Pick the best physical LAN RFC1918 default gateway from macOS `netstat -rn -f inet` output."""
+    local_prefix = ""
+    loc = (local_ip or "").strip()
+    if _is_rfc1918_ipv4(loc):
+        local_prefix = ".".join(loc.split(".")[:3]) + "."
+    target_prefix = ""
+    t = (target_ip or "").strip()
+    if _is_rfc1918_ipv4(t):
+        target_prefix = ".".join(t.split(".")[:3]) + "."
+
+    candidates: list[tuple[int, str]] = []
+    for line in (netstat_text or "").splitlines():
+        cols = line.split()
+        if len(cols) < 4 or cols[0] != "default":
+            continue
+        gw = cols[1]
+        iface = cols[-1]
+        if not re.fullmatch(r"en\d+", iface):
+            continue
+        if not _is_rfc1918_ipv4(gw) or _is_vpn_or_bogus_ipv4(gw):
+            continue
+        score = 0
+        if local_prefix and gw.startswith(local_prefix):
+            score += 8
+        if target_prefix and gw.startswith(target_prefix):
+            score += 4
+        candidates.append((score, gw))
+
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
 def detect_lan_ip(target_ip: str = "") -> str:
     """Detect this computer's primary LAN IPv4 address, preferring RFC1918 over VPN TUN."""
     t = (target_ip or "").strip()
@@ -896,6 +1013,32 @@ def detect_lan_ip(target_ip: str = "") -> str:
             win_ip = _parse_windows_ipconfig_lan_ip(_decode_windows_oem(res.stdout or b""), t)
             if win_ip:
                 return win_ip
+        except Exception:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            if_res = subprocess.run(
+                ["ifconfig"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            ns_res = subprocess.run(
+                ["netstat", "-rn", "-f", "inet"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            def_ifaces = _parse_darwin_default_en_ifaces(ns_res.stdout or "")
+            mac_ip = _parse_darwin_ifconfig_lan_ip(
+                if_res.stdout or "",
+                target_ip=t,
+                default_ifaces=def_ifaces,
+            )
+            if mac_ip:
+                return mac_ip
         except Exception:
             pass
 
@@ -967,6 +1110,22 @@ def detect_gateway_ip(target_ip: str = "") -> str:
     """Detect the default gateway (router) IPv4 address."""
     try:
         if sys.platform == "darwin":
+            lan_hint = detect_lan_ip(target_ip)
+            lan_prefix = ".".join(lan_hint.split(".")[:3]) + "." if _is_rfc1918_ipv4(lan_hint) else ""
+            ns = subprocess.run(
+                ["netstat", "-rn", "-f", "inet"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            ns_gw = _parse_darwin_netstat_gateway(
+                ns.stdout or "",
+                target_ip=target_ip,
+                local_ip=lan_hint,
+            )
+            if ns_gw:
+                return ns_gw
             res = subprocess.run(
                 ["route", "-n", "get", "default"],
                 capture_output=True,
@@ -974,9 +1133,18 @@ def detect_gateway_ip(target_ip: str = "") -> str:
                 timeout=1.5,
                 check=False,
             )
-            m = re.search(r"gateway:\s*(\d{1,3}(?:\.\d{1,3}){3})", res.stdout or "")
-            if m and _is_ipv4(m.group(1)) and not _is_vpn_or_bogus_ipv4(m.group(1)):
-                return m.group(1)
+            rt_out = res.stdout or ""
+            m_gw = re.search(r"gateway:\s*(\d{1,3}(?:\.\d{1,3}){3})", rt_out)
+            m_if = re.search(r"interface:\s*(\S+)", rt_out)
+            if (
+                m_gw
+                and m_if
+                and re.fullmatch(r"en\d+", m_if.group(1))
+                and _is_rfc1918_ipv4(m_gw.group(1))
+                and not _is_vpn_or_bogus_ipv4(m_gw.group(1))
+                and (not lan_prefix or m_gw.group(1).startswith(lan_prefix))
+            ):
+                return m_gw.group(1)
             t = (target_ip or "").strip()
             if _is_rfc1918_ipv4(t):
                 rt = subprocess.run(
@@ -986,20 +1154,17 @@ def detect_gateway_ip(target_ip: str = "") -> str:
                     timeout=1.5,
                     check=False,
                 )
-                mt = re.search(r"gateway:\s*(\d{1,3}(?:\.\d{1,3}){3})", rt.stdout or "")
-                if mt and _is_rfc1918_ipv4(mt.group(1)):
+                rt_t_out = rt.stdout or ""
+                mt = re.search(r"gateway:\s*(\d{1,3}(?:\.\d{1,3}){3})", rt_t_out)
+                mi = re.search(r"interface:\s*(\S+)", rt_t_out)
+                iface_t = mi.group(1) if mi else ""
+                if (
+                    mt
+                    and not re.match(r"^(utun|ppp|ipsec)", iface_t)
+                    and _is_rfc1918_ipv4(mt.group(1))
+                    and not _is_vpn_or_bogus_ipv4(mt.group(1))
+                ):
                     return mt.group(1)
-            ns = subprocess.run(
-                ["netstat", "-rn", "-f", "inet"],
-                capture_output=True,
-                text=True,
-                timeout=1.5,
-                check=False,
-            )
-            for line in (ns.stdout or "").splitlines():
-                cols = line.split()
-                if len(cols) >= 4 and cols[0] == "default" and cols[-1].startswith("en") and _is_rfc1918_ipv4(cols[1]):
-                    return cols[1]
         elif sys.platform.startswith("linux"):
             route_path = Path("/proc/net/route")
             if route_path.is_file():

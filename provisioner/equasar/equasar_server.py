@@ -1587,9 +1587,19 @@ def _interface_ipv4s():
                         if m not in found:
                             found.append(m)
         else:
+            cur_iface = ""
+            is_ifconfig = cmd[0] == "ifconfig"
             for ln in out.splitlines():
+                if is_ifconfig and ln and not ln[0].isspace():
+                    hdr_tok = ln.split(":", 1)[0].strip()
+                    if hdr_tok:
+                        cur_iface = hdr_tok
                 s = ln.strip()
                 if s.startswith("inet "):
+                    if is_ifconfig and cur_iface and not (
+                        cur_iface.startswith("en") or cur_iface.startswith("bridge")
+                    ):
+                        continue
                     parts = s.split()
                     if len(parts) >= 2:
                         ip = parts[1].split("/", 1)[0]
@@ -1769,12 +1779,32 @@ def _dns_forward(query):
                         return query[:2] + cached[2:]
                     _DARWIN_DNS_CACHE.pop(cache_key, None)
         ifidx = _darwin_lan_ifindex()
+        gw = str(_ACTIVE_GATEWAY_IP or "").strip()
+        gw_valid = False
+        if gw and _is_private_lan_ip(gw):
+            try:
+                mine_gw = set(local_ips())
+            except Exception:
+                mine_gw = set()
+            gw_valid = gw not in mine_gw
         attempts = []
+        seen_attempts = set()
+
+        def _add_attempt(host, port, timeout_s, bound_if):
+            key = (host, port, bound_if)
+            if key not in seen_attempts:
+                seen_attempts.add(key)
+                attempts.append((host, port, timeout_s, bound_if))
+
         if ifidx > 0:
-            attempts.append(("1.1.1.1", 53, 0.5, ifidx))
-            attempts.append(("77.88.8.8", 53, 0.5, ifidx))
+            _add_attempt("1.1.1.1", 53, 0.5, ifidx)
+            _add_attempt("77.88.8.8", 53, 0.5, ifidx)
+            if gw_valid:
+                _add_attempt(gw, 53, 0.5, ifidx)
+        if gw_valid:
+            _add_attempt(gw, 53, 0.6, 0)
         for idx, (host, port) in enumerate(DARWIN_DNS_UPSTREAMS):
-            attempts.append((host, port, 0.6 if idx < 2 else 1.2, 0))
+            _add_attempt(host, port, 0.6 if idx < 2 else 1.2, 0)
         t0 = time.monotonic()
         for host, port, timeout_s, bound_if in attempts:
             s = None
@@ -1806,7 +1836,40 @@ def _dns_forward(query):
                         s.close()
                     except Exception:
                         pass
-        print(f"[dns-fwd] failed {_dns_name(qname)}", flush=True)
+        if qtype == 1 and qname:
+            try:
+                name_str = _dns_name(qname)
+                mine = set(local_ips())
+                if "LOCAL_IP" in globals():
+                    mine.add(LOCAL_IP)
+                infos = socket.getaddrinfo(name_str, None, socket.AF_INET)
+                ips = []
+                for info in infos:
+                    cand = info[4][0]
+                    if cand and cand not in mine and not _is_vpn_or_virtual_ip(cand) and cand not in ips:
+                        ips.append(cand)
+                if ips:
+                    resp = _dns_reply(query, ips)
+                    if cache_key is not None and len(resp) >= 12:
+                        now = time.monotonic()
+                        with _DARWIN_DNS_CACHE_LOCK:
+                            if len(_DARWIN_DNS_CACHE) > 256:
+                                oldest_key = min(_DARWIN_DNS_CACHE, key=lambda k: _DARWIN_DNS_CACHE[k][0])
+                                _DARWIN_DNS_CACHE.pop(oldest_key, None)
+                            _DARWIN_DNS_CACHE[cache_key] = (now, resp)
+                    return resp
+            except Exception:
+                pass
+        if qname:
+            name_str = _dns_name(qname)
+            now = time.monotonic()
+            with _DARWIN_DNS_CACHE_LOCK:
+                last_ts = _DNS_FWD_FAIL_LOG_TS.get(name_str, 0.0)
+                should_log = (now - last_ts) >= 15.0
+                if should_log:
+                    _DNS_FWD_FAIL_LOG_TS[name_str] = now
+            if should_log:
+                print(f"[dns-fwd] failed {name_str}", flush=True)
         return None
     qname, qtype = _dns_qname(query)
     cache_key = (qname, qtype) if qname is not None else None
