@@ -242,6 +242,31 @@ jobs:
       - name: Collect and hash release artifacts
         run: python packaging/collect_release_artifacts.py --platform ${{ matrix.platform_id }} --dist-dir desktop/dist --out-dir release-out
 
+      - name: Upload unsigned Windows installer for SignPath
+        id: upload_unsigned_win
+        if: matrix.platform_id == 'win_x64' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-win-installer
+          path: release-out/*.exe
+          retention-days: 1
+
+      - name: Sign Windows installer with SignPath
+        if: matrix.platform_id == 'win_x64' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'station-zhora' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload_unsigned_win.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-win
+
+      - name: Replace Windows installer with signed binary and refresh sha256
+        if: matrix.platform_id == 'win_x64' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        run: python -c "import hashlib,json,pathlib,shutil; s=sorted(pathlib.Path('signed-win').rglob('*.exe')); assert s, 'No signed exe found'; dsts=sorted(pathlib.Path('release-out').glob('*.exe')); assert dsts, 'No target exe'; d=dsts[0]; shutil.copy2(s[0],d); h=hashlib.sha256(d.read_bytes()).hexdigest(); sz=d.stat().st_size; mp=pathlib.Path('release-out/meta-win_x64.json'); m=json.loads(mp.read_text(encoding='utf-8')); m['downloads']['win_x64']['sha256']=h; m['downloads']['win_x64']['size_bytes']=sz; m['downloads']['win_x64']['size_mb']=round(sz/(1024*1024),1); mp.write_text(json.dumps(m,ensure_ascii=False,indent=2)+'\n',encoding='utf-8'); print('Replaced with signed installer:', d.name, h)"
+
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:

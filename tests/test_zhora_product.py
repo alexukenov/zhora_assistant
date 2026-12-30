@@ -1832,5 +1832,104 @@ class MacOsProvisioningHardeningTest(unittest.TestCase):
             self.assertEqual(terminated, [True])
 
 
+class WindowsPackagingHardeningTest(unittest.TestCase):
+    def test_ensure_windivert_installed_verifies_sha256_and_caches(self):
+        import hashlib
+        import io
+        import zipfile
+        from provisioner.equasar import windivert_dns as wd
+
+        dll_bytes = b"MZ-fake-windivert-dll"
+        sys_bytes = b"MZ-fake-windivert-sys"
+        dll_hash = hashlib.sha256(dll_bytes).hexdigest()
+        sys_hash = hashlib.sha256(sys_bytes).hexdigest()
+
+        def _make_zip(dll_payload: bytes, sys_payload: bytes) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("WinDivert-2.2.2-A/x64/WinDivert.dll", dll_payload)
+                zf.writestr("WinDivert-2.2.2-A/x64/WinDivert64.sys", sys_payload)
+                zf.writestr("WinDivert-2.2.2-A/LICENSE", "LGPLv3 test license")
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "windivert"
+            bad_zip = _make_zip(b"MZ-tampered-dll", sys_bytes)
+            with (
+                mock.patch.object(wd, "WINDIVERT_DLL_SHA256", dll_hash),
+                mock.patch.object(wd, "WINDIVERT_SYS_SHA256", sys_hash),
+                self.assertRaises(RuntimeError),
+            ):
+                wd.ensure_windivert_installed(
+                    dest,
+                    log_fn=lambda _m: None,
+                    download_fn=lambda _url, timeout=60.0: bad_zip,
+                )
+            self.assertFalse((dest / "WinDivert.dll").exists())
+
+            good_zip = _make_zip(dll_bytes, sys_bytes)
+            dl_calls = {"n": 0}
+
+            def _dl(_url, timeout=60.0):
+                dl_calls["n"] += 1
+                return good_zip
+
+            with (
+                mock.patch.object(wd, "WINDIVERT_DLL_SHA256", dll_hash),
+                mock.patch.object(wd, "WINDIVERT_SYS_SHA256", sys_hash),
+            ):
+                out1 = wd.ensure_windivert_installed(dest, log_fn=lambda _m: None, download_fn=_dl)
+                self.assertEqual(out1, dest)
+                self.assertEqual(dl_calls["n"], 1)
+                self.assertTrue((dest / "WinDivert.dll").is_file())
+                self.assertTrue((dest / "WinDivert64.sys").is_file())
+                self.assertTrue((dest / "LICENSE.txt").is_file())
+
+                # Second call hits SHA-256 verified cache and does not download again
+                out2 = wd.ensure_windivert_installed(dest, log_fn=lambda _m: None, download_fn=_dl)
+                self.assertEqual(out2, dest)
+                self.assertEqual(dl_calls["n"], 1)
+
+    def test_find_windivert_dir_uses_equasar_work_dir(self):
+        from provisioner.equasar import windivert_dns as wd
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "equasar_work"
+            wd_dir = work / "windivert"
+            wd_dir.mkdir(parents=True)
+            (wd_dir / "WinDivert.dll").write_bytes(b"MZ")
+            (wd_dir / "WinDivert64.sys").write_bytes(b"MZ")
+            with mock.patch.dict(
+                os.environ,
+                {"EQUASAR_WINDIVERT_DIR": "", "EQUASAR_WORK_DIR": str(work), "ZHORA_DATA_DIR": ""},
+                clear=False,
+            ):
+                self.assertEqual(wd.find_windivert_dir(), wd_dir)
+
+    def test_write_windows_version_file_generates_vs_version_info(self):
+        import importlib.util
+
+        be_path = Path(__file__).resolve().parent.parent / "packaging" / "build_engine.py"
+        spec = importlib.util.spec_from_file_location("zhora_build_engine_mod", str(be_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            ver_json = Path(td) / "version.json"
+            ver_json.write_text(
+                json.dumps({"version": "1.2.3-beta.4", "version_code": 10042, "channel": "beta"}),
+                encoding="utf-8",
+            )
+            out_file = Path(td) / "zhora-engine-version.txt"
+            res = mod.write_windows_version_file(out_file, version_json=ver_json)
+            self.assertEqual(res, out_file)
+            txt = out_file.read_text(encoding="utf-8")
+            self.assertIn("VSVersionInfo(", txt)
+            self.assertIn("Station Zhora Community", txt)
+            self.assertIn("1.2.3-beta.4", txt)
+            self.assertIn("(1, 2, 3, 10042)", txt)
+            self.assertIn("zhora-engine.exe", txt)
+
+
 if __name__ == "__main__":
     unittest.main()

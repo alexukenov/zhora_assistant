@@ -34,3 +34,8 @@ This project includes and integrates components from the following open-source p
 - **Wix Madefor Display** — designed by Dalton Maag for Wix (https://github.com/wix-incubator/wixmadefor).
 - **Golos Text** — designed by Alexandra Korolkova & Vitaly Kuzmin, Paratype (https://github.com/googlefonts/golos-text).
 - **JetBrains Mono** — designed by JetBrains s.r.o. (https://github.com/JetBrains/JetBrainsMono).
+
+## 7. WinDivert 2.2.2 (downloaded on demand, not bundled)
+- Source: https://github.com/basil00/WinDivert
+- License: **GNU Lesser General Public License v3.0 (LGPLv3)**
+- Notes: Unmodified official signed x64 binaries (`WinDivert.dll`, `WinDivert64.sys`) are **not** bundled in the repository or installer. On Windows they are downloaded on demand from `https://github.com/basil00/WinDivert/releases/tag/v2.2.2` when starting the hotspot activation stand and verified against hardcoded SHA-256 checksums.

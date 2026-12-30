@@ -15,6 +15,8 @@ Safe to import on macOS and Linux (all WinDivert/WinDLL calls are Windows-gated)
 from __future__ import annotations
 
 import ctypes
+import hashlib
+import io
 import ipaddress
 import os
 import socket
@@ -23,6 +25,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
+import zipfile
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -100,9 +104,35 @@ def _is_windows() -> bool:
     return sys.platform == "win32" or os.name == "nt"
 
 
+WINDIVERT_RELEASE_URL = "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip"
+WINDIVERT_DLL_SHA256 = "c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2"
+WINDIVERT_SYS_SHA256 = "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2"
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def find_windivert_dir() -> Path | None:
-    """Locate bundled WinDivert directory in dev checkout or PyInstaller bundle."""
+    """Locate WinDivert directory (on-demand data dir, env override, frozen bundle, or dev checkout)."""
     candidates: list[Path] = []
+    env_wd = str(os.environ.get("EQUASAR_WINDIVERT_DIR") or "").strip()
+    if env_wd:
+        candidates.append(Path(env_wd))
+    env_work = str(os.environ.get("EQUASAR_WORK_DIR") or "").strip()
+    if env_work:
+        candidates.append(Path(env_work) / "windivert")
+    env_data = str(os.environ.get("ZHORA_DATA_DIR") or "").strip()
+    if env_data:
+        candidates.append(Path(env_data) / "equasar" / "windivert")
+    if _is_windows():
+        appdata = str(os.environ.get("APPDATA") or "").strip()
+        if appdata:
+            candidates.append(Path(appdata) / "StationZhora" / "equasar" / "windivert")
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         candidates.append(Path(sys._MEIPASS) / "provisioner" / "equasar" / "windivert")
     candidates.append(Path(__file__).resolve().parent / "windivert")
@@ -113,8 +143,68 @@ def find_windivert_dir() -> Path | None:
 
 
 def is_windivert_available() -> bool:
-    """Return True if bundled WinDivert.dll and WinDivert64.sys are present."""
+    """Return True if WinDivert.dll and WinDivert64.sys are present."""
     return find_windivert_dir() is not None
+
+
+def ensure_windivert_installed(
+    dest_dir: Path,
+    log_fn=print,
+    download_fn=None,
+) -> Path:
+    """Download official signed WinDivert 2.2.2 (LGPLv3) x64 files on demand and verify SHA-256."""
+    dest = Path(dest_dir)
+    dll_path = dest / "WinDivert.dll"
+    sys_path = dest / "WinDivert64.sys"
+    lic_path = dest / "LICENSE.txt"
+
+    if dll_path.is_file() and sys_path.is_file():
+        if (
+            _sha256_file(dll_path) == WINDIVERT_DLL_SHA256
+            and _sha256_file(sys_path) == WINDIVERT_SYS_SHA256
+        ):
+            return dest
+
+    log_fn("Скачиваю официальный драйвер WinDivert 2.2.2 (LGPLv3) для режима временной сети…")
+    if download_fn is not None:
+        archive_bytes = download_fn(WINDIVERT_RELEASE_URL, timeout=60.0)
+    else:
+        with urllib.request.urlopen(WINDIVERT_RELEASE_URL, timeout=60.0) as resp:
+            archive_bytes = resp.read()
+
+    if not archive_bytes:
+        raise RuntimeError("Пустой ответ при загрузке WinDivert 2.2.2.")
+
+    with zipfile.ZipFile(io.BytesIO(archive_bytes), "r") as zf:
+        names = zf.namelist()
+        dll_member = next((n for n in names if n.endswith("/x64/WinDivert.dll")), "")
+        sys_member = next((n for n in names if n.endswith("/x64/WinDivert64.sys")), "")
+        lic_member = next((n for n in names if n.endswith("/LICENSE")), "")
+        if not dll_member or not sys_member:
+            raise RuntimeError("В архиве WinDivert отсутствуют x64/WinDivert.dll или x64/WinDivert64.sys.")
+        dll_bytes = zf.read(dll_member)
+        sys_bytes = zf.read(sys_member)
+        if dll_bytes[:2] != b"MZ" or sys_bytes[:2] != b"MZ":
+            raise RuntimeError("Файлы WinDivert не прошли проверку PE-заголовка (MZ).")
+        dll_hash = hashlib.sha256(dll_bytes).hexdigest()
+        sys_hash = hashlib.sha256(sys_bytes).hexdigest()
+        if dll_hash != WINDIVERT_DLL_SHA256 or sys_hash != WINDIVERT_SYS_SHA256:
+            raise RuntimeError(
+                "Контрольная сумма SHA-256 файлов WinDivert не совпадает с официальным релизом 2.2.2."
+            )
+        dest.mkdir(parents=True, exist_ok=True)
+        dll_path.write_bytes(dll_bytes)
+        sys_path.write_bytes(sys_bytes)
+        header = (
+            "WinDivert 2.2.2 (LGPLv3) - Unmodified binaries from official release\r\n"
+            "Source: https://github.com/basil00/WinDivert\r\n"
+            "Release: https://github.com/basil00/WinDivert/releases/tag/v2.2.2\r\n\r\n"
+        )
+        lic_body = zf.read(lic_member).decode("utf-8", errors="replace") if lic_member else ""
+        lic_path.write_text(header + lic_body, encoding="utf-8")
+
+    log_fn("WinDivert 2.2.2 загружен и проверен по SHA-256.")
+    return dest
 
 
 def _configure_windivert_dll(dll):

@@ -4690,16 +4690,28 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
 
     def test_windivert_struct_layout_and_packet_helpers(self):
         import ctypes
+        import tempfile
+        from unittest import mock
         from provisioner.equasar import windivert_dns as wd
 
         self.assertEqual(ctypes.sizeof(wd.WinDivertAddress), 80)
         self.assertEqual(wd.WinDivertAddress.Data.offset, 16)
 
-        wd_dir = wd.find_windivert_dir()
-        self.assertIsNotNone(wd_dir)
-        self.assertTrue((wd_dir / "WinDivert.dll").is_file())
-        self.assertTrue((wd_dir / "WinDivert64.sys").is_file())
-        self.assertTrue((wd_dir / "LICENSE.txt").is_file())
+        with tempfile.TemporaryDirectory() as td:
+            wd_custom = Path(td) / "custom_wd"
+            wd_custom.mkdir()
+            (wd_custom / "WinDivert.dll").write_bytes(b"MZ")
+            (wd_custom / "WinDivert64.sys").write_bytes(b"MZ")
+
+            wd_work = Path(td) / "work"
+            (wd_work / "windivert").mkdir(parents=True)
+            (wd_work / "windivert" / "WinDivert.dll").write_bytes(b"MZ")
+            (wd_work / "windivert" / "WinDivert64.sys").write_bytes(b"MZ")
+
+            with mock.patch.dict(os.environ, {"EQUASAR_WINDIVERT_DIR": str(wd_custom), "EQUASAR_WORK_DIR": ""}, clear=False):
+                self.assertEqual(wd.find_windivert_dir(), wd_custom)
+            with mock.patch.dict(os.environ, {"EQUASAR_WINDIVERT_DIR": "", "EQUASAR_WORK_DIR": str(wd_work)}, clear=False):
+                self.assertEqual(wd.find_windivert_dir(), wd_work / "windivert")
 
         dns_q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06quasar\x06yandex\x03net\x00\x00\x01\x00\x01"
         pkt = wd.build_ipv4_udp_packet("192.168.137.42", "77.88.8.8", 54321, 53, dns_q, ip_id=7)

@@ -40,6 +40,7 @@ packaging/models/
 packaging/.build_venv/
 standalone/bin/
 provisioner/standalone/
+provisioner/equasar/windivert/
 
 # Virtualenv & local backups / firmware / third-party repos
 tg_venv/

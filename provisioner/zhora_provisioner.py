@@ -2510,6 +2510,21 @@ class RootStandController:
             self._log(f"Не удалось подготовить сертификаты стенда: {err_msg}")
             return {"ok": False, "error": err_msg}
 
+        if _is_windows_platform():
+            try:
+                from provisioner.equasar.windivert_dns import ensure_windivert_installed
+                wd_dir = ensure_windivert_installed(
+                    work_dir / "windivert",
+                    log_fn=self._log,
+                    download_fn=_download_bytes,
+                )
+                os.environ["EQUASAR_WINDIVERT_DIR"] = str(wd_dir)
+            except Exception as exc:
+                self._log(
+                    f"⚠ Не удалось загрузить драйвер WinDivert для режима временной сети: {exc}. "
+                    "Доступны настройка через роутер и Npcap."
+                )
+
         with self._lock:
             if self._running:
                 return {"ok": True, "status": self.status_unlocked(), "message": "Стенд уже запущен"}
