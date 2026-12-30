@@ -98,6 +98,15 @@ npm run dist:linux                                   # Linux (AppImage, .deb)
 
 ---
 
+## Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- **Team roles:** Committers and reviewers (`@alexukenov`) review all changes from external contributors (including build and CI scripts). Releases are built exclusively via GitHub Actions from this repository and manually approved by the Approver (`@alexukenov`) prior to signing.
+- **Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user (e.g. connecting their own AI provider, Spotify, Telegram bot, calendar, or opt-in diagnostic report submission). All credentials and settings are stored locally.
+
+---
+
 ## Лицензия и отказ от ответственности
 
 Код проекта распространяется под [лицензией MIT](LICENSE). Информация о сторонних компонентах собрана в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

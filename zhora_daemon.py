@@ -1909,7 +1909,8 @@ class PCBridgeManager:
         if not enabled:
             self.stop()
             return False
-        port = int(pc_cfg.get("bridge_port") or 18791)
+        raw_port = pc_cfg.get("bridge_port")
+        port = 18791 if raw_port is None or raw_port == "" else int(raw_port)
         tok = str(pc_cfg.get("bridge_token") or "").strip()
         if not tok:
             tok = ZC.ensure_pc_bridge_token(cfg)
