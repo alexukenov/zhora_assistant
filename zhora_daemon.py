@@ -6,6 +6,7 @@ import argparse
 import base64
 from collections import deque
 import datetime
+import errno
 import hashlib
 import hmac
 import html as _html
@@ -1962,6 +1963,17 @@ class ThreadingControlServer(socketserver.ThreadingMixIn, http.server.HTTPServer
     allow_reuse_address = True
 
 
+def _is_client_disconnect_error(exc: BaseException) -> bool:
+    if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+        return True
+    if isinstance(exc, OSError):
+        if getattr(exc, "winerror", None) in (10053, 10054):
+            return True
+        if exc.errno in (errno.EPIPE, errno.ECONNRESET, errno.ECONNABORTED):
+            return True
+    return False
+
+
 def make_handler(manager: ServiceManager, control_token: str):
     class ControlHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1979,12 +1991,18 @@ def make_handler(manager: ServiceManager, control_token: str):
                 except Exception:
                     pass
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw)
+            except OSError as exc:
+                if _is_client_disconnect_error(exc):
+                    self.close_connection = True
+                    return
+                raise
 
         def _authorized(self) -> bool:
             if not control_token:
@@ -2975,6 +2993,12 @@ def make_handler(manager: ServiceManager, control_token: str):
                     return
 
                 self._send(404, {"ok": False, "error": "Not found"})
+            except OSError as exc:
+                if _is_client_disconnect_error(exc):
+                    self.close_connection = True
+                    return
+                LOG_BUFFER.append(f"[control-api] {method} {path} error: {type(exc).__name__}: {exc}", "error")
+                self._send(500, {"ok": False, "error": ZC.redact_secrets(f"{type(exc).__name__}: {exc}")})
             except Exception as exc:
                 LOG_BUFFER.append(f"[control-api] {method} {path} error: {type(exc).__name__}: {exc}", "error")
                 self._send(500, {"ok": False, "error": ZC.redact_secrets(f"{type(exc).__name__}: {exc}")})

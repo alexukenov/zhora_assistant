@@ -327,21 +327,23 @@ def find_yandex_neighbor_in_arp() -> tuple[str, bytes] | None:
     return None
 
 
-def resolve_ip_from_arp_by_mac(mac: bytes | str) -> str:
-    """Reverse-lookup an IPv4 neighbor matching MAC from the OS ARP cache."""
+def resolve_ips_from_arp_by_mac(mac: bytes | str) -> list[str]:
+    """Reverse-lookup all unique IPv4 neighbors matching MAC from the OS ARP cache."""
     if not mac:
-        return ""
+        return []
     try:
         target_mac = bytes(mac) if isinstance(mac, (bytes, bytearray)) else parse_mac(str(mac))
     except ValueError:
-        return ""
+        return []
     if len(target_mac) != 6:
-        return ""
+        return []
 
     out = _read_arp_table_raw()
     if not out:
-        return ""
+        return []
 
+    found: list[str] = []
+    seen: set[str] = set()
     for raw in out.splitlines():
         low = raw.lower()
         if "incomplete" in low or "failed" in low:
@@ -357,8 +359,17 @@ def resolve_ip_from_arp_by_mac(mac: bytes | str) -> str:
             continue
         m_ip = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", raw)
         if m_ip and _is_ipv4(m_ip.group(1)):
-            return m_ip.group(1)
-    return ""
+            ip = m_ip.group(1)
+            if ip not in seen:
+                seen.add(ip)
+                found.append(ip)
+    return found
+
+
+def resolve_ip_from_arp_by_mac(mac: bytes | str) -> str:
+    """Reverse-lookup an IPv4 neighbor matching MAC from the OS ARP cache."""
+    ips = resolve_ips_from_arp_by_mac(mac)
+    return ips[0] if ips else ""
 
 
 def find_lan_iface_for_ip(local_ip: str) -> str:

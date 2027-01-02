@@ -26,8 +26,9 @@ type musicDucker struct {
 	preDuckVol   int
 	duckedVol    int
 	restoreTimer *time.Timer
-	watcherGen   uint64
-	watcherTimer *time.Timer
+	watcherGen      uint64
+	watcherTimer    *time.Timer
+	watcherEmptyASR bool
 
 	// Tunables (overridden only in unit tests).
 	duckTargetPct int
@@ -369,6 +370,8 @@ func (r *Registry) RestoreVoiceDuckNow() {
 
 type quasarConvEvent struct {
 	Event string `json:"event"`
+	Kind  string `json:"kind"`
+	Text  string `json:"text"`
 	Route string `json:"route"`
 }
 
@@ -449,8 +452,7 @@ func (r *Registry) StartQuasarDuckWatcher(ctx context.Context) {
 
 func (r *Registry) handleQuasarConvEvent(ctx context.Context, ev quasarConvEvent) {
 	d := r.duck
-	switch ev.Event {
-	case "transcript", "request":
+	startWatcherDuck := func() {
 		if r.isVoiceDuckActiveOrDucked() {
 			return
 		}
@@ -482,8 +484,30 @@ func (r *Registry) handleQuasarConvEvent(ctx context.Context, ev quasarConvEvent
 			})
 		}
 		d.mu.Unlock()
+	}
+
+	switch ev.Event {
+	case "request":
+		if strings.EqualFold(ev.Kind, "TextInput") && strings.TrimSpace(ev.Text) == "" {
+			return
+		}
+		d.mu.Lock()
+		d.watcherEmptyASR = false
+		d.mu.Unlock()
+		startWatcherDuck()
+	case "transcript":
+		empty := strings.TrimSpace(ev.Text) == ""
+		d.mu.Lock()
+		d.watcherEmptyASR = empty
+		d.mu.Unlock()
+		if empty {
+			return
+		}
+		startWatcherDuck()
 	case "route":
 		d.mu.Lock()
+		emptyASR := d.watcherEmptyASR
+		d.watcherEmptyASR = false
 		wg := d.watcherGen
 		if wg != 0 {
 			if d.watcherTimer != nil {
@@ -494,11 +518,17 @@ func (r *Registry) handleQuasarConvEvent(ctx context.Context, ev quasarConvEvent
 		}
 		d.mu.Unlock()
 		if ev.Route == "yandex" && wg != 0 {
-			// Hold duck for ~6s while native Alice answers (timer, alarm, etc.).
-			r.EndVoiceDuck(wg, strings.Repeat("а", 45), false, false)
+			if emptyASR {
+				// Empty ASR (silence/false activation): restore music immediately.
+				r.EndVoiceDuck(wg, "", true, false)
+			} else {
+				// Hold duck for ~6s while native Alice answers (timer, alarm, etc.).
+				r.EndVoiceDuck(wg, strings.Repeat("а", 45), false, false)
+			}
 		}
 	case "cancel":
 		d.mu.Lock()
+		d.watcherEmptyASR = false
 		if d.watcherTimer != nil {
 			d.watcherTimer.Stop()
 			d.watcherTimer = nil

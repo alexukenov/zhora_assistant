@@ -3,6 +3,7 @@ package vpn
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -85,6 +86,9 @@ func TestBuildSingBoxConfigBytesSingleAndMultiNodeURLTest(t *testing.T) {
 	for _, ob := range multiMap.Outbounds {
 		if ob["tag"] == "proxy" && ob["type"] == "urltest" {
 			foundURLTest = true
+			if ob["interrupt_exist_connections"] != true {
+				t.Fatalf("expected interrupt_exist_connections=true on urltest, got %#v", ob["interrupt_exist_connections"])
+			}
 			rawObs, _ := json.Marshal(ob["outbounds"])
 			if string(rawObs) != `["proxy-0","proxy-1","proxy-2"]` {
 				t.Fatalf("unexpected urltest outbounds: %s", string(rawObs))
@@ -113,5 +117,23 @@ func TestConfigRedactSecretsIncludesVPNAndFallbacks(t *testing.T) {
 	red := cfg.RedactSecrets(cfg.VPN.Config + " | " + strings.Join(cfg.VPN.FallbackConfigs, " | "))
 	if strings.Contains(red, "primary-secret-token") || strings.Contains(red, "fallback-secret-1") || strings.Contains(red, "ZmFsbGJhY2stc2VjcmV0LTI=") {
 		t.Fatalf("expected VPN secrets redacted, got %q", red)
+	}
+}
+
+func TestVPNTransportErrDetectsDeadlineExceededAndImmediateFailover(t *testing.T) {
+	if !isVPNTransportErr(context.DeadlineExceeded) {
+		t.Fatal("expected context.DeadlineExceeded to be a VPN transport error")
+	}
+	if !isVPNTransportErr(errors.New(`Post "https://example.com": context deadline exceeded`)) {
+		t.Fatal("expected wrapped deadline exceeded to be a VPN transport error")
+	}
+	if !isImmediateFailoverErr(context.DeadlineExceeded) {
+		t.Fatal("expected context.DeadlineExceeded to trigger immediate failover")
+	}
+	if !isImmediateFailoverErr(errors.New("net/http: TLS handshake timeout")) {
+		t.Fatal("expected TLS handshake timeout to trigger immediate failover")
+	}
+	if isImmediateFailoverErr(errors.New("unexpected EOF")) {
+		t.Fatal("expected single EOF not to trigger immediate failover")
 	}
 }

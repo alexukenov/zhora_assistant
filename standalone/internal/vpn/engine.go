@@ -274,6 +274,9 @@ func isVPNTransportErr(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
 	low := strings.ToLower(err.Error())
 	return strings.Contains(low, "x509") ||
 		strings.Contains(low, "tls: ") ||
@@ -282,7 +285,65 @@ func isVPNTransportErr(err error) bool {
 		strings.Contains(low, "eof") ||
 		strings.Contains(low, "broken pipe") ||
 		strings.Contains(low, "timeout") ||
+		strings.Contains(low, "deadline exceeded") ||
 		strings.Contains(low, "refused")
+}
+
+func isImmediateFailoverErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "x509") ||
+		strings.Contains(low, "tls: ") ||
+		strings.Contains(low, "handshake") ||
+		strings.Contains(low, "timeout") ||
+		strings.Contains(low, "deadline exceeded") ||
+		strings.Contains(low, "refused")
+}
+
+func (m *Manager) TriggerHealthCheck(reason string) {
+	now := time.Now()
+	m.mu.Lock()
+	sb := m.singBox
+	if sb == nil || (!m.lastFailoverCheck.IsZero() && now.Sub(m.lastFailoverCheck) < 15*time.Second) {
+		m.mu.Unlock()
+		return
+	}
+	m.lastFailoverCheck = now
+	m.errCount = 0
+	m.mu.Unlock()
+
+	out, ok := sb.Outbound().Outbound("proxy")
+	if !ok {
+		return
+	}
+	updater, ok := out.(interface{ PerformUpdateCheck() })
+	if !ok {
+		return
+	}
+	go func() {
+		before := ""
+		if cur, ok := out.(interface{ Now() string }); ok {
+			before = cur.Now()
+		}
+		log.Printf("[vpn] %s -> triggering node health check (current=%s)", reason, before)
+		updater.PerformUpdateCheck()
+		after := ""
+		if cur, ok := out.(interface{ Now() string }); ok {
+			after = cur.Now()
+		}
+		m.CloseIdleConnections()
+		sb.CloseIdleConnections()
+		if after != "" && after != before {
+			log.Printf("[vpn] failover switched node: %s -> %s", before, after)
+		} else {
+			log.Printf("[vpn] node health check done (active=%s)", after)
+		}
+	}()
 }
 
 func (m *Manager) ReportTransportFailure(err error) {
@@ -296,7 +357,10 @@ func (m *Manager) ReportTransportFailure(err error) {
 	if sb == nil || err == nil || !isVPNTransportErr(err) {
 		return
 	}
-	isX509 := strings.Contains(strings.ToLower(err.Error()), "x509")
+	if isImmediateFailoverErr(err) {
+		m.TriggerHealthCheck("transport timeout/tls error")
+		return
+	}
 	now := time.Now()
 	shouldTrigger := false
 	m.mu.Lock()
@@ -305,24 +369,13 @@ func (m *Manager) ReportTransportFailure(err error) {
 		m.errCount = 0
 	}
 	m.errCount++
-	if isX509 && (m.lastFailoverCheck.IsZero() || now.Sub(m.lastFailoverCheck) >= 15*time.Second) {
+	if m.errCount >= 2 {
 		shouldTrigger = true
-	} else if m.errCount >= 2 && (m.lastFailoverCheck.IsZero() || now.Sub(m.lastFailoverCheck) >= 20*time.Second) {
-		shouldTrigger = true
-	}
-	if shouldTrigger {
-		m.lastFailoverCheck = now
 		m.errCount = 0
 	}
 	m.mu.Unlock()
-	if !shouldTrigger {
-		return
-	}
-	if out, ok := sb.Outbound().Outbound("proxy"); ok {
-		if updater, ok := out.(interface{ PerformUpdateCheck() }); ok {
-			log.Printf("[vpn] transport error detected -> triggering node health check")
-			go updater.PerformUpdateCheck()
-		}
+	if shouldTrigger {
+		m.TriggerHealthCheck("repeated transport error")
 	}
 }
 
@@ -482,7 +535,7 @@ func buildSingBoxConfigBytes(parsedNodes []*ParsedVPN, listenAddr string, bindAd
 			"interval":                    "3m",
 			"tolerance":                   150,
 			"idle_timeout":                "30m",
-			"interrupt_exist_connections": false,
+			"interrupt_exist_connections": true,
 		})
 		outbounds = append(outbounds, map[string]any{"type": "direct", "tag": "direct"})
 	}

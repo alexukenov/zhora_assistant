@@ -329,3 +329,120 @@ func TestVoiceDuckCustomPercentAndDisabled(t *testing.T) {
 		t.Fatal("expected no soloist calls when duck disabled")
 	}
 }
+
+func TestQuasarWatcherIgnoresEmptyTextInput(t *testing.T) {
+	reg := newTestDuckRegistry(t)
+	var mu sync.Mutex
+	var volCalls []string
+	reg.soloistExec = func(_ context.Context, args ...string) (string, error) {
+		if len(args) >= 2 && args[0] == "now" {
+			return `{"status":"playing","volume":100}`, nil
+		}
+		if len(args) == 2 && args[0] == "volume" {
+			mu.Lock()
+			volCalls = append(volCalls, args[1])
+			mu.Unlock()
+			return "ok", nil
+		}
+		return "", nil
+	}
+
+	reg.handleQuasarConvEvent(context.Background(), quasarConvEvent{
+		Event: "request",
+		Kind:  "TextInput",
+	})
+	time.Sleep(40 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(volCalls) != 0 {
+		t.Fatalf("expected empty TextInput not to duck, got volCalls=%v", volCalls)
+	}
+}
+
+func TestQuasarWatcherEmptyASRRestoresImmediatelyOnYandexRoute(t *testing.T) {
+	reg := newTestDuckRegistry(t)
+	reg.duck.minHold = 400 * time.Millisecond
+	reg.duck.cancelHold = 15 * time.Millisecond
+	var mu sync.Mutex
+	var volCalls []string
+	reg.soloistExec = func(_ context.Context, args ...string) (string, error) {
+		if len(args) >= 2 && args[0] == "now" {
+			return `{"status":"playing","volume":100}`, nil
+		}
+		if len(args) == 2 && args[0] == "volume" {
+			mu.Lock()
+			volCalls = append(volCalls, args[1])
+			mu.Unlock()
+			return "ok", nil
+		}
+		return "", nil
+	}
+	getCalls := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]string, len(volCalls))
+		copy(out, volCalls)
+		return out
+	}
+
+	ctx := context.Background()
+	reg.handleQuasarConvEvent(ctx, quasarConvEvent{Event: "request", Kind: "VoiceInput"})
+	waitForVolumes(t, getCalls, 1, time.Second)
+
+	start := time.Now()
+	reg.handleQuasarConvEvent(ctx, quasarConvEvent{Event: "transcript", Kind: "AsrResult", Text: ""})
+	reg.handleQuasarConvEvent(ctx, quasarConvEvent{Event: "route", Route: "yandex"})
+
+	got := waitForVolumes(t, getCalls, 3, 250*time.Millisecond)
+	if time.Since(start) >= 250*time.Millisecond {
+		t.Fatalf("expected immediate restore on empty ASR + yandex route, took %v", time.Since(start))
+	}
+	want := []string{"50", "75", "100"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("expected restore %v, got %v", want, got)
+	}
+}
+
+func TestQuasarWatcherNonEmptyASRStillHoldsForYandexRoute(t *testing.T) {
+	reg := newTestDuckRegistry(t)
+	reg.duck.minHold = 120 * time.Millisecond
+	reg.duck.cancelHold = 15 * time.Millisecond
+	var mu sync.Mutex
+	var volCalls []string
+	reg.soloistExec = func(_ context.Context, args ...string) (string, error) {
+		if len(args) >= 2 && args[0] == "now" {
+			return `{"status":"playing","volume":100}`, nil
+		}
+		if len(args) == 2 && args[0] == "volume" {
+			mu.Lock()
+			volCalls = append(volCalls, args[1])
+			mu.Unlock()
+			return "ok", nil
+		}
+		return "", nil
+	}
+	getCalls := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]string, len(volCalls))
+		copy(out, volCalls)
+		return out
+	}
+
+	ctx := context.Background()
+	reg.handleQuasarConvEvent(ctx, quasarConvEvent{Event: "request", Kind: "VoiceInput"})
+	waitForVolumes(t, getCalls, 1, time.Second)
+	reg.handleQuasarConvEvent(ctx, quasarConvEvent{Event: "transcript", Kind: "AsrResult", Text: "Сделай тише"})
+	reg.handleQuasarConvEvent(ctx, quasarConvEvent{Event: "route", Route: "yandex"})
+
+	time.Sleep(55 * time.Millisecond)
+	if got := getCalls(); !reflect.DeepEqual(got, []string{"50"}) {
+		t.Fatalf("expected duck to hold for non-empty ASR yandex route, got %v", got)
+	}
+	got := waitForVolumes(t, getCalls, 3, time.Second)
+	want := []string{"50", "75", "100"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("expected restore %v, got %v", want, got)
+	}
+}

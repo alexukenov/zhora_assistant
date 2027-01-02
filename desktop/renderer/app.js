@@ -1600,6 +1600,14 @@
         </div>
       </div>
 
+      <label class="switch-row">
+        <div>
+          <div class="switch-title">Дослушивать после ответа</div>
+          <div class="switch-desc">После ответа колонка сама открывает микрофон на 5 сек для продолжения диалога. Выключи, если мешает фоновая музыка или рядом стоящая колонка.</div>
+        </div>
+        <input type="checkbox" class="toggle" id="cpListenAfterReply" ${a.listen_after_reply !== false ? "checked" : ""} />
+      </label>
+
       <div class="field">
         <label>Характер общения</label>
         <div class="wiz-persona-grid">
@@ -1689,6 +1697,11 @@
         setPath(config, "assistant.wakeword_sensitivity", val);
         await saveConfig(false, true, true);
       });
+    });
+
+    $("#cpListenAfterReply", body)?.addEventListener("change", async (e) => {
+      setPath(config, "assistant.listen_after_reply", Boolean(e.target.checked));
+      await saveConfig(false, true, true);
     });
 
     // Smart city autocomplete via /api/geo/search

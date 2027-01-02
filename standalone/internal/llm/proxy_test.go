@@ -696,9 +696,22 @@ func TestSystemPromptIntentAndCancelGuidance(t *testing.T) {
 		"Оценивай ИТОГОВОЕ намерение всей фразы целиком",
 		`spotify_control(action="cancel")`,
 		"просто замолчать недостаточно",
+		`spotify_control(action="pause")`,
+		"НИКОГДА не говори «выключил / остановил / поставил на паузу / переключил / продолжил»",
 	} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("system prompt missing %q:\n%s", want, p)
+		}
+	}
+
+	ctrlOnly := []tools.ToolDef{{Type: "function", Function: tools.ToolFunction{Name: "spotify_control"}}}
+	pCtrl := srv.buildSystemPromptForTools(false, ctrlOnly, "Обстановка в комнате: прямо сейчас в колонке ИГРАЕТ трек «Ghostkeeper».")
+	for _, want := range []string{
+		`spotify_control(action="pause")`,
+		"НИКОГДА не говори «выключил / остановил / поставил на паузу / переключил / продолжил»",
+	} {
+		if !strings.Contains(pCtrl, want) {
+			t.Fatalf("control-only system prompt missing %q:\n%s", want, pCtrl)
 		}
 	}
 }

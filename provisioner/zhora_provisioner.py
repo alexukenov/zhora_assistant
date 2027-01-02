@@ -2145,8 +2145,16 @@ def relocate_station_ip(
     if saved_mac:
         try:
             from provisioner.equasar import targeted_dhcp as _TD
-            arp_ip = str(_TD.resolve_ip_from_arp_by_mac(saved_mac) or "").strip()
-            if arp_ip and arp_ip != exp:
+            arp_ips: list[str] = []
+            if hasattr(_TD, "resolve_ips_from_arp_by_mac"):
+                arp_ips = [str(x).strip() for x in (_TD.resolve_ips_from_arp_by_mac(saved_mac) or []) if str(x).strip()]
+            if not arp_ips:
+                single = str(_TD.resolve_ip_from_arp_by_mac(saved_mac) or "").strip()
+                if single:
+                    arp_ips = [single]
+            for arp_ip in arp_ips:
+                if not arp_ip or arp_ip == exp:
+                    continue
                 ssh_open = _tcp_open(arp_ip, ssh_port, timeout=0.8)
                 adb_open = _tcp_open(arp_ip, 5555, timeout=0.8)
                 if (
@@ -5591,12 +5599,27 @@ def sync_standalone_config_to_station(
             )
             soloist_removed = "REMOVED=1" in (rm_out or "")
 
-        # Update custom «Жора» wake-word sensitivity in flags.txt only when changed.
+        # Update custom «Жора» wake-word sensitivity in flags.txt only when changed,
+        # and heal duplicate quasar_launcher2 instances left by older builds.
         wakeword_updated = False
+        quasar_restart_snippet = (
+            "for p in $(pidof quasar_launcher2 2>/dev/null); do kill \"$p\" 2>/dev/null || true; done; "
+            "killall quasar_launcher2 quasar_launcher 2>/dev/null || true; "
+            "sleep 1; "
+            "for p in $(pidof quasar_launcher2 2>/dev/null); do kill -9 \"$p\" 2>/dev/null || true; done; "
+            "killall maind 2>/dev/null || true; "
+            "sleep 1; "
+            "killall -9 maind 2>/dev/null || true; "
+            "export LD_LIBRARY_PATH=/system/vendor/quasar:/system/vendor/quasar/libs:$LD_LIBRARY_PATH; "
+            "export PATH=/system/vendor/quasar:$PATH; "
+            "export GST_PLUGIN_PATH=/system/vendor/quasar/libs; "
+            "sh /system/vendor/quasar/run.sh </dev/null >/dev/null 2>&1 || true; "
+        )
         try:
             desired_sens = ZC.normalize_wakeword_sensitivity((data.get("assistant") or {}).get("wakeword_sensitivity", 60))
             _rc_ww, ww_out = t.run(
                 "F=/system/vendor/quasar/spotter_models/activation/alisa/flags.txt; "
+                "echo \"WW_QL_CNT=$(pidof quasar_launcher2 2>/dev/null | wc -w)\"; "
                 "if [ -f \"$F\" ] && grep -q 'ru-RU-custom-zhora' \"$F\" 2>/dev/null; then "
                 "  echo 'WW_FOUND=1'; "
                 "  echo \"WW_VER=$(grep -m1 '^version ' \"$F\" 2>/dev/null | cut -d' ' -f2-)\"; "
@@ -5606,42 +5629,57 @@ def sync_standalone_config_to_station(
                 timeout=8.0,
             )
             ww_kv = _parse_kv(ww_out)
+            try:
+                ql_cnt = int((ww_kv.get("WW_QL_CNT") or "1").strip())
+            except ValueError:
+                ql_cnt = 1
+            need_ww_write = False
+            want_thr = ""
+            want_sub = ""
             if ww_kv.get("WW_FOUND") == "1":
                 ww_ver = ww_kv.get("WW_VER", "")
                 ww_mode = "zhora_and_alisa" if "-alisa-" in ww_ver else "zhora_only"
                 want_thr, want_sub = ZC.wakeword_thresholds_for_sensitivity(desired_sens, mode=ww_mode)
                 cur_thr = ww_kv.get("WW_THR", "").strip()
                 cur_sub = ww_kv.get("WW_SUB", "").strip()
-                if cur_thr != want_thr or cur_sub != want_sub:
-                    rw_snip = _remount_rw_snippet("/system/vendor/quasar", "_WAS_RO")
-                    upd_script = (
-                        f"{rw_snip}; "
-                        "RC=0; "
-                        "for F in /system/vendor/quasar/spotter_models/activation/alisa/flags.txt /data/opt/zhora-wakeword/flags.txt; do "
-                        "  [ -f \"$F\" ] || continue; "
-                        f"  if grep -q '^thresholds ' \"$F\"; then sed -i \"s|^thresholds .*|thresholds {want_thr}|\" \"$F\" || RC=1; "
-                        f"  else echo \"thresholds {want_thr}\" >> \"$F\" || RC=1; fi; "
-                        f"  if grep -q '^subthresholds ' \"$F\"; then sed -i \"s|^subthresholds .*|subthresholds {want_sub}|\" \"$F\" || RC=1; "
-                        f"  else echo \"subthresholds {want_sub}\" >> \"$F\" || RC=1; fi; "
-                        "done; "
-                        "sync; [ \"$_WAS_RO\" = \"1\" ] && mount -o remount,ro / 2>/dev/null || true; "
-                        "if [ \"$RC\" = \"0\" ]; then "
-                        "  pkill quasar_launcher2 2>/dev/null || true; "
-                        "  sleep 1; "
-                        "  killall maind 2>/dev/null || true; "
-                        "  sleep 1; "
-                        "  sh /system/vendor/quasar/run.sh </dev/null >/dev/null 2>&1 || true; "
-                        "  sh /data/opt/quasar-bridge/app/control.sh apply >/dev/null 2>&1 || true; "
-                        "  echo 'WW_UPDATED=1'; "
-                        "fi"
-                    )
-                    _rc_upd, upd_out = t.run(upd_script, timeout=25.0)
-                    wakeword_updated = "WW_UPDATED=1" in (upd_out or "")
+                need_ww_write = (cur_thr != want_thr or cur_sub != want_sub)
+
+            if need_ww_write:
+                rw_snip = _remount_rw_snippet("/system/vendor/quasar", "_WAS_RO")
+                upd_script = (
+                    f"{rw_snip}; "
+                    "RC=0; "
+                    "for F in /system/vendor/quasar/spotter_models/activation/alisa/flags.txt /data/opt/zhora-wakeword/flags.txt; do "
+                    "  [ -f \"$F\" ] || continue; "
+                    f"  if grep -q '^thresholds ' \"$F\"; then sed -i \"s|^thresholds .*|thresholds {want_thr}|\" \"$F\" || RC=1; "
+                    f"  else echo \"thresholds {want_thr}\" >> \"$F\" || RC=1; fi; "
+                    f"  if grep -q '^subthresholds ' \"$F\"; then sed -i \"s|^subthresholds .*|subthresholds {want_sub}|\" \"$F\" || RC=1; "
+                    f"  else echo \"subthresholds {want_sub}\" >> \"$F\" || RC=1; fi; "
+                    "done; "
+                    "sync; [ \"$_WAS_RO\" = \"1\" ] && mount -o remount,ro / 2>/dev/null || true; "
+                    "if [ \"$RC\" = \"0\" ]; then "
+                    f"  {quasar_restart_snippet}"
+                    "  echo 'WW_UPDATED=1'; "
+                    "fi"
+                )
+                _rc_upd, upd_out = t.run(upd_script, timeout=25.0)
+                wakeword_updated = "WW_UPDATED=1" in (upd_out or "")
+            elif ql_cnt > 1:
+                t.run(quasar_restart_snippet, timeout=25.0)
         except Exception:
             wakeword_updated = False
 
+        need_qb_restart = qb_config_changed
+        if not need_qb_restart:
+            rc_qbs, _ = t.run(
+                "[ -x /data/opt/quasar-bridge/app/control.sh ] && sh /data/opt/quasar-bridge/app/control.sh status >/dev/null 2>&1",
+                timeout=8.0,
+            )
+            if rc_qbs != 0:
+                need_qb_restart = True
+
         qb_restarted = False
-        if qb_config_changed:
+        if need_qb_restart:
             rc_qb, _ = t.run(
                 "[ -x /data/opt/quasar-bridge/app/control.sh ] && sh /data/opt/quasar-bridge/app/control.sh restart </dev/null >/dev/null 2>&1",
                 timeout=25.0,

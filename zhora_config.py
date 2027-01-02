@@ -70,6 +70,7 @@ DEFAULT_CONFIG: dict = {
         "user_name": "",
         "voice": "ermil",
         "wakeword_sensitivity": 60,
+        "listen_after_reply": True,
         "persona_style": "friendly",  # friendly | witty | concise | formal
         "custom_prompt": "",
         "city": "Москва",
@@ -332,7 +333,7 @@ def wakeword_thresholds_for_sensitivity(sensitivity: int, mode: str = "zhora_onl
     """Map UI sensitivity (10..100) to (thresholds, subthresholds) strings for spotter flags.txt."""
     s = normalize_wakeword_sensitivity(sensitivity)
     if s <= 60:
-        z_thr = 0.70 - (s - 10) * (0.70 - 0.45) / 50.0
+        z_thr = 0.85 - (s - 10) * (0.85 - 0.45) / 50.0
     else:
         z_thr = 0.45 - (s - 60) * (0.45 - 0.32) / 40.0
     z_sub = round(z_thr * 0.645, 2)
@@ -350,10 +351,10 @@ def sensitivity_from_wakeword_thresholds(thresholds_str: str) -> int | None:
         z_thr = float(raw.split(":", 1)[1].strip())
     except ValueError:
         return None
-    if z_thr < 0.10 or z_thr > 0.95:
+    if z_thr < 0.10 or z_thr > 0.96:
         return None
     if z_thr >= 0.45:
-        s = 60.0 - (z_thr - 0.45) * 50.0 / (0.70 - 0.45)
+        s = 60.0 - (z_thr - 0.45) * 50.0 / (0.85 - 0.45)
     else:
         s = 60.0 + (0.45 - z_thr) * 40.0 / (0.45 - 0.32)
     snapped = int(round(s / 5.0) * 5)
@@ -1243,7 +1244,7 @@ def generate_quasar_bridge_config(cfg: dict | None = None) -> dict:
     qb.pop("llm_reasoning_effort", None)
     if not qb.get("llm_hosted_tools"):
         qb.pop("llm_hosted_tools", None)
-    qb["listen_after_reply"] = True
+    qb["listen_after_reply"] = bool((data.get("assistant") or {}).get("listen_after_reply", True))
     qb["local_progress"] = {
         "enabled": False,
         "after_ms": 2000,
@@ -1258,7 +1259,7 @@ def generate_quasar_bridge_config(cfg: dict | None = None) -> dict:
     qb["conversation_log"] = {
         "enabled": True,
         "path": "/tmp/quasar-conv.jsonl",
-        "max_size_mb": 4,
+        "max_size_mb": 1,
         "max_backups": 1,
         "max_text_chars": 4000,
     }
@@ -1512,6 +1513,7 @@ def generate_standalone_config(cfg: dict | None = None) -> dict:
             "timezone": str(asst.get("timezone") or "Europe/Moscow").strip(),
             "voice": normalize_station_voice(asst.get("voice") or "ermil"),
             "wakeword_sensitivity": normalize_wakeword_sensitivity(asst.get("wakeword_sensitivity", 60)),
+            "listen_after_reply": bool(asst.get("listen_after_reply", True)),
             "persona_style": str(asst.get("persona_style") or "friendly").strip(),
             "allow_profanity_mirror": bool(asst.get("allow_profanity_mirror", False)) and not kids_mode,
             "kids_mode": kids_mode,
@@ -1650,6 +1652,8 @@ def merge_standalone_config_into_local(
             a["wakeword_sensitivity"] = normalize_wakeword_sensitivity(wakeword_sensitivity)
         elif "wakeword_sensitivity" in sa_a:
             a["wakeword_sensitivity"] = normalize_wakeword_sensitivity(sa_a.get("wakeword_sensitivity"))
+        if "listen_after_reply" in sa_a:
+            a["listen_after_reply"] = bool(sa_a.get("listen_after_reply", True))
         if "persona_style" in sa_a:
             a["persona_style"] = str(sa_a.get("persona_style") or "friendly").strip()
         if "kids_mode" in sa_a:

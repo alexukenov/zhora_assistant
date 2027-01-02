@@ -3780,7 +3780,16 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
         self.assertTrue(res1["ok"])
         self.assertTrue(res1["wakeword_updated"])
         self.assertIn("Отклик «Жора»", res1["modules"])
-        self.assertTrue(any(f"thresholds {want_thr}" in c and "pkill quasar_launcher2" in c for c in cmds))
+        self.assertTrue(
+            any(
+                f"thresholds {want_thr}" in c
+                and "pidof quasar_launcher2" in c
+                and "killall quasar_launcher2 quasar_launcher" in c
+                and "pkill quasar_launcher2" not in c
+                and "control.sh apply" not in c
+                for c in cmds
+            )
+        )
 
         # 2. Threshold already matches -> does NOT restart quasar_launcher2.
         cmds.clear()
@@ -3789,7 +3798,7 @@ class StandaloneModeProvisionerTests(unittest.TestCase):
         self.assertTrue(res2["ok"])
         self.assertFalse(res2["wakeword_updated"])
         self.assertNotIn("Отклик «Жора»", res2["modules"])
-        self.assertFalse(any("pkill quasar_launcher2" in c for c in cmds))
+        self.assertFalse(any("killall quasar_launcher2" in c or "pkill quasar_launcher2" in c for c in cmds))
 
         # 3. pull_standalone_config_from_station reads ZHORA_WW_THR and maps it to UI sensitivity.
         sa_cfg = {"assistant": {"voice": "ermil"}, "spotify": {"enabled": True, "duck_volume_pct": 65}}

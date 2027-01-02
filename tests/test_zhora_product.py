@@ -702,32 +702,42 @@ class StandaloneConfigTest(unittest.TestCase):
             self.assertIn(sec, changed)
 
     def test_wakeword_sensitivity_and_duck_volume_pct_config_helpers(self):
-        # Threshold mapping: 60 -> balanced 0.45 / 0.29, 10 -> 0.70, 100 -> 0.32
+        # Threshold mapping: 60 -> balanced 0.45 / 0.29, 30 -> 0.69 / 0.45, 10 -> 0.85, 100 -> 0.32
         self.assertEqual(ZC.wakeword_thresholds_for_sensitivity(60, "zhora_only"), ("0.99:0.45", "0.99:0.29"))
         self.assertEqual(ZC.wakeword_thresholds_for_sensitivity(60, "zhora_and_alisa"), ("0.65:0.45", "0.42:0.29"))
-        self.assertEqual(ZC.wakeword_thresholds_for_sensitivity(10, "zhora_only")[0], "0.99:0.70")
+        self.assertEqual(ZC.wakeword_thresholds_for_sensitivity(30, "zhora_only"), ("0.99:0.69", "0.99:0.45"))
+        self.assertEqual(ZC.wakeword_thresholds_for_sensitivity(10, "zhora_only")[0], "0.99:0.85")
         self.assertEqual(ZC.wakeword_thresholds_for_sensitivity(100, "zhora_only")[0], "0.99:0.32")
 
         # Inverse mapping round-trip
         self.assertEqual(ZC.sensitivity_from_wakeword_thresholds("0.99:0.45"), 60)
-        self.assertEqual(ZC.sensitivity_from_wakeword_thresholds("0.99:0.70"), 10)
+        self.assertEqual(ZC.sensitivity_from_wakeword_thresholds("0.99:0.69"), 30)
+        self.assertEqual(ZC.sensitivity_from_wakeword_thresholds("0.99:0.85"), 10)
         self.assertEqual(ZC.sensitivity_from_wakeword_thresholds("0.99:0.32"), 100)
         self.assertIsNone(ZC.sensitivity_from_wakeword_thresholds("invalid"))
 
-        # generate_standalone_config + merge_standalone_config_into_local
+        # generate_standalone_config + generate_quasar_bridge_config + merge_standalone_config_into_local
         cfg = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
         self.assertEqual(cfg["assistant"]["wakeword_sensitivity"], 60)
+        self.assertTrue(cfg["assistant"]["listen_after_reply"])
         self.assertEqual(cfg["spotify"]["duck_volume_pct"], 50)
         cfg["assistant"]["wakeword_sensitivity"] = 80
+        cfg["assistant"]["listen_after_reply"] = False
         cfg["spotify"]["duck_volume_pct"] = 65
         sa = ZC.generate_standalone_config(cfg)
         self.assertEqual(sa["assistant"]["wakeword_sensitivity"], 80)
+        self.assertFalse(sa["assistant"]["listen_after_reply"])
         self.assertEqual(sa["spotify"]["duck_volume_pct"], 65)
+
+        qb = ZC.generate_quasar_bridge_config(cfg)
+        self.assertFalse(qb["listen_after_reply"])
+        self.assertEqual(qb["conversation_log"]["max_size_mb"], 1)
 
         local = json.loads(json.dumps(ZC.DEFAULT_CONFIG))
         merged, changed = ZC.merge_standalone_config_into_local(local, sa, wakeword_sensitivity=90)
         # Live flags.txt value (90) takes precedence over config.json (80)
         self.assertEqual(merged["assistant"]["wakeword_sensitivity"], 90)
+        self.assertFalse(merged["assistant"]["listen_after_reply"])
         self.assertEqual(merged["spotify"]["duck_volume_pct"], 65)
         self.assertIn("assistant", changed)
         self.assertIn("spotify", changed)
@@ -1929,6 +1939,106 @@ class WindowsPackagingHardeningTest(unittest.TestCase):
             self.assertIn("1.2.3-beta.4", txt)
             self.assertIn("(1, 2, 3, 10042)", txt)
             self.assertIn("zhora-engine.exe", txt)
+
+
+class ReportZHC74QTHardeningTest(unittest.TestCase):
+    def test_resolve_ips_from_arp_by_mac_and_relocate_checks_all_candidates(self):
+        from provisioner.equasar import targeted_dhcp as TD
+        from provisioner import zhora_provisioner as ZPROV
+
+        fake_arp = "\n".join([
+            "  192.168.30.150        ac-ba-c0-11-22-33     dynamic",
+            "  192.168.137.64        ac-ba-c0-11-22-33     dynamic",
+            "  192.168.137.64        ac-ba-c0-11-22-33     dynamic",
+            "  192.168.30.200        00-11-22-33-44-55     dynamic",
+            "  192.168.30.199        ac-ba-c0-11-22-33     incomplete",
+        ])
+        with mock.patch.object(TD, "_read_arp_table_raw", return_value=fake_arp):
+            ips = TD.resolve_ips_from_arp_by_mac("ac:ba:c0:11:22:33")
+            self.assertEqual(ips, ["192.168.30.150", "192.168.137.64"])
+            self.assertEqual(TD.resolve_ip_from_arp_by_mac("ac:ba:c0:11:22:33"), "192.168.30.150")
+
+            with mock.patch.object(ZPROV, "_tcp_open", side_effect=lambda ip, port, timeout=0.8: ip == "192.168.137.64" and port == 2222):
+                res = ZPROV.relocate_station_ip(
+                    "192.168.30.150",
+                    cfg={"station": {"mac": "ac:ba:c0:11:22:33", "platform": "cucumber", "ssh_port": 2222}},
+                )
+        self.assertIsNotNone(res)
+        self.assertEqual(res["ip"], "192.168.137.64")
+        self.assertTrue(res["ssh_ready"])
+        self.assertEqual(res["source"], "arp_mac")
+
+    def test_control_handler_ignores_client_disconnect_without_logging(self):
+        import io
+        import zhora_daemon as ZD
+
+        handler_cls = ZD.make_handler(manager=None, control_token="")
+        h = handler_cls.__new__(handler_cls)
+        h._body_consumed = True
+        h.headers = {}
+        h.close_connection = False
+        h.send_response = mock.MagicMock()
+        h.send_header = mock.MagicMock()
+        h.end_headers = mock.MagicMock()
+        h.wfile = mock.MagicMock()
+        h.wfile.write.side_effect = ConnectionAbortedError(10053, "aborted")
+
+        before = list(ZD.LOG_BUFFER._lines)
+        h._send(200, {"ok": True})
+        after = list(ZD.LOG_BUFFER._lines)
+
+        self.assertTrue(h.close_connection)
+        self.assertEqual(after, before)
+
+    def test_sync_heals_duplicate_quasar_launchers_and_dead_quasar_bridge(self):
+        from provisioner import zhora_provisioner as ZPROV
+        import zhora_config as ZC
+
+        cmds: list[str] = []
+        want_thr, want_sub = ZC.wakeword_thresholds_for_sensitivity(60, "zhora_only")
+
+        class FakeT:
+            kind = "ssh"
+            def run(self, cmd, timeout=10.0):
+                cmds.append(cmd)
+                if "WW_FOUND=1" in cmd:
+                    return 0, (
+                        "WW_QL_CNT=5\n"
+                        "WW_FOUND=1\n"
+                        "WW_VER=ru-RU-custom-zhora-only-v1-int8-io\n"
+                        f"WW_THR={want_thr}\n"
+                        f"WW_SUB={want_sub}\n"
+                    )
+                if "control.sh status" in cmd:
+                    return 1, ""
+                return 0, ""
+            def push_bytes(self, data, remote_path, mode=0o644):
+                pass
+            def close(self):
+                pass
+
+        cfg = {
+            "station": {"ip": "192.0.2.50", "ssh_port": 2222, "mode": "standalone", "vpn_enabled": False, "vpn_config": ""},
+            "assistant": {"name": "Жора", "wakeword_sensitivity": 60},
+            "llm": {"api_key": "k"},
+            "spotify": {"enabled": False},
+        }
+        with mock.patch.object(ZPROV.time, "sleep", return_value=None):
+            res = ZPROV.sync_standalone_config_to_station("192.0.2.50", cfg=cfg, transport=FakeT())
+
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["wakeword_updated"])
+        self.assertTrue(res["qb_restarted"])
+        self.assertTrue(
+            any(
+                "pidof quasar_launcher2" in c
+                and "killall quasar_launcher2 quasar_launcher" in c
+                and "pkill" not in c
+                and "/system/vendor/quasar/run.sh" in c
+                for c in cmds
+            )
+        )
+        self.assertTrue(any("control.sh restart" in c for c in cmds))
 
 
 if __name__ == "__main__":
